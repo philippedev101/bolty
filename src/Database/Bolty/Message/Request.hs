@@ -1,0 +1,356 @@
+{-# LANGUAGE ApplicativeDo #-}
+{-# LANGUAGE DisambiguateRecordFields #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NamedFieldPuns #-}
+{-# LANGUAGE OverloadedRecordUpdate #-}
+{-# LANGUAGE OverloadedStrings    #-}
+
+
+
+module Database.Bolty.Message.Request where
+
+import Data.PackStream
+import Data.PackStream.Integer
+import Data.PackStream.Ps
+import qualified Data.Vector as V
+import Data.HashMap.Lazy (HashMap)
+import qualified Data.HashMap.Lazy as H
+import qualified Data.Text as T
+import Data.Map (Map)
+import qualified Data.Map as Map
+import Data.Int (Int64)
+import Database.Bolty.Util
+import Data.Word
+import Database.Bolty.Connection.Type
+import Data.PackStream.Generic
+import GHC.Generics (Generic)
+import Data.Binary
+import TextShow
+import Data.PackStream.Get.Internal
+import Database.Bolty.Connection.Instances
+
+
+-- the client sends a message
+data Request
+  = RHello Hello
+  | RGoodbye
+  | RReset
+  | RRunExplicitTransaction RunExplicitTransaction
+  | RRunAutoCommitTransaction RunAutoCommitTransaction
+  | RDiscard Discard
+  | RPull Pull
+  | RBegin Begin
+  | RCommit
+  | RRollback
+  | RRoute Route
+  deriving (Generic)
+
+
+instance PackStream Request where
+  toPs (RHello hello) = structureSingleton 0x01 $ toPs hello
+  toPs (RGoodbye) = PsStructure 0x02 V.empty
+  toPs (RReset) = PsStructure 0x0F V.empty
+  toPs (RRunExplicitTransaction x) = runExplicitTransactionToPs x
+  toPs (RRunAutoCommitTransaction x) = runAutoCommitTransactiontoPs x
+  toPs (RDiscard discard) = structureSingleton 0x2F $ toPs discard
+  toPs (RPull pull) = structureSingleton 0x3F $ toPs pull
+  toPs (RBegin begin) = structureSingleton 0x11 $ toPs begin
+  toPs (RCommit) = PsStructure 0x12 V.empty
+  toPs (RRollback) = PsStructure 0x13 V.empty
+  toPs (RRoute route) = structureSingleton 0x66 $ toPs route
+  fromPs (PsStructure 0x01 fields) = fromOneField fields RHello "expected exactly one field for Hello"
+  fromPs (PsStructure 0x02 fields) = if V.null fields then Success RGoodbye else Error "additional data on RGoodbye request is not allowed"
+  fromPs (PsStructure 0x0F fields) = if V.null fields then Success RReset else Error "additional data on RReset request is not allowed"
+  fromPs (PsStructure 0x10 fields) = fromPsToRunRequest fields
+  fromPs (PsStructure 0x2F fields) = fromOneField fields RDiscard "expected exactly one field for Discard"
+  fromPs (PsStructure 0x3F fields) = fromOneField fields RPull "expected exactly one field for Pull"
+  fromPs (PsStructure 0x11 fields) = fromOneField fields RBegin "expected exactly one field for Begin"
+  fromPs (PsStructure 0x12 fields) = if V.null fields then Success RCommit else Error "additional data on RCommit request is not allowed"
+  fromPs (PsStructure 0x13 fields) = if V.null fields then Success RRollback else Error "additional data on RRollback request is not allowed"
+  fromPs (PsStructure 0x66 fields) = fromOneField fields RRoute "expected exactly one field for Route"
+  fromPs _                         = Error "Could not decode Request"
+
+
+fromPsToRunRequest :: V.Vector Ps -> Result Request
+fromPsToRunRequest fields =
+    if V.length fields /= 1 then
+      Error "expected exactly one field for Run"
+    else do
+      arg <- fromPs $ V.unsafeHead fields
+      f arg
+  where f :: H.HashMap T.Text Ps -> Result Request
+        f map = if any (\f -> H.member f map) ["bookmarks", "tx_timeout", "tx_metadata", "mode", "db", "imp_user"] then do
+                  query       :: T.Text              <- lookupWithError "query" map "\"query\" not found in Run Request"
+                  parameters  :: H.HashMap T.Text Ps <- lookupWithError "parameters" map "\"parameters\" not found in Run Request"
+                  extra       :: RunExtra            <- lookupWithError "extra" map "\"extra\" not found in Run Request"
+                  bookmarks   :: V.Vector T.Text     <- lookupWithError "bookmarks" map "\"bookmarks\" not found in Run Request"
+                  tx_timeout  :: Maybe Int64         <- lookupMaybe "tx_timeout" map
+                  tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in Run Request"
+                  mode        :: Char                <- fromPsMode map
+                  db          :: Maybe T.Text        <- lookupMaybe "db" map
+                  imp_user    :: Maybe T.Text        <- lookupMaybe "imp_user" map
+                  pure $ RRunAutoCommitTransaction RunAutoCommitTransaction{query, parameters, extra, bookmarks, tx_timeout, tx_metadata, mode, db, imp_user}
+                else do
+                  query       :: T.Text              <- lookupWithError "query" map "\"query\" not found in Run Request"
+                  parameters  :: H.HashMap T.Text Ps <- lookupWithError "parameters" map "\"parameters\" not found in Run Request"
+                  extra       :: RunExtra            <- lookupWithError "extra" map "\"extra\" not found in Run Request"
+                  pure $ RRunExplicitTransaction RunExplicitTransaction{query, parameters, extra}
+
+
+
+data Hello =  Hello
+  { user_agent :: UserAgent
+  , scheme     :: Scheme
+  , routing    :: Routing
+  } -- "patch_bolt" is version 4.3-4.4 only --> leaving this field out because making driver for 5.0
+  deriving (Generic)
+
+instance PackStream Hello where
+  toPs = helloToPs
+  fromPs = helloFromPs
+
+
+data RunExplicitTransaction = RunExplicitTransaction
+  { query      :: !T.Text
+  , parameters :: !(H.HashMap T.Text Ps)
+  , extra      :: RunExtra
+  }
+  deriving (Generic)
+
+runExplicitTransactionToPs :: RunExplicitTransaction -> Ps
+runExplicitTransactionToPs RunExplicitTransaction{query, parameters, extra} =
+  structureSingleton 0x10 $ PsDictionary $ H.fromList
+    [ ("query", toPs query)
+    , ("parameters", toPs parameters)
+    , ("extra", toPs extra)
+    ]
+
+defaultRunAutoCommitTransaction :: RunAutoCommitTransaction
+defaultRunAutoCommitTransaction = RunAutoCommitTransaction
+  { query       = ""
+  , parameters  = H.empty
+  , extra       = defaultRunExtra
+  , bookmarks   = V.empty
+  , tx_timeout  = Nothing
+  , tx_metadata = H.empty
+  , mode        = 'w'
+  , db          = Nothing
+  , imp_user    = Nothing
+  }
+
+data RunAutoCommitTransaction = RunAutoCommitTransaction
+  { query       :: !T.Text
+  , parameters  :: !(H.HashMap T.Text Ps)
+  , extra       :: RunExtra
+  , bookmarks   :: V.Vector T.Text
+  , tx_timeout  :: !(Maybe Int64)
+  , tx_metadata :: !(H.HashMap T.Text Ps)
+  , mode        :: !Char
+  , db          :: !(Maybe T.Text)
+  , imp_user    :: !(Maybe T.Text)
+  }
+  deriving (Generic)
+
+runAutoCommitTransactiontoPs :: RunAutoCommitTransaction -> Ps
+runAutoCommitTransactiontoPs RunAutoCommitTransaction{query, parameters, extra, bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} =
+  structureSingleton 0x10 $ PsDictionary $ H.fromList $
+    let tx_timeout_list = case tx_timeout of
+                            Nothing -> []
+                            Just t  -> [("tx_timeout", toPs t)]
+        imp_user_list = case imp_user of
+                          Nothing -> []
+                          Just i  -> [("imp_user", toPs i)]
+    in  [ ("query", toPs query)
+        , ("parameters", toPs parameters)
+        , ("extra", toPs extra)
+        , ("bookmarks", toPs bookmarks)
+        , ("tx_metadata", toPs tx_metadata)
+        , ("mode", toPs $ T.singleton mode)
+        , ("db", toPs db)
+        ] <> tx_timeout_list <> imp_user_list
+
+
+
+data Discard = Discard
+  { n   :: Int64
+  , qid :: Int64
+  }
+  deriving (Generic)
+instance PackStream Discard where
+  toPs = genericToPs
+  fromPs = genericFromPs
+
+data Begin = Begin
+  { bookmarks   :: !(V.Vector T.Text)
+  , tx_timeout  :: !(Maybe Int64)
+  , tx_metadata :: !(H.HashMap T.Text Ps)
+  , mode        :: !Char
+  , db          :: !(Maybe T.Text)
+  , imp_user    :: !(Maybe T.Text)
+  }
+  deriving (Generic)
+instance PackStream Begin where
+  toPs Begin{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} = PsDictionary $ H.fromList
+    [ ("bookmarks", toPs bookmarks)
+    , ("tx_timeout", toPs tx_timeout)
+    , ("tx_metadata", toPs tx_metadata)
+    , ("mode", toPs $ T.singleton mode)
+    , ("db", toPs db)
+    , ("imp_user", toPs imp_user)
+    ]
+  toBinary run_extra = putPs $ toPs run_extra
+  fromPs = withDictionary "RunExtra" f
+    where f map = do
+            bookmarks :: V.Vector T.Text <- lookupWithError "bookmarks" map "\"bookmarks\" not found in RunExtra"
+            -- tx_timeout :: Int64 <- lookupWithError "tx_timeout" map "\"tx_timeout\" not found in RunExtra"
+            tx_timeout :: Maybe Int64 <- lookupMaybe "tx_timeout" map
+            tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in RunExtra"
+            mode :: Char <- fromPsMode map
+            db :: (Maybe T.Text) <- lookupMaybe "db" map
+            imp_user :: Maybe T.Text <- lookupMaybe "imp_user" map
+            pure $ Begin{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user}
+
+
+
+data Route = Route
+  { routing   :: !(H.HashMap T.Text Ps) -- Only "address" specified 
+  , bookmarks :: !(V.Vector T.Text)
+  , extra     :: RouteExtra
+  }
+  deriving (Generic)
+instance PackStream Route where
+  toPs = genericToPs
+  fromPs = genericFromPs
+
+defaultPull :: Pull
+defaultPull = Pull{n = -1, qid = Nothing}
+
+data Pull = Pull
+  { n   :: Int64
+  , qid :: Maybe Int64
+  }
+  deriving (Generic)
+instance PackStream Pull where
+  toPs = genericToPs
+  fromPs = genericFromPs
+
+data RouteExtra = RouteExtra
+  { db       :: !(Maybe T.Text)
+  , imp_user :: !(Maybe T.Text)
+  }
+instance PackStream RouteExtra where
+  toPs RouteExtra{db, imp_user} = PsDictionary $ H.fromList [("db", toPs db), ("imp_user", toPs imp_user)]
+  toBinary route_extra = putPs $ toPs route_extra
+  fromPs = withDictionary "RouteExtra" f
+    where f map = do
+            db :: Maybe T.Text <- lookupMaybe "db" map
+            imp_user :: Maybe T.Text <- lookupMaybe "imp_user" map
+            pure $ RouteExtra{db, imp_user}
+
+
+data RunExtra = RunExtra
+  { bookmarks   :: !(V.Vector T.Text)
+  , tx_timeout  :: !(Maybe Int64)
+  , tx_metadata :: !(H.HashMap T.Text Ps)
+  , mode        :: !Char
+  , db          :: !(Maybe T.Text)
+  , imp_user    :: !(Maybe T.Text)
+  }
+
+defaultRunExtra :: RunExtra
+defaultRunExtra = RunExtra
+  { bookmarks   = V.empty
+  , tx_timeout  = Nothing
+  , tx_metadata = H.empty
+  , mode        = 'w'
+  , db          = Nothing
+  , imp_user    = Nothing
+  }
+
+instance PackStream RunExtra where
+  toPs RunExtra{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} = PsDictionary $ H.fromList
+    [ ("bookmarks", toPs bookmarks)
+    , ("tx_timeout", toPs tx_timeout)
+    , ("tx_metadata", toPs tx_metadata)
+    , ("mode", toPs $ T.singleton mode)
+    , ("db", toPs db)
+    , ("imp_user", toPs imp_user)
+    ]
+  toBinary run_extra = putPs $ toPs run_extra
+  fromPs = withDictionary "RunExtra" f
+    where f map = do
+            bookmarks :: V.Vector T.Text <- lookupWithError "bookmarks" map "\"bookmarks\" not found in RunExtra"
+            -- tx_timeout :: Int64 <- lookupWithError "tx_timeout" map "\"tx_timeout\" not found in RunExtra"
+            tx_timeout :: Maybe Int64 <- lookupMaybe "tx_timeout" map
+            tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in RunExtra"
+            mode :: Char <- fromPsMode map
+            db :: Maybe T.Text <- lookupMaybe "db" map
+            imp_user :: Maybe T.Text <- lookupMaybe "imp_user" map
+            pure $ RunExtra{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user}
+
+
+fromPsMode :: HashMap T.Text Ps -> Result Char
+fromPsMode map = do
+  mode :: T.Text <- lookupWithError "mode" map "\"mode\" not found in RunExtra"
+  if T.length mode == 1 then
+    Success $ T.head mode
+  else
+    Error "\"mode\" in RunExtra should be a single character of either 'r' or 'w'"
+
+-- data Result a = Error Text
+--               | Success a
+
+
+
+
+helloToPs :: Hello -> Ps
+helloToPs Hello{user_agent, scheme, routing} =
+    let scheme' :: T.Text
+        scheme' = case scheme of
+                    None      -> "none"
+                    Basic _ _ -> "basic"
+                    Kerberos  -> "kerberos"
+                    Bearer _  -> "bearer"
+        dict = PsDictionary $ H.fromList $
+          [ ("user_agent", toPs user_agent)
+          , ("scheme"    , toPs scheme')
+          ] <>
+            ( case scheme of
+                None                        -> []
+                Basic principal credentials -> [("principal", toPs principal), ("credentials", toPs credentials)]
+                Kerberos                    -> []
+                Bearer credentials          -> [("credentials", toPs credentials)]
+            )
+    in structFromDict 0x01 $ H.singleton "extra" dict
+
+helloFromPs :: Ps -> Result Hello
+helloFromPs = withDictionary "Request:Hello" f
+  where f :: H.HashMap T.Text Ps -> Result Hello
+        f map = do
+          user_agent :: UserAgent <- lookupWithError "user_agent" map "\"user_agent\" not found in hello request"
+          scheme :: T.Text <- lookupWithError "scheme" map "\"scheme\" not found in hello request"
+          routing <- case H.lookup "routing" map of
+                       Nothing -> Success NoRouting
+                       Just r  -> fromPs $ PsDictionary $ H.singleton "routing" r
+          let credentials = H.lookup "credentials" map
+          let principal   = H.lookup "principal" map
+          case scheme of
+            "none"     -> pure $ Hello {user_agent = user_agent, scheme = None, routing = routing}
+            "basic"    -> case (principal, credentials) of
+              (Just p, Just c) -> do
+                p2 <- fromPs p -- still want to check for decoding errors first
+                c2 <- fromPs c -- still want to check for decoding errors first
+                pure $ Hello {user_agent = user_agent, scheme = Basic p2 c2, routing = routing}
+              (Just p, Nothing) -> do
+                p2 :: T.Text <- fromPs p -- still want to check for decoding errors first
+                Error $ "\"principal\" (username) not found in hello request, while scheme \"basic\" mandates it"
+              (Nothing, Just c) -> do
+                c2 :: T.Text <- fromPs c -- still want to check for decoding errors first
+                Error $ "\"credentials\" (password) not found in hello request, while scheme \"basic\" mandates it"
+              (Nothing, Nothing) -> Error $ "\"principal\" (username) and \"credentials\" (password) not found in hello request, while scheme \"basic\" mandates it"
+            "kerberos" -> pure $ Hello {user_agent = user_agent, scheme = Kerberos, routing = routing}
+            "bearer"   -> case credentials of
+              Just c  -> do
+                c2 <- fromPs c -- still want to check for decoding errors first
+                pure $ Hello {user_agent = user_agent, scheme = Bearer c2, routing = routing}
+              Nothing -> Error $ "\"credentials\" (password) not found in hello request, while scheme \"bearer\" mandates it"

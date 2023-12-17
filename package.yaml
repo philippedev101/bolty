@@ -1,0 +1,104 @@
+name:                bolty
+version:             0.0.0.1
+synopsis:            Haskell driver for Neo4j 3+ (BOLT protocol)
+description: |-
+  Haskell driver for BOLT 5
+homepage:            https://github.com/philippedev101/bolty#readme
+github:              philippedev101/bolty
+license:             Apache-2.0
+author:              philippedev101
+maintainer:          philippedev101@gmail.com
+copyright:           (c) 2023 philippedev101
+category:            Database
+license-file:        LICENSE
+extra-source-files:
+- readme.md
+- changelog.md
+
+language: GHC2021
+
+dependencies:
+  - base >= 4.7 && < 5
+  - binary
+  - bytestring
+  - crypton-connection
+  - containers
+  - data-binary-ieee754
+  - data-default
+  - deepseq
+  - deepseq-generics
+  - mtl
+  - network
+  - text
+  - split
+  - word8
+  - aeson
+  - validation-selective
+  - extra
+  - text-show
+
+ghc-options:
+  - -Weverything
+  - -Werror=identities
+  - -Werror=incomplete-record-updates
+  - -Wno-missing-deriving-strategies
+  - -Wno-missing-import-lists
+  - -Wno-missing-kind-signatures
+  - -Wno-missing-local-signatures
+  - -Wno-missing-safe-haskell-mode
+  - -Wno-monomorphism-restriction
+  - -Wno-prepositive-qualified-module
+  - -Wno-safe
+  - -Wno-unsafe
+  # - -Werror=incomplete-uni-patterns
+  # - -Werror=partial-fields
+  # - -Werror=redundant-constraints
+
+library:
+  source-dirs: src
+  dependencies:
+    - packstream
+    - vector
+    - unordered-containers
+    - indexed
+
+tests:
+  bolty-test:
+    source-dirs: test
+    main: Main.hs
+    # other-modules:
+    #   - Hex
+    dependencies:
+      - sandwich
+      - bolty
+      # - binary
+      # - bytestring
+      # - containers
+      # - bolty
+      # - hspec
+      # - QuickCheck
+      # - text
+    ghc-options:
+      - -threaded
+      - -rtsopts
+      - -with-rtsopts=-N
+      - -O2
+
+benchmarks:
+  bolty-bench:
+    source-dirs: bench
+    main: Main.hs
+    dependencies:
+      - base
+      - base64-bytestring
+      - binary
+      - bytestring
+      - criterion
+      - data-default
+      - bolty
+      - hspec
+    ghc-options:
+      - -threaded
+      - -rtsopts
+      - -with-rtsopts=-N
+      - -O2

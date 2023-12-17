@@ -1,0 +1,134 @@
+cabal-version: 1.12
+
+-- This file has been generated from package.yaml by hpack version 0.36.0.
+--
+-- see: https://github.com/sol/hpack
+
+name:           bolty
+version:        0.0.0.1
+synopsis:       Haskell driver for Neo4j 3+ (BOLT protocol)
+description:    Haskell driver for BOLT 5
+category:       Database
+homepage:       https://github.com/philippedev101/bolty#readme
+bug-reports:    https://github.com/philippedev101/bolty/issues
+author:         philippedev101
+maintainer:     philippedev101
+copyright:      (c) 2023 philippedev101
+license:        BSD3
+license-file:   LICENSE
+build-type:     Simple
+
+source-repository head
+  type: git
+  location: https://github.com/philippedev101/bolty
+
+library
+  exposed-modules:
+      Database.Bolty
+      Database.Bolty.Connection
+      Database.Bolty.Connection.Config
+      Database.Bolty.Connection.Connection
+      Database.Bolty.Connection.Instances
+      Database.Bolty.Connection.Pipe
+      Database.Bolty.Connection.Server
+      Database.Bolty.Connection.Type
+      Database.Bolty.Connection.Version
+      Database.Bolty.Message.Request
+      Database.Bolty.Message.Response
+      Database.Bolty.Record
+      Database.Bolty.Util
+      Database.Bolty.Value.Helpers
+      Database.Bolty.Value.Type
+  other-modules:
+      Paths_bolty
+  hs-source-dirs:
+      src
+  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe
+  build-depends:
+      aeson
+    , base >=4.7 && <5
+    , binary
+    , bytestring
+    , containers
+    , crypton-connection
+    , data-binary-ieee754
+    , data-default
+    , deepseq
+    , deepseq-generics
+    , extra
+    , indexed
+    , mtl
+    , network
+    , packstream
+    , split
+    , text
+    , text-show
+    , unordered-containers
+    , validation-selective
+    , vector
+    , word8
+  default-language: GHC2021
+
+test-suite bolty-test
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  other-modules:
+      Paths_bolty
+  hs-source-dirs:
+      test
+  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
+  build-depends:
+      aeson
+    , base >=4.7 && <5
+    , binary
+    , bolty
+    , bytestring
+    , containers
+    , crypton-connection
+    , data-binary-ieee754
+    , data-default
+    , deepseq
+    , deepseq-generics
+    , extra
+    , mtl
+    , network
+    , sandwich
+    , split
+    , text
+    , text-show
+    , validation-selective
+    , word8
+  default-language: GHC2021
+
+benchmark bolty-bench
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  other-modules:
+      Paths_bolty
+  hs-source-dirs:
+      bench
+  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
+  build-depends:
+      aeson
+    , base
+    , base64-bytestring
+    , binary
+    , bolty
+    , bytestring
+    , containers
+    , criterion
+    , crypton-connection
+    , data-binary-ieee754
+    , data-default
+    , deepseq
+    , deepseq-generics
+    , extra
+    , hspec
+    , mtl
+    , network
+    , split
+    , text
+    , text-show
+    , validation-selective
+    , word8
+  default-language: GHC2021

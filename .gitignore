@@ -1,0 +1,9 @@
+.stack-work/
+*.aux
+*.hp
+*.prof
+*.ps
+*.svg
+hie.yaml
+test_runs/
+*.hs_old

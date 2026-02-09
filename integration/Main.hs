@@ -11,8 +11,10 @@ import           Test.Sandwich
 
 import           Data.Default                      (def)
 import qualified Data.HashMap.Lazy                 as H
+import qualified Data.Text                         as T
 import qualified Data.Vector                       as V
 import qualified Validation                        as Val
+import           System.Environment                (lookupEnv)
 
 import           Database.Bolty
 import           Database.Bolty.Value.Type         (Node(..), Relationship(..), Path(..)
@@ -20,21 +22,27 @@ import           Database.Bolty.Value.Type         (Node(..), Relationship(..), 
 import           Data.PackStream.Ps                (Ps(..))
 
 
--- | Neo4j test config: localhost:7687 with basic auth neo4j/testpassword, no TLS
-testConfig :: Config
-testConfig = def
-  { host    = "127.0.0.1"
-  , port    = 7687
-  , scheme  = Basic "neo4j" "testpassword"
-  , use_tls = False
-  }
+-- | Neo4j test config: reads NEO4J_HOST and NEO4J_PORT from environment,
+-- defaults to 127.0.0.1:7687 with basic auth neo4j/testpassword, no TLS
+testConfig :: IO Config
+testConfig = do
+  h <- maybe "127.0.0.1" T.pack <$> lookupEnv "NEO4J_HOST"
+  p <- maybe 7687 read <$> lookupEnv "NEO4J_PORT"
+  pure def
+    { host    = h
+    , port    = p
+    , scheme  = Basic "neo4j" "testpassword"
+    , use_tls = False
+    }
 
 
 -- | Helper to get a validated config or fail the test
 getConfig :: IO ValidatedConfig
-getConfig = case validateConfig testConfig of
-  Val.Failure errs -> fail $ "Config invalid: " <> show errs
-  Val.Success cfg  -> pure cfg
+getConfig = do
+  cfg <- testConfig
+  case validateConfig cfg of
+    Val.Failure errs -> fail $ "Config invalid: " <> show errs
+    Val.Success vc   -> pure vc
 
 
 -- | Helper: connect, run action, close

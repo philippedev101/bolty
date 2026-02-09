@@ -61,6 +61,7 @@ Track connection state to prevent invalid operations and enable proper error rec
 
 ## Phase 8: Integration tests and polish
 - [x] Integration tests against a real Neo4j instance (docker-compose setup)
+- [x] Multi-version testing (Neo4j 5 and 4.4 via docker-compose, env-configurable port)
 - [ ] Test all auth schemes (Basic, Bearer, None)
 - [x] Test transaction edge cases (rollback on error, nested queries)
 - [ ] Haddock documentation on public API

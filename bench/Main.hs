@@ -5,9 +5,13 @@ module Main where
 import           Control.DeepSeq (deepseq)
 import           Criterion.Main
 import qualified Data.ByteString as BS
+import           Data.Hashable (hash)
+import           Data.Time.Clock.POSIX (getPOSIXTime)
+import           System.Environment (getArgs, withArgs)
 
 import           Data.PackStream.Ps (Ps)
 import           PackStream.TestData
+import           PackStream.Arbitrary (generateTestCases)
 
 import qualified PackStream.Backend.Binary           as Binary
 import qualified PackStream.Backend.Cereal           as Cereal
@@ -15,83 +19,76 @@ import qualified PackStream.Backend.Persist          as Persist
 import qualified PackStream.Backend.BytebuildBytesmith as BBS
 import qualified PackStream.Backend.FlatparseBSB     as FlatBSB
 
+-- | All backends: (name, encode, decode)
+backends :: [(String, Ps -> BS.ByteString, BS.ByteString -> Either String Ps)]
+backends =
+  [ ("binary",              Binary.encodePs,  Binary.decodePs)
+  , ("cereal",              Cereal.encodePs,  Cereal.decodePs)
+  , ("persist",             Persist.encodePs, Persist.decodePs)
+  , ("bytebuild+bytesmith", BBS.encodePs,    BBS.decodePs)
+  , ("flatparse+BSB",       FlatBSB.encodePs, FlatBSB.decodePs)
+  ]
+
+-- | Hand-crafted test cases from TestData module
+handCrafted :: [(String, Ps)]
+handCrafted =
+  [ ("smallInt",    smallInt)
+  , ("smallString", smallString)
+  , ("mediumDict",  mediumDict)
+  , ("bigNode",     bigNode)
+  ]
+
 main :: IO ()
 main = do
-  -- Correctness check: verify all backends round-trip correctly
+  -- Parse --seed N from args, pass the rest to criterion
+  allArgs <- getArgs
+  (seed, criterionArgs) <- extractSeed allArgs
+
+  -- Generate QC test cases
+  let qcCases = generateTestCases seed
+      allCases = handCrafted ++ qcCases
+
+  -- Pre-encode all cases with binary baseline
+  let allEncoded :: [(String, Ps, BS.ByteString)]
+      allEncoded = [ (name, ps, Binary.encodePs ps) | (name, ps) <- allCases ]
+
+  -- Force everything
+  allEncoded `deepseq` pure ()
+
+  -- Print metadata
+  putStrLn "============================================"
+  putStrLn $ "Benchmark seed: " ++ show seed
+  putStrLn $ "Test cases: " ++ show (length allEncoded)
+  putStrLn "--------------------------------------------"
+  mapM_ (\(name, _, bs) ->
+    putStrLn $ "  " ++ name ++ " (" ++ show (BS.length bs) ++ " bytes)")
+    allEncoded
+  putStrLn "============================================"
+  putStrLn ""
+
+  -- Correctness checks
   putStrLn "=== Correctness checks ==="
-  checkBackend "cereal"             Cereal.encodePs  Cereal.decodePs
-  checkBackend "persist"            Persist.encodePs Persist.decodePs
-  checkBackend "bytebuild+bytesmith" BBS.encodePs   BBS.decodePs
-  checkBackend "flatparse+BSB"      FlatBSB.encodePs FlatBSB.decodePs
+  mapM_ (\(bName, encode, decode) ->
+    checkBackend bName encode decode allEncoded)
+    backends
   putStrLn "=== All correctness checks passed ==="
   putStrLn ""
 
-  -- Force test data before benchmarking
-  smallInt     `deepseq` pure ()
-  smallString  `deepseq` pure ()
-  mediumDict   `deepseq` pure ()
-  bigNode      `deepseq` pure ()
-
-  defaultMain
+  -- Build benchmark groups (pass only criterion args)
+  withArgs criterionArgs $ defaultMain
     [ bgroup "Encoding"
-      [ bgroup "smallInt"
-        [ bench "binary"             $ nf Binary.encodePs   smallInt
-        , bench "cereal"             $ nf Cereal.encodePs   smallInt
-        , bench "persist"            $ nf Persist.encodePs  smallInt
-        , bench "bytebuild+bytesmith" $ nf BBS.encodePs    smallInt
-        , bench "flatparse+BSB"      $ nf FlatBSB.encodePs smallInt
+      [ bgroup caseName
+        [ bench bName $ nf encode ps
+        | (bName, encode, _) <- backends
         ]
-      , bgroup "smallString"
-        [ bench "binary"             $ nf Binary.encodePs   smallString
-        , bench "cereal"             $ nf Cereal.encodePs   smallString
-        , bench "persist"            $ nf Persist.encodePs  smallString
-        , bench "bytebuild+bytesmith" $ nf BBS.encodePs    smallString
-        , bench "flatparse+BSB"      $ nf FlatBSB.encodePs smallString
-        ]
-      , bgroup "mediumDict"
-        [ bench "binary"             $ nf Binary.encodePs   mediumDict
-        , bench "cereal"             $ nf Cereal.encodePs   mediumDict
-        , bench "persist"            $ nf Persist.encodePs  mediumDict
-        , bench "bytebuild+bytesmith" $ nf BBS.encodePs    mediumDict
-        , bench "flatparse+BSB"      $ nf FlatBSB.encodePs mediumDict
-        ]
-      , bgroup "bigNode"
-        [ bench "binary"             $ nf Binary.encodePs   bigNode
-        , bench "cereal"             $ nf Cereal.encodePs   bigNode
-        , bench "persist"            $ nf Persist.encodePs  bigNode
-        , bench "bytebuild+bytesmith" $ nf BBS.encodePs    bigNode
-        , bench "flatparse+BSB"      $ nf FlatBSB.encodePs bigNode
-        ]
+      | (caseName, ps, _) <- allEncoded
       ]
     , bgroup "Decoding"
-      [ bgroup "smallInt"
-        [ bench "binary"             $ nf Binary.decodePs   smallIntBytes
-        , bench "cereal"             $ nf Cereal.decodePs   smallIntBytes
-        , bench "persist"            $ nf Persist.decodePs  smallIntBytes
-        , bench "bytebuild+bytesmith" $ nf BBS.decodePs    smallIntBytes
-        , bench "flatparse+BSB"      $ nf FlatBSB.decodePs smallIntBytes
+      [ bgroup caseName
+        [ bench bName $ nf decode bs
+        | (bName, _, decode) <- backends
         ]
-      , bgroup "smallString"
-        [ bench "binary"             $ nf Binary.decodePs   smallStringBytes
-        , bench "cereal"             $ nf Cereal.decodePs   smallStringBytes
-        , bench "persist"            $ nf Persist.decodePs  smallStringBytes
-        , bench "bytebuild+bytesmith" $ nf BBS.decodePs    smallStringBytes
-        , bench "flatparse+BSB"      $ nf FlatBSB.decodePs smallStringBytes
-        ]
-      , bgroup "mediumDict"
-        [ bench "binary"             $ nf Binary.decodePs   mediumDictBytes
-        , bench "cereal"             $ nf Cereal.decodePs   mediumDictBytes
-        , bench "persist"            $ nf Persist.decodePs  mediumDictBytes
-        , bench "bytebuild+bytesmith" $ nf BBS.decodePs    mediumDictBytes
-        , bench "flatparse+BSB"      $ nf FlatBSB.decodePs mediumDictBytes
-        ]
-      , bgroup "bigNode"
-        [ bench "binary"             $ nf Binary.decodePs   bigNodeBytes
-        , bench "cereal"             $ nf Cereal.decodePs   bigNodeBytes
-        , bench "persist"            $ nf Persist.decodePs  bigNodeBytes
-        , bench "bytebuild+bytesmith" $ nf BBS.decodePs    bigNodeBytes
-        , bench "flatparse+BSB"      $ nf FlatBSB.decodePs bigNodeBytes
-        ]
+      | (caseName, _, bs) <- allEncoded
       ]
     ]
 
@@ -99,15 +96,13 @@ main = do
 checkBackend :: String
              -> (Ps -> BS.ByteString)
              -> (BS.ByteString -> Either String Ps)
+             -> [(String, Ps, BS.ByteString)]
              -> IO ()
-checkBackend name encode decode = do
-  check "smallInt"    smallInt    smallIntBytes
-  check "smallString" smallString smallStringBytes
-  check "mediumDict"  mediumDict  mediumDictBytes
-  check "bigNode"     bigNode     bigNodeBytes
+checkBackend name encode decode cases = do
+  mapM_ check cases
   putStrLn $ "  " ++ name ++ ": OK"
   where
-    check label ps bytes = do
+    check (label, ps, bytes) = do
       -- Decode baseline bytes with this backend
       case decode bytes of
         Left err -> error $ name ++ "/" ++ label ++ " decode failed: " ++ err
@@ -120,3 +115,14 @@ checkBackend name encode decode = do
         Right decoded
           | decoded /= ps -> error $ name ++ "/" ++ label ++ " round-trip mismatch"
           | otherwise     -> pure ()
+
+-- | Extract --seed N from args, returning (seed, remaining args).
+-- If no --seed given, generates one from current time.
+extractSeed :: [String] -> IO (Int, [String])
+extractSeed = go []
+  where
+    go acc ("--seed" : n : rest) = pure (read n, reverse acc ++ rest)
+    go acc (x : rest)           = go (x : acc) rest
+    go acc []                   = do
+      t <- getPOSIXTime
+      pure (hash (show t), reverse acc)

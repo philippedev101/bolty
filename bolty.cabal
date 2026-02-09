@@ -127,6 +127,7 @@ benchmark bolty-bench
   type: exitcode-stdio-1.0
   main-is: Main.hs
   other-modules:
+      PackStream.Arbitrary
       PackStream.Backend.Binary
       PackStream.Backend.BytebuildBytesmith
       PackStream.Backend.Cereal
@@ -138,7 +139,8 @@ benchmark bolty-bench
       bench
   ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
   build-depends:
-      base
+      QuickCheck
+    , base
     , base64-bytestring
     , binary
     , bytebuild
@@ -161,6 +163,7 @@ benchmark bolty-bench
     , split
     , text
     , text-show
+    , time
     , unordered-containers
     , validation-selective
     , vector

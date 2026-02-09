@@ -99,6 +99,8 @@ benchmarks:
       - criterion
       - deepseq
       - packstream
+      - QuickCheck
+      - time
       - text
       - vector
       - unordered-containers

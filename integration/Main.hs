@@ -1,11 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 module Main where
 
+import           Control.Exception                 (try, SomeException)
 import           Control.Monad.IO.Class            (liftIO)
 import           Test.Sandwich
 
 import           Data.Default                      (def)
+import qualified Data.HashMap.Lazy                 as H
 import qualified Data.Vector                       as V
 import qualified Validation                        as Val
 
@@ -30,50 +33,187 @@ getConfig = case validateConfig testConfig of
   Val.Success cfg  -> pure cfg
 
 
+-- | Helper: connect, run action, close
+withPipe :: (Pipe -> IO a) -> IO a
+withPipe f = do
+  cfg <- getConfig
+  pipe <- connect cfg
+  result <- f pipe
+  close pipe
+  pure result
+
+
 integrationTests :: TopSpec
-integrationTests = describe "Integration tests (Neo4j)" $ do
+integrationTests = do
 
-  it "connects and disconnects" $ do
-    cfg <- liftIO getConfig
-    pipe <- liftIO $ connect cfg
-    liftIO $ close pipe
+  describe "Basic queries" $ do
 
-  it "runs RETURN 1 and gets result" $ do
-    cfg <- liftIO getConfig
-    pipe <- liftIO $ connect cfg
-    result <- liftIO $ run pipe $ query "RETURN 1 AS n"
-    liftIO $ close pipe
-    V.length result `shouldBe` 1
-    let record = V.head result
-    V.length record `shouldBe` 1
-    case asInt (V.head record) of
-      Just n  -> n `shouldBe` 1
-      Nothing -> expectationFailure $ "Expected integer, got: " <> show (V.head record)
+    it "connects and disconnects" $ do
+      cfg <- liftIO getConfig
+      pipe <- liftIO $ connect cfg
+      liftIO $ close pipe
 
-  it "runs RETURN with string" $ do
-    cfg <- liftIO getConfig
-    pipe <- liftIO $ connect cfg
-    result <- liftIO $ run pipe $ query "RETURN 'hello' AS greeting"
-    liftIO $ close pipe
-    V.length result `shouldBe` 1
-    let record = V.head result
-    case asText (V.head record) of
-      Just t  -> t `shouldBe` "hello"
-      Nothing -> expectationFailure $ "Expected text, got: " <> show (V.head record)
+    it "runs RETURN 1 and gets result" $ do
+      result <- liftIO $ withPipe $ \p -> run p $ query "RETURN 1 AS n"
+      V.length result `shouldBe` 1
+      let record = V.head result
+      V.length record `shouldBe` 1
+      case asInt (V.head record) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure $ "Expected integer, got: " <> show (V.head record)
 
-  it "runs UNWIND to get multiple rows" $ do
-    cfg <- liftIO getConfig
-    pipe <- liftIO $ connect cfg
-    result <- liftIO $ run pipe $ query "UNWIND range(1, 5) AS n RETURN n"
-    liftIO $ close pipe
-    V.length result `shouldBe` 5
+    it "runs RETURN with string" $ do
+      result <- liftIO $ withPipe $ \p -> run p $ query "RETURN 'hello' AS greeting"
+      V.length result `shouldBe` 1
+      case asText (V.head $ V.head result) of
+        Just t  -> t `shouldBe` "hello"
+        Nothing -> expectationFailure $ "Expected text, got: " <> show (V.head $ V.head result)
 
-  it "runs query with full metadata" $ do
-    cfg <- liftIO getConfig
-    pipe <- liftIO $ connect cfg
-    result <- liftIO $ run pipe $ query' "RETURN 42 AS answer"
-    liftIO $ close pipe
-    V.length (records result) `shouldBe` 1
+    it "runs UNWIND to get multiple rows" $ do
+      result <- liftIO $ withPipe $ \p -> run p $ query "UNWIND range(1, 5) AS n RETURN n"
+      V.length result `shouldBe` 5
+
+    it "runs query with full metadata" $ do
+      result <- liftIO $ withPipe $ \p -> run p $ query' "RETURN 42 AS answer"
+      V.length (records result) `shouldBe` 1
+
+
+  describe "Parameterized queries" $ do
+
+    it "passes integer parameter" $ do
+      result <- liftIO $ withPipe $ \p -> run p $
+        queryP "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure $ "Expected 42, got: " <> show (V.head $ V.head result)
+
+    it "passes string parameter" $ do
+      result <- liftIO $ withPipe $ \p -> run p $
+        queryP "RETURN $name AS name" (H.singleton "name" (PsString "Neo"))
+      case asText (V.head $ V.head result) of
+        Just t  -> t `shouldBe` "Neo"
+        Nothing -> expectationFailure $ "Expected 'Neo'"
+
+    it "passes boolean parameter" $ do
+      result <- liftIO $ withPipe $ \p -> run p $
+        queryP "RETURN $b AS b" (H.singleton "b" (PsBoolean True))
+      case asBool (V.head $ V.head result) of
+        Just b  -> b `shouldBe` True
+        Nothing -> expectationFailure "Expected True"
+
+    it "passes null parameter" $ do
+      result <- liftIO $ withPipe $ \p -> run p $
+        queryP "RETURN $x AS x" (H.singleton "x" PsNull)
+      case asNull (V.head $ V.head result) of
+        Just _  -> pure ()
+        Nothing -> expectationFailure "Expected null"
+
+    it "passes float parameter" $ do
+      result <- liftIO $ withPipe $ \p -> run p $
+        queryP "RETURN $x AS x" (H.singleton "x" (PsFloat 3.14))
+      case asFloat (V.head $ V.head result) of
+        Just d  -> d `shouldBe` 3.14
+        Nothing -> expectationFailure "Expected 3.14"
+
+    it "passes multiple parameters" $ do
+      result <- liftIO $ withPipe $ \p -> run p $
+        queryP "RETURN $a + $b AS sum"
+          (H.fromList [("a", PsInteger 10), ("b", PsInteger 32)])
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+
+    it "passes list parameter" $ do
+      result <- liftIO $ withPipe $ \p -> run p $
+        queryP "UNWIND $xs AS x RETURN x"
+          (H.singleton "xs" (PsList $ V.fromList [PsInteger 1, PsInteger 2, PsInteger 3]))
+      V.length result `shouldBe` 3
+
+
+  describe "Transactions" $ do
+
+    it "withTransaction commits on success" $ do
+      liftIO $ withPipe $ \p -> run p $ do
+        withTransaction $ do
+          query "CREATE (n:TestCommit {value: 1})"
+          pure ()
+      -- Verify the node was committed
+      result <- liftIO $ withPipe $ \p -> run p $
+        query "MATCH (n:TestCommit) RETURN n.value AS v"
+      V.length result `shouldBe` 1
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      -- Cleanup
+      liftIO $ withPipe $ \p -> run p $ query "MATCH (n:TestCommit) DELETE n" >> pure ()
+
+    it "withTransaction rolls back on error" $ do
+      -- Create a node first
+      liftIO $ withPipe $ \p -> run p $ query "CREATE (n:TestRollback {value: 1})"
+      -- Try a transaction that will fail (intentional error query)
+      result :: Either SomeException () <- liftIO $ try $
+        withPipe $ \p -> run p $ do
+          withTransaction $ do
+            query "MATCH (n:TestRollback) DELETE n"
+            -- Force an error with invalid Cypher
+            query "THIS IS NOT VALID CYPHER"
+            pure ()
+      case result of
+        Left _  -> pure ()  -- expected failure
+        Right _ -> expectationFailure "Expected transaction to fail"
+      -- Verify the node still exists (transaction was rolled back)
+      count <- liftIO $ withPipe $ \p -> run p $
+        query "MATCH (n:TestRollback) RETURN count(n) AS c"
+      case asInt (V.head $ V.head count) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected count 1"
+      -- Cleanup
+      liftIO $ withPipe $ \p -> run p $ query "MATCH (n:TestRollback) DELETE n" >> pure ()
+
+    it "manual begin/commit works" $ do
+      liftIO $ withPipe $ \p -> run p $ do
+        begin
+        query "CREATE (n:TestManual {value: 99})"
+        commit
+      result <- liftIO $ withPipe $ \p -> run p $
+        query "MATCH (n:TestManual) RETURN n.value AS v"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 99
+        Nothing -> expectationFailure "Expected 99"
+      liftIO $ withPipe $ \p -> run p $ query "MATCH (n:TestManual) DELETE n" >> pure ()
+
+    it "manual begin/rollback discards changes" $ do
+      liftIO $ withPipe $ \p -> run p $ do
+        begin
+        query "CREATE (n:TestManualRB {value: 1})"
+        rollback
+      result <- liftIO $ withPipe $ \p -> run p $
+        query "MATCH (n:TestManualRB) RETURN count(n) AS c"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 0
+        Nothing -> expectationFailure "Expected 0"
+
+    it "multiple queries in a transaction" $ do
+      liftIO $ withPipe $ \p -> run p $ do
+        withTransaction $ do
+          query "CREATE (n:TestMulti {value: 1})"
+          query "CREATE (n:TestMulti {value: 2})"
+          query "CREATE (n:TestMulti {value: 3})"
+      result <- liftIO $ withPipe $ \p -> run p $
+        query "MATCH (n:TestMulti) RETURN n.value AS v ORDER BY v"
+      V.length result `shouldBe` 3
+      liftIO $ withPipe $ \p -> run p $ query "MATCH (n:TestMulti) DELETE n" >> pure ()
+
+    it "query with parameters inside transaction" $ do
+      liftIO $ withPipe $ \p -> run p $ do
+        withTransaction $ do
+          queryP "CREATE (n:TestTxParam {name: $name})" (H.singleton "name" (PsString "alice"))
+      result <- liftIO $ withPipe $ \p -> run p $
+        query "MATCH (n:TestTxParam) RETURN n.name AS name"
+      case asText (V.head $ V.head result) of
+        Just t  -> t `shouldBe` "alice"
+        Nothing -> expectationFailure "Expected 'alice'"
+      liftIO $ withPipe $ \p -> run p $ query "MATCH (n:TestTxParam) DELETE n" >> pure ()
 
 
 main :: IO ()

@@ -40,15 +40,18 @@ querySL cypher params = do
 requestResponseRun :: MonadIO m => HasCallStack => Text -> H.HashMap Text Ps -> BoltActionT m SuccessRun
 requestResponseRun cypher params = do
   pipe <- ask
-  liftE $ requireState pipe [Ready] "RUN"
-  let f :: RunAutoCommitTransaction -> RunAutoCommitTransaction
-      f x = x {query = cypher, parameters = params}
-  let request = f defaultRunAutoCommitTransaction
-  liftE $ flush pipe $ RRunAutoCommitTransaction request
+  st <- liftE $ getState pipe
+  liftE $ requireState pipe [Ready, TXready] "RUN"
+  let request = case st of
+        TXready -> RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
+        _       -> RRunAutoCommitTransaction $ (defaultRunAutoCommitTransaction {query = cypher, parameters = params} :: RunAutoCommitTransaction)
+  liftE $ flush pipe request
   response <- fetch pipe
   case response of
     (RSuccess map) -> do
-      liftE $ setState pipe Streaming
+      liftE $ setState pipe $ case st of
+        TXready -> TXstreaming
+        _       -> Streaming
       case makeResponseRunAutoCommitTransaction map of
         Left err -> throwError $ WrongMessageFormat err
         Right v  -> pure v

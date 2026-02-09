@@ -61,7 +61,9 @@ makeResponseRunAutoCommitTransaction map = do
 
 makeSuccessPull :: V.Vector Record -> H.HashMap T.Text Ps -> Either T.Text SuccessPull
 makeSuccessPull records map = do
-  bookmark <- PS.lookupMaybeError "bookmark" map
+  let bookmark = case PS.lookupMaybeError "bookmark" map of
+                   Right b -> Just b
+                   Left _  -> Nothing
   t_last <- PS.lookupMaybeError "t_last" map
   type_ <- PS.lookupMaybeError "type" map
   db <- PS.lookupMaybeError "db" map
@@ -136,7 +138,7 @@ data SuccessDiscardLast = SuccessDiscardLast
 
 mapToSuccessPull :: V.Vector Record -> H.HashMap T.Text Ps -> PS.Result SuccessPull
 mapToSuccessPull records map = do
-  bookmark :: T.Text <- PS.lookupWithError "bookmark" map "could not find \"bookmark\" in Pull response"
+  bookmark :: Maybe T.Text <- PS.lookupMaybe "bookmark" map
   t_last :: Int64    <- PS.lookupWithError "t_last" map "could not find \"t_last\" in Pull response"
   type_ :: T.Text    <- PS.lookupWithError "type" map "could not find \"type\" in Pull response"
   db :: T.Text       <- PS.lookupWithError "db" map "could not find \"db\" in Pull response"
@@ -156,8 +158,8 @@ data SuccessPull = SuccessPull
   }
 
 data PullInfos = PullInfos
-  { bookmark :: !T.Text
-  -- ^ the bookmark after committing this transaction (Autocommit Transaction only).
+  { bookmark :: !(Maybe T.Text)
+  -- ^ the bookmark after committing this transaction (Autocommit Transaction only, absent in explicit transactions).
   , t_last :: !Int64
   -- ^ the time, specified in ms, which the last record in the result stream is consumed after.
   , type_ :: !T.Text

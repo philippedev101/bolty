@@ -120,11 +120,13 @@ queryP' cypher params = querySL cypher params
 begin :: (MonadIO m, HasCallStack) => BoltActionT m ()
 begin = do
   pipe <- ask
+  liftE $ P.requireState pipe [Ready] "BEGIN"
   liftE $ P.flush pipe $ RBegin defaultBegin
   response <- P.fetch pipe
   case response of
-    RSuccess _ -> pure ()
+    RSuccess _ -> liftE $ P.setState pipe TXready
     RFailure (Failure{code, message}) -> do
+      liftE $ P.setState pipe Failed
       P.reset pipe
       throwError $ ResponseErrorFailure code message
     _ -> do
@@ -138,11 +140,13 @@ begin = do
 commit :: (MonadIO m, HasCallStack) => BoltActionT m ()
 commit = do
   pipe <- ask
+  liftE $ P.requireState pipe [TXready] "COMMIT"
   liftE $ P.flush pipe RCommit
   response <- P.fetch pipe
   case response of
-    RSuccess _ -> pure ()
+    RSuccess _ -> liftE $ P.setState pipe Ready
     RFailure (Failure{code, message}) -> do
+      liftE $ P.setState pipe Failed
       P.reset pipe
       throwError $ ResponseErrorFailure code message
     _ -> do
@@ -154,11 +158,13 @@ commit = do
 rollback :: (MonadIO m, HasCallStack) => BoltActionT m ()
 rollback = do
   pipe <- ask
+  liftE $ P.requireState pipe [TXready] "ROLLBACK"
   liftE $ P.flush pipe RRollback
   response <- P.fetch pipe
   case response of
-    RSuccess _ -> pure ()
+    RSuccess _ -> liftE $ P.setState pipe Ready
     RFailure (Failure{code, message}) -> do
+      liftE $ P.setState pipe Failed
       P.reset pipe
       throwError $ ResponseErrorFailure code message
     _ -> do

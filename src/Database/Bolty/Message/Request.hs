@@ -302,23 +302,29 @@ fromPsMode map = do
 
 helloToPs :: Hello -> Ps
 helloToPs Hello{user_agent, scheme, routing} =
-    let scheme' :: T.Text
-        scheme' = case scheme of
-                    None      -> "none"
-                    Basic _ _ -> "basic"
-                    Kerberos  -> "kerberos"
-                    Bearer _  -> "bearer"
-        dict = PsDictionary $ H.fromList $
-          [ ("user_agent", toPs user_agent)
-          , ("scheme"    , toPs scheme')
-          ] <>
-            ( case scheme of
-                None                        -> []
-                Basic principal credentials -> [("principal", toPs principal), ("credentials", toPs credentials)]
-                Kerberos                    -> []
-                Bearer credentials          -> [("credentials", toPs credentials)]
-            )
-    in structFromDict 0x01 $ H.singleton "extra" dict
+    PsDictionary $ H.fromList $
+      [ ("user_agent", toPs user_agent)
+      , ("scheme"    , toPs scheme')
+      ] <>
+        ( case scheme of
+            None                        -> []
+            Basic principal credentials -> [("principal", toPs principal), ("credentials", toPs credentials)]
+            Kerberos                    -> []
+            Bearer credentials          -> [("credentials", toPs credentials)]
+        ) <>
+        ( case routing of
+            NoRouting                          -> []
+            Routing                            -> [("routing", PsDictionary H.empty)]
+            RoutingSpec address urlQueryParams -> [("routing", PsDictionary $ H.fromList $
+                ("address", toPs address) : [(k, toPs v) | (k, v) <- H.toList urlQueryParams])]
+        )
+  where
+    scheme' :: T.Text
+    scheme' = case scheme of
+                None      -> "none"
+                Basic _ _ -> "basic"
+                Kerberos  -> "kerberos"
+                Bearer _  -> "bearer"
 
 helloFromPs :: Ps -> Result Hello
 helloFromPs = withDictionary "Request:Hello" f
@@ -328,26 +334,30 @@ helloFromPs = withDictionary "Request:Hello" f
           scheme :: T.Text <- lookupWithError "scheme" map "\"scheme\" not found in hello request"
           routing <- case H.lookup "routing" map of
                        Nothing -> Success NoRouting
-                       Just r  -> fromPs $ PsDictionary $ H.singleton "routing" r
+                       Just (PsDictionary m)
+                         | H.null m  -> Success Routing
+                         | otherwise -> case H.lookup "address" m of
+                             Just addr -> do
+                               a <- fromPs addr
+                               let params = H.delete "address" m
+                               ps <- traverse fromPs params
+                               Success $ RoutingSpec a ps
+                             Nothing -> Error "\"routing\" dictionary missing \"address\" key"
+                       Just _ -> Error "\"routing\" field should be a dictionary"
           let credentials = H.lookup "credentials" map
           let principal   = H.lookup "principal" map
           case scheme of
-            "none"     -> pure $ Hello {user_agent = user_agent, scheme = None, routing = routing}
+            "none"     -> pure $ Hello {user_agent, scheme = None, routing}
             "basic"    -> case (principal, credentials) of
               (Just p, Just c) -> do
-                p2 <- fromPs p -- still want to check for decoding errors first
-                c2 <- fromPs c -- still want to check for decoding errors first
-                pure $ Hello {user_agent = user_agent, scheme = Basic p2 c2, routing = routing}
-              (Just p, Nothing) -> do
-                p2 :: T.Text <- fromPs p -- still want to check for decoding errors first
-                Error $ "\"principal\" (username) not found in hello request, while scheme \"basic\" mandates it"
-              (Nothing, Just c) -> do
-                c2 :: T.Text <- fromPs c -- still want to check for decoding errors first
-                Error $ "\"credentials\" (password) not found in hello request, while scheme \"basic\" mandates it"
-              (Nothing, Nothing) -> Error $ "\"principal\" (username) and \"credentials\" (password) not found in hello request, while scheme \"basic\" mandates it"
-            "kerberos" -> pure $ Hello {user_agent = user_agent, scheme = Kerberos, routing = routing}
+                p2 <- fromPs p
+                c2 <- fromPs c
+                pure $ Hello {user_agent, scheme = Basic p2 c2, routing}
+              _ -> Error "\"principal\" and \"credentials\" required for scheme \"basic\""
+            "kerberos" -> pure $ Hello {user_agent, scheme = Kerberos, routing}
             "bearer"   -> case credentials of
               Just c  -> do
-                c2 <- fromPs c -- still want to check for decoding errors first
-                pure $ Hello {user_agent = user_agent, scheme = Bearer c2, routing = routing}
-              Nothing -> Error $ "\"credentials\" (password) not found in hello request, while scheme \"bearer\" mandates it"
+                c2 <- fromPs c
+                pure $ Hello {user_agent, scheme = Bearer c2, routing}
+              Nothing -> Error "\"credentials\" required for scheme \"bearer\""
+            _          -> Error $ "unknown scheme: " <> scheme

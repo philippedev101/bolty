@@ -23,6 +23,7 @@ import           Control.Monad.Except            (MonadError(..), ExceptT(..))
 import           Control.Monad.Reader            (MonadReader(..), ReaderT)
 import           Control.Monad.Trans             (MonadTrans(..), MonadIO(..))
 import           Data.Default                    (Default(..))
+import           Data.IORef                      (IORef)
 import           Data.Text                       (Text)
 import           Data.Word                       (Word16, Word32)
 import           GHC.Generics                    (Generic)
@@ -107,12 +108,15 @@ data ServerState
   | TXstreaming
   | Failed
   | Interrupted
+  deriving (Show, Eq)
 
 
 data Pipe = Pipe
-  { connection   :: ConnectionWithTimeout
-  , version      :: Word32
-  , server_state :: ServerState
+  { connection    :: ConnectionWithTimeout
+  , version       :: Word32
+  , server_state  :: IORef ServerState
+  , server_agent  :: Text
+  , connection_id :: Text
   }
 
 
@@ -129,6 +133,7 @@ data Error
   | WrongMessageFormat T.Text
   | ResponseErrorIgnored
   | ResponseErrorFailure T.Text T.Text
+  | InvalidState ServerState T.Text
   deriving (Show)
 
 

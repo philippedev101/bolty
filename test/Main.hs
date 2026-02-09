@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE DisambiguateRecordFields #-}
 
 module Main where
 
@@ -14,6 +15,8 @@ import           Data.PackStream.Ps                (Ps(..), PackStream(..))
 import           Data.PackStream                   (pack, unpack)
 import qualified Data.PackStream.Result            as R
 import           Database.Bolty hiding             (Error)
+import           Database.Bolty.Message.Request    (Request(..), Hello(..))
+import           Database.Bolty.Message.Response   (Response(..))
 
 
 -- = Config validation tests
@@ -257,6 +260,84 @@ packstreamRoundTripTests = describe "PackStream round-trips" $ do
     (fromPs =<< result) `shouldBe` R.Success True
 
 
+-- = Message serialization tests
+
+messageTests :: TopSpec
+messageTests = describe "Message serialization" $ do
+  it "HELLO with None scheme produces correct structure" $ do
+    let hello = Hello (UserAgent "bolty" "2.0") None NoRouting
+    let ps = toPs (RHello hello)
+    case ps of
+      PsStructure 0x01 fields -> do
+        V.length fields `shouldBe` 1
+        case V.head fields of
+          PsDictionary m -> do
+            case H.lookup "user_agent" m of
+              Just (PsString ua) -> ua `shouldBe` "bolty/2.0"
+              _                  -> expectationFailure "expected user_agent string"
+            case H.lookup "scheme" m of
+              Just (PsString s) -> s `shouldBe` "none"
+              _                 -> expectationFailure "expected scheme string"
+            H.member "routing" m `shouldBe` False
+          _ -> expectationFailure "expected dictionary as HELLO field"
+      _ -> expectationFailure "expected structure with tag 0x01"
+
+  it "HELLO with Basic scheme includes principal and credentials" $ do
+    let hello = Hello (UserAgent "bolty" "2.0") (Basic "neo4j" "password") NoRouting
+    let ps = toPs (RHello hello)
+    case ps of
+      PsStructure 0x01 fields -> case V.head fields of
+        PsDictionary m -> do
+          H.lookup "scheme" m `shouldBe` Just (PsString "basic")
+          H.lookup "principal" m `shouldBe` Just (PsString "neo4j")
+          H.lookup "credentials" m `shouldBe` Just (PsString "password")
+        _ -> expectationFailure "expected dictionary"
+      _ -> expectationFailure "expected structure"
+
+  it "HELLO with Routing includes routing dict" $ do
+    let hello = Hello (UserAgent "bolty" "2.0") None Routing
+    let ps = toPs (RHello hello)
+    case ps of
+      PsStructure 0x01 fields -> case V.head fields of
+        PsDictionary m -> case H.lookup "routing" m of
+          Just (PsDictionary r) -> H.null r `shouldBe` True
+          _                     -> expectationFailure "expected routing dictionary"
+        _ -> expectationFailure "expected dictionary"
+      _ -> expectationFailure "expected structure"
+
+  it "GOODBYE produces empty structure with tag 0x02" $ do
+    let ps = toPs RGoodbye
+    case ps of
+      PsStructure 0x02 fields -> V.null fields `shouldBe` True
+      _ -> expectationFailure "expected structure with tag 0x02"
+
+  it "RESET produces empty structure with tag 0x0F" $ do
+    let ps = toPs RReset
+    case ps of
+      PsStructure 0x0F fields -> V.null fields `shouldBe` True
+      _ -> expectationFailure "expected structure with tag 0x0F"
+
+  it "HELLO round-trips through PackStream" $ do
+    let hello = Hello (UserAgent "bolty" "2.0") (Basic "neo4j" "pass") NoRouting
+    let request = RHello hello
+    let ps = toPs request
+    let encoded = pack ps
+    case unpack encoded of
+      Left e   -> expectationFailure $ "decode failed: " <> T.unpack e
+      Right ps' -> do
+        -- Verify the decoded Ps matches
+        ps' `shouldBe` ps
+
+  it "SUCCESS response round-trips through PackStream" $ do
+    let meta = H.fromList [("server", PsString "Neo4j/5.0.0"), ("connection_id", PsString "bolt-1")]
+    let response = RSuccess meta
+    let ps = toPs response
+    let encoded = pack ps
+    case unpack encoded of
+      Left e    -> expectationFailure $ "decode failed: " <> T.unpack e
+      Right ps' -> ps' `shouldBe` ps
+
+
 -- = Main
 
 main :: IO ()
@@ -266,3 +347,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   extractorTests
   recordTests
   packstreamRoundTripTests
+  messageTests

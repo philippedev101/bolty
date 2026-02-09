@@ -11,8 +11,8 @@ module Database.Bolty.Connection.Connection
   ) where
 
 import           Control.Monad.Trans    (MonadIO(..))
-import           Data.Binary            (Binary, decode, encode)
-import           Data.Bits              (Bits, zeroBits)
+import           Data.Binary            (Binary, decode)
+import           Data.Bits              (Bits)
 import           Data.Default           (Default(..))
 import           Data.Typeable          (Typeable)
 import           Data.Word              (Word16)
@@ -65,8 +65,7 @@ receiveBinary ConnectionWithTimeout{connection, timeout_milliseconds} size =
   fmap (decode . BSL.fromStrict) $ liftIO $ timeoutThrow timeout_milliseconds ("receiving data" :: T.Text) $ connectionGetExact connection size
 
 
-send :: (Binary a, TextShow a, MonadIO m, HasCallStack) => ConnectionWithTimeout -> a -> m ()
-send ConnectionWithTimeout{connection, timeout_milliseconds} bin_data = do
-  let bytes = BSL.toStrict $ encode bin_data
-  let timeout_message = "sending " <> showt (BS.length bytes) <> " bytes of data: " <> showt bin_data
+send :: (MonadIO m, HasCallStack) => ConnectionWithTimeout -> BS.ByteString -> m ()
+send ConnectionWithTimeout{connection, timeout_milliseconds} bytes = do
+  let timeout_message = "sending " <> showt (BS.length bytes) <> " bytes"
   liftIO $ timeoutThrow timeout_milliseconds timeout_message $ connectionPut connection bytes

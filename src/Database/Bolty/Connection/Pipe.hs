@@ -1,4 +1,5 @@
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 
 module Database.Bolty.Connection.Pipe
@@ -9,22 +10,29 @@ module Database.Bolty.Connection.Pipe
   , fetch
   , sendRequest
   , receiveResponse
+  , requireState
+  , setState
+  , getState
   , MonadPipe
   ) where
 
 import           Control.Exception      (Exception, throwIO)
-import           Control.Monad          (when)
+import           Control.Monad          (when, unless)
 import           Control.Monad.Trans    (MonadIO(..))
 import           Control.Monad.Extra    (whenMaybe, whileJustM)
 import           Control.Monad.Except
 import           Data.Binary
 import           Data.Binary.Put        (runPut)
+import           Data.IORef             (newIORef, readIORef, writeIORef)
 import           Data.Word
 import           GHC.Stack              (HasCallStack)
 import           Prelude
 import qualified Data.ByteString        as BS
 import qualified Data.ByteString.Lazy   as BSL
+import qualified Data.HashMap.Lazy      as H
+import qualified Data.Text              as T
 import qualified Data.PackStream        as PS
+import           Data.PackStream.Ps     (Ps(..))
 
 import           Database.Bolty.Connection.Type
 import qualified Database.Bolty.Connection.Connection as C
@@ -46,26 +54,47 @@ exceptToThrow f = runExceptT f >>= \case
 connect :: (MonadIO m, HasCallStack) => ValidatedConfig -> m Pipe
 connect ValidatedConfig{..} = do
   c <- C.connect use_tls host port timeout
-  server_version <- exceptToThrow $ handshake c ValidatedConfig{..}
-  pure $ Pipe {connection = c, version = server_version, server_state = Ready}
+  (server_version, agent, conn_id) <- exceptToThrow $ handshake c ValidatedConfig{..}
+  stateRef <- liftIO $ newIORef Ready
+  pure $ Pipe { connection = c, version = server_version, server_state = stateRef
+              , server_agent = agent, connection_id = conn_id }
 
 
 close :: (MonadIO m, HasCallStack) => Pipe -> m ()
-close Pipe{connection, version} = exceptToThrow $ do
+close Pipe{connection, version, server_state} = exceptToThrow $ do
   _ <- whenMaybe (isNewVersion version) $ sendRequest connection RGoodbye
+  liftIO $ writeIORef server_state Disconnected
   C.close connection
 
 
 reset :: (MonadIO m, HasCallStack) => Pipe -> m ()
-reset Pipe{connection} = exceptToThrow $ do
+reset Pipe{connection, server_state} = exceptToThrow $ do
   sendRequest connection RReset
   response <- receiveResponse connection
   case response of
-    (RSuccess _) -> pure ()
+    (RSuccess _) -> liftIO $ writeIORef server_state Ready
     _            -> throwError ResetFailed
 
 
-handshake :: MonadPipe m => ConnectionWithTimeout -> ValidatedConfig -> m Word32
+-- | Check that the connection is in one of the allowed states, or throw 'InvalidState'
+requireState :: MonadPipe m => Pipe -> [ServerState] -> T.Text -> m ()
+requireState Pipe{server_state} allowed action = do
+  st <- liftIO $ readIORef server_state
+  unless (st `elem` allowed) $
+    throwError $ InvalidState st action
+
+
+-- | Update the server state
+setState :: MonadIO m => Pipe -> ServerState -> m ()
+setState Pipe{server_state} st = liftIO $ writeIORef server_state st
+
+
+-- | Get the current server state
+getState :: MonadIO m => Pipe -> m ServerState
+getState Pipe{server_state} = liftIO $ readIORef server_state
+
+
+handshake :: MonadPipe m => ConnectionWithTimeout -> ValidatedConfig -> m (Word32, T.Text, T.Text)
 handshake c ValidatedConfig{versions, user_agent, scheme, routing} = do
     -- https://neo4j.com/docs/bolt/current/bolt/handshake/#_bolt_identification
     C.send c (encodeStrict (0x6060B017 :: Word32))
@@ -75,8 +104,14 @@ handshake c ValidatedConfig{versions, user_agent, scheme, routing} = do
     sendRequest c $ RHello $ Hello{user_agent, scheme, routing}
     response <- receiveResponse c
     case response of
-      (RSuccess _) -> pure server_version
-      _            -> throwError AuthentificationFailed
+      RSuccess meta -> do
+        let agent   = psToText $ H.lookupDefault (PsString "") "server" meta
+        let conn_id = psToText $ H.lookupDefault (PsString "") "connection_id" meta
+        pure (server_version, agent, conn_id)
+      _ -> throwError AuthentificationFailed
+  where
+    psToText (PsString t) = t
+    psToText _            = ""
 
 
 receiveResponse :: MonadPipe m => ConnectionWithTimeout -> m Response
@@ -96,11 +131,11 @@ sendRequest :: MonadPipe m => ConnectionWithTimeout -> Request -> m ()
 sendRequest c request = do
   let bs = PS.pack request
   let chunks = chunksOfBSL 65_535 bs
-  _ <- traverse ((C.send c) . addChunkTerminator) chunks
+  mapM_ (C.send c . BSL.toStrict . addChunkHeader) chunks
   C.send c (BS.pack [0, 0])
-  where addChunkTerminator :: BSL.ByteString -> BSL.ByteString
-        addChunkTerminator chunk = let size = fromIntegral (BSL.length chunk) :: Word16
-                                   in encode size <> chunk
+  where addChunkHeader :: BSL.ByteString -> BSL.ByteString
+        addChunkHeader chunk = let size = fromIntegral (BSL.length chunk) :: Word16
+                                in encode size <> chunk
 
 
 flush :: MonadPipe m => Pipe -> Request -> m ()

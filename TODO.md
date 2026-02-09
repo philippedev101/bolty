@@ -1,0 +1,58 @@
+# Neo4j Haskell Driver - TODO
+
+## Phase 1: Fix PackStream serialization bugs
+Without these fixes the driver cannot communicate with a real Neo4j server.
+
+- [x] Fix `putList'` TAG_LIST_8 size encoding (uses `putWord16be`, should be `putWord8`)
+- [x] Fix `putDictionary` TAG_DICTIONARY_8 size encoding (uses `putWord16be`, should be `putWord8`)
+- [x] Fix `putDictionary` dead code: duplicate `len < 0x10000` guard means TAG_DICTIONARY_16 is unreachable
+- [x] Fix dictionary key encoding: `getPs`/`putPs` use `Binary Text` (length-prefixed) instead of PackStream string format for dictionary keys — server responses will fail to parse
+- [x] Implement `PsStructure` serialization in `putPs` (currently commented out)
+- [x] Implement `PsStructure` deserialization in `getPs` (currently commented out — needs `tryStructure`)
+- [x] Fix `putPSInteger` missing upper bounds on guards (128 wraps to -128 in Int8)
+- [x] Add round-trip tests for structures, large integers, bytes, and fixed dictionary/list sizes
+
+## Phase 2: BOLT message framing (chunking)
+The BOLT protocol wraps messages in chunks. Without this layer, nothing can be sent/received.
+
+- [x] Chunk encoder already implemented in `sendRequest` (splits into 65535-byte chunks with 2-byte headers)
+- [x] Chunk decoder already implemented in `receiveResponse` (reads chunks until 0x0000 terminator)
+- [x] Fix `Connection.send` double-encoding bug (was calling `Binary.encode` on raw bytes, adding 8-byte length prefix)
+
+## Phase 3: HELLO handshake and authentication
+After version negotiation, the server expects a HELLO message with auth before accepting queries.
+
+- [x] HELLO already sent after version handshake in `Pipe.connect`
+- [x] Fix HELLO serialization: remove double structure wrapping, remove spurious "extra" key, add routing field
+- [x] Extract server_agent and connection_id from HELLO success response into Pipe
+- [x] Scheme (Basic/Bearer/Kerberos/None) authentication already wired into HELLO
+- [x] GOODBYE already sent on `Pipe.close` for new versions
+- [x] Add message serialization round-trip tests
+
+## Phase 4: Server state machine
+Track connection state to prevent invalid operations and enable proper error recovery.
+
+- [x] Use IORef for mutable server state tracking in Pipe
+- [x] Validate state before sending requests (BEGIN requires Ready, COMMIT/ROLLBACK require TXready, etc.)
+- [x] Update server_state after each request/response (Ready→Streaming, Ready→TXready, etc.)
+- [x] Set Failed state on failure responses, reset to Ready via RESET
+- [x] Add InvalidState error type with current state and operation name
+
+## Phase 5: Robustness and error handling
+- [ ] `withTransaction`: catch exceptions and rollback before re-throwing
+- [ ] Automatic RESET after failed queries (transition from Failed -> Ready)
+- [ ] Connection health checks (detect broken connections)
+- [ ] Configurable retry logic for transient failures
+
+## Phase 6: Connection pooling
+- [ ] Connection pool with configurable min/max connections
+- [ ] Connection lifecycle management (idle timeout, max lifetime)
+- [ ] `withConnection` bracket pattern for safe pool usage
+
+## Phase 7: Integration tests and polish
+- [ ] Integration tests against a real Neo4j instance (docker-compose setup)
+- [ ] Test all auth schemes (Basic, Bearer, None)
+- [ ] Test transaction edge cases (rollback on error, nested queries)
+- [ ] Haddock documentation on public API
+- [ ] Routing support for Neo4j cluster deployments
+- [ ] Benchmark suite

@@ -6,6 +6,7 @@ module Database.Bolty.Connection.Pipe
   ( connect
   , close
   , reset
+  , ping
   , flush
   , fetch
   , sendRequest
@@ -16,7 +17,7 @@ module Database.Bolty.Connection.Pipe
   , MonadPipe
   ) where
 
-import           Control.Exception      (Exception, throwIO)
+import           Control.Exception      (Exception, SomeException, throwIO, try)
 import           Control.Monad          (when, unless)
 import           Control.Monad.Trans    (MonadIO(..))
 import           Control.Monad.Extra    (whenMaybe, whileJustM)
@@ -74,6 +75,21 @@ reset Pipe{connection, server_state} = exceptToThrow $ do
   case response of
     (RSuccess _) -> liftIO $ writeIORef server_state Ready
     _            -> throwError ResetFailed
+
+
+-- | Check if a Pipe is alive by sending RESET and expecting SUCCESS.
+-- Returns True if healthy, False otherwise. Catches all exceptions.
+ping :: MonadIO m => Pipe -> m Bool
+ping Pipe{connection, server_state} = liftIO $ do
+  result <- try @SomeException $ runExceptT $ do
+    sendRequest connection RReset
+    response <- receiveResponse connection
+    case response of
+      (RSuccess _) -> liftIO $ writeIORef server_state Ready
+      _            -> throwError ResetFailed
+  pure $ case result of
+    Right (Right _) -> True
+    _               -> False
 
 
 -- | Check that the connection is in one of the allowed states, or throw 'InvalidState'

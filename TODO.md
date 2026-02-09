@@ -41,7 +41,7 @@ Track connection state to prevent invalid operations and enable proper error rec
 ## Phase 5: Robustness and error handling
 - [x] `withTransaction`: catch exceptions and rollback before re-throwing
 - [x] Automatic RESET after failed queries (already implemented in response handlers)
-- [ ] Connection health checks (detect broken connections)
+- [x] Connection health checks (detect broken connections)
 - [ ] Configurable retry logic for transient failures
 
 ## Phase 6: Connection pooling

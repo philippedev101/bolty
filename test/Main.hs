@@ -431,6 +431,20 @@ structureRoundTripTests = describe "Structure round-trips" $ do
       other -> expectationFailure $ "Expected BoltPoint2D, got: " <> show other
 
 
+-- = Pool config tests
+
+poolConfigTests :: TopSpec
+poolConfigTests = describe "Pool config" $ do
+  it "defaultPoolConfig has maxPingRetries == 1" $ do
+    maxPingRetries defaultPoolConfig `shouldBe` 1
+
+  it "defaultPoolConfig has maxConnections == 10" $ do
+    maxConnections defaultPoolConfig `shouldBe` 10
+
+  it "defaultPoolConfig has idleTimeout == 60" $ do
+    idleTimeout defaultPoolConfig `shouldBe` 60
+
+
 -- = Main
 
 main :: IO ()
@@ -442,3 +456,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   packstreamRoundTripTests
   messageTests
   structureRoundTripTests
+  poolConfigTests

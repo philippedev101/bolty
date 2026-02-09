@@ -14,6 +14,7 @@ module Database.Bolty
   , connect
   , close
   , reset
+  , ping
     -- * Running actions
   , BoltActionT
   , run
@@ -89,6 +90,12 @@ close = P.close
 -- | Reset the connection state after an error.
 reset :: (MonadIO m, HasCallStack) => Pipe -> m ()
 reset = P.reset
+
+
+-- | Check if a connection is alive by sending RESET.
+-- Returns True if healthy, False otherwise.
+ping :: MonadIO m => Pipe -> m Bool
+ping = P.ping
 
 
 -- | Run a 'BoltActionT' action, returning either an 'Error' or the result.

@@ -10,6 +10,7 @@ module Database.Bolty.Pool
   , withConnection
   ) where
 
+import           Control.Exception                (mask, onException)
 import           Data.Pool                        (Pool)
 import qualified Data.Pool                        as Pool
 import           GHC.Stack                        (HasCallStack)
@@ -24,18 +25,25 @@ data PoolConfig = PoolConfig
   -- ^ Maximum number of open connections. Default: 10.
   , idleTimeout    :: Double
   -- ^ Seconds before an idle connection is closed. Default: 60.
+  , maxPingRetries :: Int
+  -- ^ Number of additional attempts after a ping failure. Default: 1.
+  -- Total attempts = 1 + maxPingRetries.
   }
 
--- | Default pool configuration: 10 max connections, 60 second idle timeout.
+-- | Default pool configuration: 10 max connections, 60 second idle timeout, 1 ping retry.
 defaultPoolConfig :: PoolConfig
 defaultPoolConfig = PoolConfig
   { maxConnections = 10
   , idleTimeout    = 60
+  , maxPingRetries = 1
   }
 
 
--- | A pool of Neo4j connections.
-newtype BoltPool = BoltPool (Pool Pipe)
+-- | A pool of Neo4j connections with health-check configuration.
+data BoltPool = BoltPool
+  { bpPool       :: !(Pool Pipe)
+  , bpMaxRetries :: !Int
+  }
 
 
 -- | Create a new connection pool.
@@ -47,14 +55,30 @@ createPool cfg PoolConfig{..} = do
                   P.close                   -- destroy
                   idleTimeout               -- idle timeout (seconds)
                   maxConnections            -- max resources
-  BoltPool <$> Pool.newPool poolCfg
+  pool <- Pool.newPool poolCfg
+  pure BoltPool { bpPool = pool, bpMaxRetries = maxPingRetries }
 
 
 -- | Destroy the pool, closing all connections.
 destroyPool :: BoltPool -> IO ()
-destroyPool (BoltPool pool) = Pool.destroyAllResources pool
+destroyPool BoltPool{bpPool} = Pool.destroyAllResources bpPool
 
 
--- | Acquire a connection from the pool, run an action, then release it.
+-- | Acquire a healthy connection from the pool, run an action, then release it.
+-- Pings the connection before use; retries up to @maxPingRetries@ times on failure.
 withConnection :: HasCallStack => BoltPool -> (Pipe -> IO a) -> IO a
-withConnection (BoltPool pool) = Pool.withResource pool
+withConnection BoltPool{bpPool, bpMaxRetries} action =
+    go (bpMaxRetries + 1)
+  where
+    go 0 = fail "withConnection: no healthy connection available"
+    go n = mask $ \restore -> do
+      (pipe, localPool) <- Pool.takeResource bpPool
+      healthy <- P.ping pipe
+      if healthy
+        then do
+          result <- restore (action pipe) `onException` Pool.destroyResource bpPool localPool pipe
+          Pool.putResource localPool pipe
+          pure result
+        else do
+          Pool.destroyResource bpPool localPool pipe
+          restore $ go (n - 1)

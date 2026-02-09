@@ -290,7 +290,58 @@ graphTypeTests = do
         other -> expectationFailure $ "Expected BoltPoint2D, got: " <> show other
 
 
+healthCheckTests :: TopSpec
+healthCheckTests = do
+
+  describe "Connection health checks" $ do
+
+    it "ping returns True on healthy connection" $ do
+      result <- liftIO $ withPipe $ \p -> do
+        healthy <- ping p
+        pure healthy
+      result `shouldBe` True
+
+    it "ping resets state to Ready" $ do
+      liftIO $ withPipe $ \p -> do
+        -- Run a query to move state to Streaming/Ready
+        run p $ query "RETURN 1 AS n"
+        -- Ping should reset to Ready
+        healthy <- ping p
+        healthy `shouldBe` True
+        -- Should be able to run another query after ping
+        result <- run p $ query "RETURN 2 AS n"
+        case asInt (V.head $ V.head result) of
+          Just n  -> n `shouldBe` 2
+          Nothing -> fail "Expected 2"
+
+    it "withConnection validates connections" $ do
+      cfg <- liftIO getConfig
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      result <- liftIO $ withConnection pool $ \p ->
+        run p $ query "RETURN 42 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+      liftIO $ destroyPool pool
+
+    it "pool survives multiple checkout cycles" $ do
+      cfg <- liftIO getConfig
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      r1 <- liftIO $ withConnection pool $ \p ->
+        run p $ query "RETURN 1 AS n"
+      r2 <- liftIO $ withConnection pool $ \p ->
+        run p $ query "RETURN 2 AS n"
+      case asInt (V.head $ V.head r1) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      case asInt (V.head $ V.head r2) of
+        Just n  -> n `shouldBe` 2
+        Nothing -> expectationFailure "Expected 2"
+      liftIO $ destroyPool pool
+
+
 main :: IO ()
 main = runSandwichWithCommandLineArgs defaultOptions $ do
   integrationTests
   graphTypeTests
+  healthCheckTests

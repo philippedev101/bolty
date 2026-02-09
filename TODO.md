@@ -39,15 +39,17 @@ Track connection state to prevent invalid operations and enable proper error rec
 - [x] Add InvalidState error type with current state and operation name
 
 ## Phase 5: Robustness and error handling
-- [ ] `withTransaction`: catch exceptions and rollback before re-throwing
-- [ ] Automatic RESET after failed queries (transition from Failed -> Ready)
+- [x] `withTransaction`: catch exceptions and rollback before re-throwing
+- [x] Automatic RESET after failed queries (already implemented in response handlers)
 - [ ] Connection health checks (detect broken connections)
 - [ ] Configurable retry logic for transient failures
 
 ## Phase 6: Connection pooling
-- [ ] Connection pool with configurable min/max connections
-- [ ] Connection lifecycle management (idle timeout, max lifetime)
-- [ ] `withConnection` bracket pattern for safe pool usage
+- [x] Connection pool using `resource-pool` library (`BoltPool` type)
+- [x] Configurable max connections and idle timeout via `PoolConfig`
+- [x] `withConnection` bracket pattern for safe pool usage
+- [x] `createPool` / `destroyPool` lifecycle management
+- [x] Re-exported from `Database.Bolty`
 
 ## Phase 7: Integration tests and polish
 - [ ] Integration tests against a real Neo4j instance (docker-compose setup)

@@ -39,6 +39,13 @@ module Database.Bolty
     -- * Response types
   , SuccessPull(..)
   , PullInfos(..)
+    -- * Connection pooling
+  , BoltPool
+  , PoolConfig(..)
+  , defaultPoolConfig
+  , createPool
+  , destroyPool
+  , withConnection
     -- * PackStream re-exports
   , Ps(..)
   ) where
@@ -50,6 +57,7 @@ import           Database.Bolty.Connection.Type
 import           Database.Bolty.Message.Request     (Request(..)
                                                    , Begin(Begin))
 import           Database.Bolty.Message.Response
+import           Database.Bolty.Pool
 import           Database.Bolty.Record
 import           Database.Bolty.Value.Type          (Bolt(..), asNull, asBool, asInt, asFloat
                                                     , asBytes, asText, asList, asDict
@@ -57,6 +65,7 @@ import           Database.Bolty.Value.Type          (Bolt(..), asNull, asBool, a
 import           Database.Bolty.Connection.Version  (Version(..))
 
 import           Control.Exception                  (throwIO)
+import           Control.Monad                      (when)
 import           Control.Monad.Except               (MonadError(..), runExceptT)
 import           Control.Monad.Reader               (MonadReader(..), runReaderT)
 import           Control.Monad.Trans                (MonadIO(..))
@@ -177,6 +186,12 @@ rollback = do
 withTransaction :: (MonadIO m, HasCallStack) => BoltActionT m a -> BoltActionT m a
 withTransaction action = do
   begin
-  result <- action
+  result <- action `catchError` \e -> do
+    -- If still in a transaction state, try to rollback gracefully
+    pipe <- ask
+    st <- liftE $ P.getState pipe
+    when (st == TXready || st == TXstreaming) $
+      catchError rollback (\_ -> pure ())
+    throwError e
   commit
   pure result

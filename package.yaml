@@ -52,6 +52,7 @@ library:
   source-dirs: src
   dependencies:
     - packstream
+    - resource-pool
     - vector
     - unordered-containers
 

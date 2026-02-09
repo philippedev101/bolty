@@ -1,3 +1,4 @@
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Database.Bolty
@@ -29,6 +30,13 @@ module Database.Bolty
   , commit
   , rollback
   , withTransaction
+  , withRetryTransaction
+  , withTransaction'
+    -- * Retry configuration
+  , RetryConfig(..)
+  , defaultRetryConfig
+    -- * Error helpers
+  , isTransient
     -- * Types
   , Bolt(..)
   , Record
@@ -65,6 +73,7 @@ import           Database.Bolty.Value.Type          (Bolt(..), asNull, asBool, a
                                                     , asNode, asRelationship, asPath)
 import           Database.Bolty.Connection.Version  (Version(..))
 
+import           Control.Concurrent                  (threadDelay)
 import           Control.Exception                  (throwIO)
 import           Control.Monad                      (when)
 import           Control.Monad.Except               (MonadError(..), runExceptT)
@@ -202,3 +211,25 @@ withTransaction action = do
     throwError e
   commit
   pure result
+
+
+-- | Run a transaction with automatic retry on transient failures.
+-- Uses exponential backoff between retries.
+withRetryTransaction :: (MonadIO m, HasCallStack)
+                     => RetryConfig -> BoltActionT m a -> BoltActionT m a
+withRetryTransaction RetryConfig{maxRetries, initialDelay, maxDelay} action =
+    go maxRetries initialDelay
+  where
+    go 0 _     = withTransaction action
+    go n delay = withTransaction action `catchError` \e ->
+      if isTransient e then do
+        liftIO $ threadDelay delay
+        go (n - 1) (min maxDelay (delay * 2))
+      else throwError e
+
+
+-- | Convenience: acquire a pooled connection, run a retrying transaction, and release.
+withTransaction' :: HasCallStack => BoltPool -> BoltActionT IO a -> IO a
+withTransaction' pool@BoltPool{bpRetryConfig} action =
+  withConnection pool $ \pipe ->
+    run pipe $ withRetryTransaction bpRetryConfig action

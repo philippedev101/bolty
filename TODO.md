@@ -42,7 +42,7 @@ Track connection state to prevent invalid operations and enable proper error rec
 - [x] `withTransaction`: catch exceptions and rollback before re-throwing
 - [x] Automatic RESET after failed queries (already implemented in response handlers)
 - [x] Connection health checks (detect broken connections)
-- [ ] Configurable retry logic for transient failures
+- [x] Configurable retry logic for transient failures (`RetryConfig`, `withRetryTransaction`, `withTransaction'`)
 
 ## Phase 6: Connection pooling
 - [x] Connection pool using `resource-pool` library (`BoltPool` type)

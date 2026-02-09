@@ -445,6 +445,34 @@ poolConfigTests = describe "Pool config" $ do
     idleTimeout defaultPoolConfig `shouldBe` 60
 
 
+-- = Retry config and isTransient tests
+
+retryTests :: TopSpec
+retryTests = describe "Retry logic" $ do
+  it "isTransient returns True for transient error" $ do
+    isTransient (ResponseErrorFailure "Neo.TransientError.Transaction.DeadlockDetected" "deadlock") `shouldBe` True
+
+  it "isTransient returns True for other transient error codes" $ do
+    isTransient (ResponseErrorFailure "Neo.TransientError.General.MemoryPoolOutOfMemoryError" "oom") `shouldBe` True
+
+  it "isTransient returns False for client error" $ do
+    isTransient (ResponseErrorFailure "Neo.ClientError.Statement.SyntaxError" "bad syntax") `shouldBe` False
+
+  it "isTransient returns False for database error" $ do
+    isTransient (ResponseErrorFailure "Neo.DatabaseError.General.UnknownError" "unknown") `shouldBe` False
+
+  it "isTransient returns False for ResetFailed" $ do
+    isTransient ResetFailed `shouldBe` False
+
+  it "isTransient returns False for AuthentificationFailed" $ do
+    isTransient AuthentificationFailed `shouldBe` False
+
+  it "defaultRetryConfig has expected values" $ do
+    maxRetries defaultRetryConfig `shouldBe` 5
+    initialDelay defaultRetryConfig `shouldBe` 200_000
+    maxDelay defaultRetryConfig `shouldBe` 5_000_000
+
+
 -- = Main
 
 main :: IO ()
@@ -457,3 +485,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   messageTests
   structureRoundTripTests
   poolConfigTests
+  retryTests

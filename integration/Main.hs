@@ -290,6 +290,50 @@ graphTypeTests = do
         other -> expectationFailure $ "Expected BoltPoint2D, got: " <> show other
 
 
+retryTransactionTests :: TopSpec
+retryTransactionTests = do
+
+  describe "Retry transactions" $ do
+
+    it "withRetryTransaction commits on success" $ do
+      liftIO $ withPipe $ \p -> run p $ do
+        withRetryTransaction defaultRetryConfig $ do
+          query "CREATE (n:TestRetryCommit {value: 1})"
+          pure ()
+      result <- liftIO $ withPipe $ \p -> run p $
+        query "MATCH (n:TestRetryCommit) RETURN n.value AS v"
+      V.length result `shouldBe` 1
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      liftIO $ withPipe $ \p -> run p $ query "MATCH (n:TestRetryCommit) DELETE n" >> pure ()
+
+    it "withRetryTransaction propagates non-transient errors" $ do
+      result :: Either SomeException () <- liftIO $ try $
+        withPipe $ \p -> run p $ do
+          withRetryTransaction defaultRetryConfig $ do
+            query "THIS IS NOT VALID CYPHER"
+            pure ()
+      case result of
+        Left _  -> pure ()
+        Right _ -> expectationFailure "Expected non-transient error to propagate"
+
+    it "withTransaction' works through pool" $ do
+      cfg <- liftIO getConfig
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      liftIO $ withTransaction' pool $ do
+        query "CREATE (n:TestPoolTx {value: 42})"
+        pure ()
+      result <- liftIO $ withConnection pool $ \p -> run p $
+        query "MATCH (n:TestPoolTx) RETURN n.value AS v"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+      liftIO $ withConnection pool $ \p -> run p $
+        query "MATCH (n:TestPoolTx) DELETE n" >> pure ()
+      liftIO $ destroyPool pool
+
+
 healthCheckTests :: TopSpec
 healthCheckTests = do
 
@@ -344,4 +388,5 @@ main :: IO ()
 main = runSandwichWithCommandLineArgs defaultOptions $ do
   integrationTests
   graphTypeTests
+  retryTransactionTests
   healthCheckTests

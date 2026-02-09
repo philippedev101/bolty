@@ -2,9 +2,11 @@
 {-# LANGUAGE RecordWildCards #-}
 
 module Database.Bolty.Pool
-  ( BoltPool
+  ( BoltPool(..)
   , PoolConfig(..)
   , defaultPoolConfig
+  , RetryConfig(..)
+  , defaultRetryConfig
   , createPool
   , destroyPool
   , withConnection
@@ -19,6 +21,26 @@ import           Database.Bolty.Connection.Type   (Pipe, ValidatedConfig)
 import qualified Database.Bolty.Connection.Pipe   as P
 
 
+-- | Configuration for retry logic on transient failures.
+data RetryConfig = RetryConfig
+  { maxRetries   :: !Int
+  -- ^ Maximum number of retry attempts. Default: 5.
+  , initialDelay :: !Int
+  -- ^ Initial delay in microseconds before first retry. Default: 200000 (200ms).
+  , maxDelay     :: !Int
+  -- ^ Maximum delay in microseconds between retries. Default: 5000000 (5s).
+  }
+  deriving (Show, Eq)
+
+-- | Default retry configuration: 5 retries, 200ms initial delay, 5s max delay.
+defaultRetryConfig :: RetryConfig
+defaultRetryConfig = RetryConfig
+  { maxRetries   = 5
+  , initialDelay = 200_000
+  , maxDelay     = 5_000_000
+  }
+
+
 -- | Configuration for the connection pool.
 data PoolConfig = PoolConfig
   { maxConnections :: Int
@@ -28,6 +50,8 @@ data PoolConfig = PoolConfig
   , maxPingRetries :: Int
   -- ^ Number of additional attempts after a ping failure. Default: 1.
   -- Total attempts = 1 + maxPingRetries.
+  , retryConfig    :: RetryConfig
+  -- ^ Retry configuration for transient failures. Default: 'defaultRetryConfig'.
   }
 
 -- | Default pool configuration: 10 max connections, 60 second idle timeout, 1 ping retry.
@@ -36,13 +60,15 @@ defaultPoolConfig = PoolConfig
   { maxConnections = 10
   , idleTimeout    = 60
   , maxPingRetries = 1
+  , retryConfig    = defaultRetryConfig
   }
 
 
--- | A pool of Neo4j connections with health-check configuration.
+-- | A pool of Neo4j connections with health-check and retry configuration.
 data BoltPool = BoltPool
-  { bpPool       :: !(Pool Pipe)
-  , bpMaxRetries :: !Int
+  { bpPool        :: !(Pool Pipe)
+  , bpMaxRetries  :: !Int
+  , bpRetryConfig :: !RetryConfig
   }
 
 
@@ -56,7 +82,7 @@ createPool cfg PoolConfig{..} = do
                   idleTimeout               -- idle timeout (seconds)
                   maxConnections            -- max resources
   pool <- Pool.newPool poolCfg
-  pure BoltPool { bpPool = pool, bpMaxRetries = maxPingRetries }
+  pure BoltPool { bpPool = pool, bpMaxRetries = maxPingRetries, bpRetryConfig = retryConfig }
 
 
 -- | Destroy the pool, closing all connections.

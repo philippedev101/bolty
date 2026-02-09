@@ -16,6 +16,7 @@ module Database.Bolty.Connection.Type
   , Credentials
   , Routing(..)
   , UserAgent(..)
+  , isTransient
   ) where
 
 import           Control.Exception               (Exception, SomeException, handle)
@@ -163,3 +164,9 @@ data UserAgent = UserAgent
   , version :: !T.Text
   }
   deriving (Eq)
+
+
+-- | Check if an error is a transient Neo4j failure that can be retried.
+isTransient :: Error -> Bool
+isTransient (ResponseErrorFailure code _) = "Neo.TransientError." `T.isPrefixOf` code
+isTransient _ = False

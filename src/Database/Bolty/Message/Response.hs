@@ -3,25 +3,29 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE ApplicativeDo #-}
 
-module Database.Bolty.Message.Response where
+module Database.Bolty.Message.Response
+  ( Response(..)
+  , Failure(..)
+  , SuccessHello(..)
+  , SuccessRun(..), successFields
+  , SuccessRunAutoCommitTransaction(..)
+  , SuccessRunExplicitTransaction(..)
+  , makeResponseRunAutoCommitTransaction
+  , SuccessDiscard(..), SuccessDiscardLast(..)
+  , SuccessPull(..), PullInfos(..)
+  , makeSuccessPull, mapToSuccessPull
+  , SuccessCommit(..)
+  , SuccessRoute(..), Server(..)
+  ) where
 
-import qualified Data.PackStream as PS
-import qualified Data.PackStream.Integer as PS
-import Data.PackStream.Ps as PS
-import qualified Data.Vector as V
-import Data.HashMap.Lazy (HashMap)
-import qualified Data.HashMap.Lazy as H
-import qualified Data.Text as T
-import Data.Map (Map)
-import qualified Data.Map as Map
-import Data.Int (Int64)
-import Database.Bolty.Util
-import qualified Data.ByteString as BS
-import Database.Bolty.Value.Type
-import           Control.Monad.Trans           (MonadIO)
-import           GHC.Stack                     (HasCallStack)
-import Database.Bolty.Connection.Type
-import Database.Bolty.Record
+import           Data.Int                      (Int64)
+import qualified Data.HashMap.Lazy             as H
+import qualified Data.Text                     as T
+import qualified Data.Vector                   as V
+
+import qualified Data.PackStream               as PS
+import           Data.PackStream.Ps            as PS
+import           Database.Bolty.Record         (Record)
 
 -- the server always responds with one summary message if the connection is still open
 -- the server always responds with zero or more detail messages before sending a summary message
@@ -60,28 +64,16 @@ makeSuccessPull records map = do
   bookmark <- PS.lookupMaybeError "bookmark" map
   t_last <- PS.lookupMaybeError "t_last" map
   type_ <- PS.lookupMaybeError "type" map
-  stats <- PS.lookupMaybeError "stats" map
-  plan <- PS.lookupMaybeError "plan" map
-  profile <- PS.lookupMaybeError "profile" map
-  notifications <- PS.lookupMaybeError "notifications" map
   db <- PS.lookupMaybeError "db" map
+  let stats = H.lookup "stats" map
+  let plan = H.lookup "plan" map
+  let profile = H.lookup "profile" map
+  let notifications = H.lookup "notifications" map
   let infos = PullInfos{bookmark, t_last, type_, stats, plan, profile, notifications, db}
   pure $ SuccessPull{records, infos}
 
 
 
-
-
--- data GenericSuccess = GenericSuccess
---   { metadata ::
---   }
--- instance PS.PackStream GenericSuccess where
---   toPs (Success map) = PsDictionary map
---   fromPs (PsDictionary map) =
---     if H.member "metadata" map then
---       PS.Success $ Success map
---     else
---       PS.Error "expected \"metadata\" in Success response"
 
 
 data Failure = Failure
@@ -106,8 +98,6 @@ data SuccessHello = SuccessHello
   , hints :: !(H.HashMap T.Text Ps)
   -- ^ set of optional configuration hints to be considered by the driver
   }
-
--- data SuccessReset = SuccessReset
 
 data SuccessRun
   = AutoCommitTransaction SuccessRunAutoCommitTransaction
@@ -146,14 +136,14 @@ data SuccessDiscardLast = SuccessDiscardLast
 
 mapToSuccessPull :: V.Vector Record -> H.HashMap T.Text Ps -> PS.Result SuccessPull
 mapToSuccessPull records map = do
-  bookmark :: T.Text                              <- PS.lookupWithError "bookmark" map "could not find\"bookmark\" in Pull response"
-  t_last :: Int64                                 <- PS.lookupWithError "t_last" map "could not find\"t_last\" in Pull response"
-  type_ :: T.Text                                 <- PS.lookupWithError "type" map "could not find\"type\" in Pull response"
-  stats :: H.HashMap T.Text Ps                    <- PS.lookupWithError "stats" map "could not find\"stats\" in Pull response"
-  plan :: H.HashMap T.Text Ps                     <- PS.lookupWithError "plan" map "could not find\"plan\" in Pull response"
-  profile :: H.HashMap T.Text Ps                  <- PS.lookupWithError "profile" map "could not find\"profile\" in Pull response"
-  notifications :: V.Vector (H.HashMap T.Text Ps) <- PS.lookupWithError "notifications" map "could not find\"notifications\" in Pull response"
-  db :: T.Text                                    <- PS.lookupWithError "db" map "could not find\"db\" in Pull response"
+  bookmark :: T.Text <- PS.lookupWithError "bookmark" map "could not find \"bookmark\" in Pull response"
+  t_last :: Int64    <- PS.lookupWithError "t_last" map "could not find \"t_last\" in Pull response"
+  type_ :: T.Text    <- PS.lookupWithError "type" map "could not find \"type\" in Pull response"
+  db :: T.Text       <- PS.lookupWithError "db" map "could not find \"db\" in Pull response"
+  let stats         = H.lookup "stats" map
+  let plan          = H.lookup "plan" map
+  let profile       = H.lookup "profile" map
+  let notifications = H.lookup "notifications" map
   let infos = PullInfos{bookmark, t_last, type_, stats, plan, profile, notifications, db}
   pure $ SuccessPull{records, infos}
 
@@ -172,27 +162,23 @@ data PullInfos = PullInfos
   -- ^ the time, specified in ms, which the last record in the result stream is consumed after.
   , type_ :: !T.Text
   -- ^ the type of the statement, e.g. "r" for read-only statement, "w" for write-only statement, "rw" for read-and-write, and "s" for schema only.
-  , stats :: !(H.HashMap T.Text Ps)
-  -- ^ counter information, such as db-hits etc.
-  , plan :: !(H.HashMap T.Text Ps)
-  -- ^ plan result.
-  , profile :: !(H.HashMap T.Text Ps)
-  -- ^ profile result.
-  , notifications :: !(V.Vector (H.HashMap T.Text Ps))
-  -- ^ a list of all notifications generated during execution of this statement. May be omitted if no notifications exist. In v3, this field is notifications::Dictionary.
+  , stats :: !(Maybe Ps)
+  -- ^ counter information, such as db-hits etc. May be omitted.
+  , plan :: !(Maybe Ps)
+  -- ^ plan result. May be omitted.
+  , profile :: !(Maybe Ps)
+  -- ^ profile result. May be omitted.
+  , notifications :: !(Maybe Ps)
+  -- ^ a list of all notifications generated during execution of this statement. May be omitted.
   , db :: !T.Text
   -- ^ the database name where the query was executed (v4.0+).
   }
-
--- data SuccessBegin = SuccessBegin
 
 data SuccessCommit = SuccessCommit
   { bookmark :: !T.Text
   -- ^ the bookmark after committing this transaction.
   }
 
-
--- data SuccessRollback = SuccessRollback
 
 data SuccessRoute = SuccessRoute
   { ttl :: !Int64

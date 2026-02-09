@@ -1,22 +1,19 @@
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE OverloadedStrings #-}
+module Database.Bolty.Record
+  ( Record
+  , lookupField
+  ) where
 
-module Database.Bolty.Record where
+import qualified Data.Text   as T
+import qualified Data.Vector as V
 
-import           Database.Bolty.Value.Type
--- import           Database.Bolty.Value.Instances      ()
-import           Database.Bolty.Connection.Type
-
-import           Control.Monad.Except               (MonadError (..), withExceptT)
-import           Data.Map.Strict                    (Map)
-import qualified Data.Map.Strict               as M (lookup)
-import           Data.Text                          (Text)
-import Data.Vector as V
-
-import Prelude
-
-
+import           Database.Bolty.Value.Type (Bolt)
 
 
 type Record = V.Vector Bolt
+
+
+-- | Look up a field value by column name, given the column name vector
+-- from the query's SuccessRun response.
+lookupField :: V.Vector T.Text -> T.Text -> Record -> Maybe Bolt
+lookupField columns name record =
+  V.elemIndex name columns >>= (record V.!?)

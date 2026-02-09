@@ -7,27 +7,31 @@
 
 
 
-module Database.Bolty.Message.Request where
+module Database.Bolty.Message.Request
+  ( Request(..)
+  , Hello(..)
+  , RunExplicitTransaction(..)
+  , RunAutoCommitTransaction(..), defaultRunAutoCommitTransaction
+  , Discard(..)
+  , Begin(..)
+  , Pull(..), defaultPull
+  , Route(..)
+  , RouteExtra(..)
+  , RunExtra(..), defaultRunExtra
+  ) where
 
-import Data.PackStream
-import Data.PackStream.Integer
-import Data.PackStream.Ps
-import qualified Data.Vector as V
-import Data.HashMap.Lazy (HashMap)
-import qualified Data.HashMap.Lazy as H
-import qualified Data.Text as T
-import Data.Map (Map)
-import qualified Data.Map as Map
-import Data.Int (Int64)
-import Database.Bolty.Util
-import Data.Word
-import Database.Bolty.Connection.Type
-import Data.PackStream.Generic
-import GHC.Generics (Generic)
-import Data.Binary
-import TextShow
-import Data.PackStream.Get.Internal
-import Database.Bolty.Connection.Instances
+import           Data.HashMap.Lazy              (HashMap)
+import           Data.Int                      (Int64)
+import           GHC.Generics                  (Generic)
+import qualified Data.HashMap.Lazy             as H
+import qualified Data.Text                     as T
+import qualified Data.Vector                   as V
+
+import           Data.PackStream
+import           Data.PackStream.Generic       (genericToPs, genericFromPs)
+import           Data.PackStream.Ps
+import           Database.Bolty.Connection.Instances ()
+import           Database.Bolty.Connection.Type (UserAgent(..), Scheme(..), Routing(..))
 
 
 -- the client sends a message
@@ -199,12 +203,11 @@ instance PackStream Begin where
     , ("imp_user", toPs imp_user)
     ]
   toBinary run_extra = putPs $ toPs run_extra
-  fromPs = withDictionary "RunExtra" f
+  fromPs = withDictionary "Begin" f
     where f map = do
-            bookmarks :: V.Vector T.Text <- lookupWithError "bookmarks" map "\"bookmarks\" not found in RunExtra"
-            -- tx_timeout :: Int64 <- lookupWithError "tx_timeout" map "\"tx_timeout\" not found in RunExtra"
+            bookmarks :: V.Vector T.Text <- lookupWithError "bookmarks" map "\"bookmarks\" not found in Begin"
             tx_timeout :: Maybe Int64 <- lookupMaybe "tx_timeout" map
-            tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in RunExtra"
+            tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in Begin"
             mode :: Char <- fromPsMode map
             db :: (Maybe T.Text) <- lookupMaybe "db" map
             imp_user :: Maybe T.Text <- lookupMaybe "imp_user" map
@@ -280,7 +283,6 @@ instance PackStream RunExtra where
   fromPs = withDictionary "RunExtra" f
     where f map = do
             bookmarks :: V.Vector T.Text <- lookupWithError "bookmarks" map "\"bookmarks\" not found in RunExtra"
-            -- tx_timeout :: Int64 <- lookupWithError "tx_timeout" map "\"tx_timeout\" not found in RunExtra"
             tx_timeout :: Maybe Int64 <- lookupMaybe "tx_timeout" map
             tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in RunExtra"
             mode :: Char <- fromPsMode map
@@ -296,11 +298,6 @@ fromPsMode map = do
     Success $ T.head mode
   else
     Error "\"mode\" in RunExtra should be a single character of either 'r' or 'w'"
-
--- data Result a = Error Text
---               | Success a
-
-
 
 
 helloToPs :: Hello -> Ps

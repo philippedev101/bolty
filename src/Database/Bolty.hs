@@ -1,58 +1,176 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 module Database.Bolty
-  ( Config
+  ( -- * Configuration
+    Config(..)
+  , ValidatedConfig
   , validateConfig
+  , Scheme(..)
+  , Routing(..)
+  , UserAgent(..)
+  , Version(..)
+    -- * Connection
+  , Pipe
   , connect
+  , close
+  , reset
+    -- * Running actions
+  , BoltActionT
+  , run
+  , runE
+    -- * Queries
+  , query
+  , queryP
+  , query'
+  , queryP'
+    -- * Transactions
+  , begin
+  , commit
+  , rollback
+  , withTransaction
+    -- * Types
+  , Bolt(..)
+  , Record
+  , lookupField
+  , Error(..)
+    -- * Bolt value extractors
+  , asNull, asBool, asInt, asFloat, asBytes, asText
+  , asList, asDict, asNode, asRelationship, asPath
+    -- * Response types
+  , SuccessPull(..)
+  , PullInfos(..)
+    -- * PackStream re-exports
+  , Ps(..)
   ) where
-    -- ( BoltActionT
-    -- , BoltError (..), UnpackError (..)
-    -- , connect, close, reset
-    -- , run, runE, queryP, query, queryP_, query_
-    -- , transact
-    -- , (=:), props
-    -- , Pipe
-    -- , BoltCfg (..)
-    -- , Value (..), IsValue (..), Structure (..), Record, RecordValue (..), exact, exactMaybe, at
-    -- , maybeAt, Node (..), Relationship (..), URelationship (..), Path (..)
-    -- ) where
 
-import           Database.Bolty.Connection hiding (query, queryP)
-import           Database.Bolty.Connection.Pipe
+import           Database.Bolty.Connection          (querySL)
+import           Database.Bolty.Connection.Config   (validateConfig)
+import qualified Database.Bolty.Connection.Pipe     as P
 import           Database.Bolty.Connection.Type
-import Database.Bolty.Connection.Config
+import           Database.Bolty.Message.Request     (Request(..)
+                                                   , Begin(Begin))
+import           Database.Bolty.Message.Response
 import           Database.Bolty.Record
--- import           Database.Bolty.Transaction
--- import           Database.Bolty.Value.Instances ()
-import           Database.Bolty.Value.Type
+import           Database.Bolty.Value.Type          (Bolt(..), asNull, asBool, asInt, asFloat
+                                                    , asBytes, asText, asList, asDict
+                                                    , asNode, asRelationship, asPath)
+import           Database.Bolty.Connection.Version  (Version(..))
 
-import           Data.Text                     (Text)
-import           Data.Map.Strict               (Map)
-import           Control.Monad.Trans           (MonadIO)
-import           GHC.Stack                     (HasCallStack)
-import Debug.Trace
-import Prelude
-import qualified Data.HashMap.Lazy as H
-import qualified Data.Vector as V
-import Data.PackStream
-import Database.Bolty.Message.Response
+import           Control.Exception                  (throwIO)
+import           Control.Monad.Except               (MonadError(..), runExceptT)
+import           Control.Monad.Reader               (MonadReader(..), runReaderT)
+import           Control.Monad.Trans                (MonadIO(..))
+import           Data.Text                          (Text)
+import           GHC.Stack                          (HasCallStack)
+import qualified Data.HashMap.Lazy                  as H
+import qualified Data.Vector                        as V
+import           Data.PackStream.Ps                 (Ps(..))
 
 
--- |Runs Cypher query and returns list of obtained 'Record's.
-query :: MonadIO m => HasCallStack => Text -> BoltActionT m (V.Vector Record)
-query cypher = do
-  traceM "query"
-  fmap records $ querySL cypher H.empty
+-- | Connect to a Neo4j server using a validated configuration.
+connect :: (MonadIO m, HasCallStack) => ValidatedConfig -> m Pipe
+connect = P.connect
 
--- |Runs Cypher query with parameters and returns list of obtained 'Record's.
-queryP :: MonadIO m => HasCallStack => Text -> H.HashMap Text Ps -> BoltActionT m (V.Vector Record)
+
+-- | Close a connection to a Neo4j server.
+close :: (MonadIO m, HasCallStack) => Pipe -> m ()
+close = P.close
+
+
+-- | Reset the connection state after an error.
+reset :: (MonadIO m, HasCallStack) => Pipe -> m ()
+reset = P.reset
+
+
+-- | Run a 'BoltActionT' action, returning either an 'Error' or the result.
+runE :: MonadIO m => HasCallStack => Pipe -> BoltActionT m a -> m (Either Error a)
+runE pipe action = runExceptT (runReaderT (runBoltActionT action) pipe)
+
+
+-- | Run a 'BoltActionT' action, throwing on error.
+run :: MonadIO m => HasCallStack => Pipe -> BoltActionT m a -> m a
+run pipe action = do
+  result <- runE pipe action
+  case result of
+    Right x -> pure x
+    Left e  -> liftIO $ throwIO e
+
+
+-- | Run a Cypher query and return the result records.
+query :: (MonadIO m, HasCallStack) => Text -> BoltActionT m (V.Vector Record)
+query cypher = fmap records $ querySL cypher H.empty
+
+
+-- | Run a Cypher query with parameters and return the result records.
+queryP :: (MonadIO m, HasCallStack) => Text -> H.HashMap Text Ps -> BoltActionT m (V.Vector Record)
 queryP cypher params = fmap records $ querySL cypher params
 
 
--- |Runs Cypher query and returns records and all of the query information.
-query' :: MonadIO m => HasCallStack => Text -> BoltActionT m SuccessPull
-query' cypher = do
-  traceM "query"
-  querySL cypher H.empty
+-- | Run a Cypher query and return the full response (records + metadata).
+query' :: (MonadIO m, HasCallStack) => Text -> BoltActionT m SuccessPull
+query' cypher = querySL cypher H.empty
 
--- |Runs Cypher query with parameters and returns records and all of the query information.
-queryP' :: MonadIO m => HasCallStack => Text -> H.HashMap Text Ps -> BoltActionT m SuccessPull
+
+-- | Run a Cypher query with parameters and return the full response (records + metadata).
+queryP' :: (MonadIO m, HasCallStack) => Text -> H.HashMap Text Ps -> BoltActionT m SuccessPull
 queryP' cypher params = querySL cypher params
+
+
+-- | Begin an explicit transaction.
+begin :: (MonadIO m, HasCallStack) => BoltActionT m ()
+begin = do
+  pipe <- ask
+  liftE $ P.flush pipe $ RBegin defaultBegin
+  response <- P.fetch pipe
+  case response of
+    RSuccess _ -> pure ()
+    RFailure (Failure{code, message}) -> do
+      P.reset pipe
+      throwError $ ResponseErrorFailure code message
+    _ -> do
+      P.reset pipe
+      throwError $ WrongMessageFormat "Unexpected response to BEGIN"
+  where
+    defaultBegin = Begin V.empty Nothing H.empty 'w' Nothing Nothing
+
+
+-- | Commit the current explicit transaction.
+commit :: (MonadIO m, HasCallStack) => BoltActionT m ()
+commit = do
+  pipe <- ask
+  liftE $ P.flush pipe RCommit
+  response <- P.fetch pipe
+  case response of
+    RSuccess _ -> pure ()
+    RFailure (Failure{code, message}) -> do
+      P.reset pipe
+      throwError $ ResponseErrorFailure code message
+    _ -> do
+      P.reset pipe
+      throwError $ WrongMessageFormat "Unexpected response to COMMIT"
+
+
+-- | Rollback the current explicit transaction.
+rollback :: (MonadIO m, HasCallStack) => BoltActionT m ()
+rollback = do
+  pipe <- ask
+  liftE $ P.flush pipe RRollback
+  response <- P.fetch pipe
+  case response of
+    RSuccess _ -> pure ()
+    RFailure (Failure{code, message}) -> do
+      P.reset pipe
+      throwError $ ResponseErrorFailure code message
+    _ -> do
+      P.reset pipe
+      throwError $ WrongMessageFormat "Unexpected response to ROLLBACK"
+
+
+-- | Run an action inside an explicit transaction. Automatically commits on success
+-- and rolls back on failure.
+withTransaction :: (MonadIO m, HasCallStack) => BoltActionT m a -> BoltActionT m a
+withTransaction action = do
+  begin
+  result <- action
+  commit
+  pure result

@@ -1,6 +1,6 @@
 cabal-version: 1.12
 
--- This file has been generated from package.yaml by hpack version 0.36.0.
+-- This file has been generated from package.yaml by hpack version 0.38.1.
 --
 -- see: https://github.com/sol/hpack
 
@@ -12,11 +12,14 @@ category:       Database
 homepage:       https://github.com/philippedev101/bolty#readme
 bug-reports:    https://github.com/philippedev101/bolty/issues
 author:         philippedev101
-maintainer:     philippedev101
+maintainer:     philippedev101@gmail.com
 copyright:      (c) 2023 philippedev101
-license:        BSD3
+license:        Apache-2.0
 license-file:   LICENSE
 build-type:     Simple
+extra-source-files:
+    readme.md
+    changelog.md
 
 source-repository head
   type: git
@@ -45,20 +48,13 @@ library
       src
   ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe
   build-depends:
-      aeson
-    , base >=4.7 && <5
+      base >=4.7 && <5
     , binary
     , bytestring
-    , containers
     , crypton-connection
-    , data-binary-ieee754
     , data-default
-    , deepseq
-    , deepseq-generics
     , extra
-    , indexed
     , mtl
-    , network
     , packstream
     , split
     , text
@@ -78,25 +74,22 @@ test-suite bolty-test
       test
   ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
   build-depends:
-      aeson
-    , base >=4.7 && <5
+      base >=4.7 && <5
     , binary
     , bolty
     , bytestring
-    , containers
     , crypton-connection
-    , data-binary-ieee754
     , data-default
-    , deepseq
-    , deepseq-generics
     , extra
     , mtl
-    , network
+    , packstream
     , sandwich
     , split
     , text
     , text-show
+    , unordered-containers
     , validation-selective
+    , vector
     , word8
   default-language: GHC2021
 
@@ -109,23 +102,17 @@ benchmark bolty-bench
       bench
   ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
   build-depends:
-      aeson
-    , base
+      base
     , base64-bytestring
     , binary
     , bolty
     , bytestring
-    , containers
     , criterion
     , crypton-connection
-    , data-binary-ieee754
     , data-default
-    , deepseq
-    , deepseq-generics
     , extra
     , hspec
     , mtl
-    , network
     , split
     , text
     , text-show

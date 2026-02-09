@@ -5,7 +5,7 @@
 
 module Main where
 
-import           Control.Exception                 (try, SomeException)
+import           Control.Exception                 (SomeException, fromException, try)
 import           Control.Monad.IO.Class            (liftIO)
 import           Test.Sandwich
 
@@ -392,9 +392,90 @@ healthCheckTests = do
       liftIO $ destroyPool pool
 
 
+-- | Config for the no-auth Neo4j instance (NEO4J_NOAUTH_PORT, default 7689)
+noAuthConfig :: IO Config
+noAuthConfig = do
+  h <- maybe "127.0.0.1" T.pack <$> lookupEnv "NEO4J_HOST"
+  p <- maybe 7689 read <$> lookupEnv "NEO4J_NOAUTH_PORT"
+  pure def
+    { host    = h
+    , port    = p
+    , scheme  = None
+    , use_tls = False
+    }
+
+
+getNoAuthConfig :: IO ValidatedConfig
+getNoAuthConfig = do
+  cfg <- noAuthConfig
+  case validateConfig cfg of
+    Val.Failure errs -> fail $ "Config invalid: " <> show errs
+    Val.Success vc   -> pure vc
+
+
+withNoAuthPipe :: (Pipe -> IO a) -> IO a
+withNoAuthPipe f = do
+  cfg <- getNoAuthConfig
+  pipe <- connect cfg
+  result <- f pipe
+  close pipe
+  pure result
+
+
+-- | Check if an Error is AuthentificationFailed
+isAuthFailed :: SomeException -> Bool
+isAuthFailed e = case fromException e of
+  Just AuthentificationFailed -> True
+  _                           -> False
+
+
+authSchemeTests :: TopSpec
+authSchemeTests = do
+
+  describe "Auth schemes" $ do
+
+    it "connects with None scheme to no-auth server" $ do
+      result <- liftIO $ withNoAuthPipe $ \p -> run p $ query "RETURN 1 AS n"
+      V.length result `shouldBe` 1
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure $ "Expected integer, got: " <> show (V.head $ V.head result)
+
+    it "None scheme fails on auth-required server" $ do
+      cfg <- liftIO testConfig
+      let noneConfig = cfg { scheme = None }
+      case validateConfig noneConfig of
+        Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
+        Val.Success vc   -> do
+          result :: Either SomeException () <- liftIO $ try $ do
+            pipe <- connect vc
+            _ <- run pipe $ query "RETURN 1"
+            close pipe
+          case result of
+            Left e | isAuthFailed e -> pure ()
+            Left e  -> expectationFailure $ "Expected AuthentificationFailed, got: " <> show e
+            Right _ -> expectationFailure "Expected authentication to fail"
+
+    it "Basic auth with wrong password fails" $ do
+      cfg <- liftIO testConfig
+      let badConfig = cfg { scheme = Basic "neo4j" "wrongpassword" }
+      case validateConfig badConfig of
+        Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
+        Val.Success vc   -> do
+          result :: Either SomeException () <- liftIO $ try $ do
+            pipe <- connect vc
+            _ <- run pipe $ query "RETURN 1"
+            close pipe
+          case result of
+            Left e | isAuthFailed e -> pure ()
+            Left e  -> expectationFailure $ "Expected AuthentificationFailed, got: " <> show e
+            Right _ -> expectationFailure "Expected authentication to fail"
+
+
 main :: IO ()
 main = runSandwichWithCommandLineArgs defaultOptions $ do
   integrationTests
   graphTypeTests
   retryTransactionTests
   healthCheckTests
+  authSchemeTests

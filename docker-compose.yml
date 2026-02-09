@@ -12,6 +12,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 30s
 
   neo4j44:
     image: neo4j:4.4-community
@@ -25,3 +26,17 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  neo4j-noauth:
+    image: neo4j:5-community
+    ports:
+      - "7689:7687"
+      - "7476:7474"
+    environment:
+      NEO4J_AUTH: none
+    healthcheck:
+      test: ["CMD", "cypher-shell", "RETURN 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s

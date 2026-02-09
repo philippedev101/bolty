@@ -38,6 +38,7 @@ library
       Database.Bolty.Connection.Version
       Database.Bolty.Message.Request
       Database.Bolty.Message.Response
+      Database.Bolty.Pool
       Database.Bolty.Record
       Database.Bolty.Util
       Database.Bolty.Value.Helpers
@@ -56,6 +57,7 @@ library
     , extra
     , mtl
     , packstream
+    , resource-pool
     , split
     , text
     , text-show

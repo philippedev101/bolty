@@ -11,6 +11,20 @@ packages:
       size: 697
   original:
     hackage: validation-selective-0.2.0.0
+- completed:
+    hackage: persist-0.1.1.5@sha256:953ad98e8c7befe400b1a78696250de19b11a268fe1a4d8fb0c25fcf4dd985dc,2411
+    pantry-tree:
+      sha256: d30e32d6a4be8ab447b11e188b59e4769939179035eb4c99c1441300b93e3abf
+      size: 451
+  original:
+    hackage: persist-0.1.1.5
+- completed:
+    hackage: flatparse-0.5.2.0@sha256:71c3fd3256a4d8159166f7e9576040a422b9f1461e7921781f8381ea1d1c5c08,4571
+    pantry-tree:
+      sha256: a858cd2994bd4dca5b32d78580d967b907ec2f3dcf0f591bbb487fbca2a689a0
+      size: 2341
+  original:
+    hackage: flatparse-0.5.2.0
 snapshots:
 - completed:
     sha256: d141b089a21d9873b5febdf7c53296fb799b7fb602b9d3b003c022a81cc1cc01

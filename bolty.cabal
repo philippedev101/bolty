@@ -127,6 +127,12 @@ benchmark bolty-bench
   type: exitcode-stdio-1.0
   main-is: Main.hs
   other-modules:
+      PackStream.Backend.Binary
+      PackStream.Backend.BytebuildBytesmith
+      PackStream.Backend.Cereal
+      PackStream.Backend.FlatparseBSB
+      PackStream.Backend.Persist
+      PackStream.TestData
       Paths_bolty
   hs-source-dirs:
       bench
@@ -135,17 +141,28 @@ benchmark bolty-bench
       base
     , base64-bytestring
     , binary
-    , bolty
+    , bytebuild
+    , byteslice
+    , bytesmith
     , bytestring
+    , cereal
     , criterion
     , crypton-connection
     , data-default
+    , deepseq
     , extra
-    , hspec
+    , flatparse
+    , hashable
+    , int-cast
     , mtl
+    , packstream
+    , persist
+    , primitive
     , split
     , text
     , text-show
+    , unordered-containers
     , validation-selective
+    , vector
     , word8
   default-language: GHC2021

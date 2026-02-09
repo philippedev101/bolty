@@ -97,9 +97,20 @@ benchmarks:
       - binary
       - bytestring
       - criterion
-      - data-default
-      - bolty
-      - hspec
+      - deepseq
+      - packstream
+      - text
+      - vector
+      - unordered-containers
+      - hashable
+      - int-cast
+      - cereal
+      - persist
+      - bytebuild
+      - bytesmith
+      - byteslice
+      - primitive
+      - flatparse
     ghc-options:
       - -threaded
       - -rtsopts

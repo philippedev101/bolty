@@ -6,6 +6,7 @@ module Main where
 import           Test.Sandwich
 
 import           Data.Default                      (def)
+import           Data.Int                          (Int64)
 import qualified Data.HashMap.Lazy                 as H
 import qualified Data.Text                         as T
 import qualified Data.Vector                       as V
@@ -15,6 +16,10 @@ import           Data.PackStream.Ps                (Ps(..), PackStream(..))
 import           Data.PackStream                   (pack, unpack)
 import qualified Data.PackStream.Result            as R
 import           Database.Bolty hiding             (Error)
+import           Database.Bolty.Value.Type        (Node(..), Relationship(..), UnboundRelationship(..)
+                                                  , Path(..), Date(..), Time(..), LocalTime(..)
+                                                  , DateTime(..), DateTimeZoneId(..), LocalDateTime(..)
+                                                  , Duration(..), Point2D(..), Point3D(..))
 import           Database.Bolty.Message.Request    (Request(..), Hello(..))
 import           Database.Bolty.Message.Response   (Response(..))
 
@@ -338,6 +343,94 @@ messageTests = describe "Message serialization" $ do
       Right ps' -> ps' `shouldBe` ps
 
 
+-- = Structure round-trip tests
+
+structureRoundTripTests :: TopSpec
+structureRoundTripTests = describe "Structure round-trips" $ do
+
+  it "round-trips Node" $ do
+    let node = Node 42 (V.fromList ["Person", "Employee"])
+                 (H.fromList [("name", PsString "Alice"), ("age", PsInteger 30)])
+                 "4:abc:42"
+    (fromPs (toPs node) :: R.Result Node) `shouldBe` R.Success node
+
+  it "round-trips Relationship" $ do
+    let rel = Relationship 1 10 20 "KNOWS"
+                (H.fromList [("since", PsInteger 2020)])
+                "4:abc:1" "4:abc:10" "4:abc:20"
+    (fromPs (toPs rel) :: R.Result Relationship) `shouldBe` R.Success rel
+
+  it "round-trips UnboundRelationship" $ do
+    let urel = UnboundRelationship 5 "LIKES" H.empty "4:abc:5"
+    (fromPs (toPs urel) :: R.Result UnboundRelationship) `shouldBe` R.Success urel
+
+  it "round-trips Path" $ do
+    let n1 = Node 1 (V.singleton "A") H.empty "4:abc:1"
+    let n2 = Node 2 (V.singleton "B") H.empty "4:abc:2"
+    let r1 = UnboundRelationship 10 "TO" H.empty "4:abc:10"
+    let path = Path (V.fromList [n1, n2]) (V.singleton r1) (V.fromList [1, 1])
+    (fromPs (toPs path) :: R.Result Path) `shouldBe` R.Success path
+
+  it "round-trips Date" $ do
+    let d = Date 19738
+    (fromPs (toPs d) :: R.Result Date) `shouldBe` R.Success d
+
+  it "round-trips Time" $ do
+    let t = Time 43200000000000 3600
+    (fromPs (toPs t) :: R.Result Time) `shouldBe` R.Success t
+
+  it "round-trips LocalTime" $ do
+    let lt = LocalTime 43200000000000
+    (fromPs (toPs lt) :: R.Result LocalTime) `shouldBe` R.Success lt
+
+  it "round-trips DateTime" $ do
+    let dt = DateTime 1705312800 0 3600
+    (fromPs (toPs dt) :: R.Result DateTime) `shouldBe` R.Success dt
+
+  it "round-trips DateTimeZoneId" $ do
+    let dtz = DateTimeZoneId 1705312800 0 "Europe/Paris"
+    (fromPs (toPs dtz) :: R.Result DateTimeZoneId) `shouldBe` R.Success dtz
+
+  it "round-trips LocalDateTime" $ do
+    let ldt = LocalDateTime 1705312800 500000000
+    (fromPs (toPs ldt) :: R.Result LocalDateTime) `shouldBe` R.Success ldt
+
+  it "round-trips Duration" $ do
+    let dur = Duration 14 10 3600 0
+    (fromPs (toPs dur) :: R.Result Duration) `shouldBe` R.Success dur
+
+  it "round-trips Point2D" $ do
+    let p = Point2D 7203 1.5 2.5
+    (fromPs (toPs p) :: R.Result Point2D) `shouldBe` R.Success p
+
+  it "round-trips Point3D" $ do
+    let p = Point3D 9157 1.0 2.0 3.0
+    (fromPs (toPs p) :: R.Result Point3D) `shouldBe` R.Success p
+
+  it "Node structure dispatches correctly through Bolt" $ do
+    let node = Node 42 (V.fromList ["Person"])
+                 (H.fromList [("name", PsString "Alice")])
+                 "4:abc:42"
+    let ps = toPs node
+    case (fromPs ps :: R.Result Bolt) of
+      R.Success (BoltNode n) -> n `shouldBe` node
+      other -> expectationFailure $ "Expected BoltNode, got: " <> show other
+
+  it "Date structure dispatches correctly through Bolt" $ do
+    let d = Date 19738
+    let ps = toPs d
+    case (fromPs ps :: R.Result Bolt) of
+      R.Success (BoltDate d') -> d' `shouldBe` d
+      other -> expectationFailure $ "Expected BoltDate, got: " <> show other
+
+  it "Point2D structure dispatches correctly through Bolt" $ do
+    let p = Point2D 7203 1.5 2.5
+    let ps = toPs p
+    case (fromPs ps :: R.Result Bolt) of
+      R.Success (BoltPoint2D p') -> p' `shouldBe` p
+      other -> expectationFailure $ "Expected BoltPoint2D, got: " <> show other
+
+
 -- = Main
 
 main :: IO ()
@@ -348,3 +441,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   recordTests
   packstreamRoundTripTests
   messageTests
+  structureRoundTripTests

@@ -1,3 +1,5 @@
+{-# LANGUAGE DisambiguateRecordFields #-}
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -13,6 +15,8 @@ import qualified Data.Vector                       as V
 import qualified Validation                        as Val
 
 import           Database.Bolty
+import           Database.Bolty.Value.Type         (Node(..), Relationship(..), Path(..)
+                                                   , Date(..), Point2D(..))
 import           Data.PackStream.Ps                (Ps(..))
 
 
@@ -216,5 +220,77 @@ integrationTests = do
       liftIO $ withPipe $ \p -> run p $ query "MATCH (n:TestTxParam) DELETE n" >> pure ()
 
 
+graphTypeTests :: TopSpec
+graphTypeTests = do
+
+  describe "Graph type queries" $ do
+
+    it "returns a Node" $ do
+      result <- liftIO $ withPipe $ \p -> run p $ do
+        query "CREATE (n:TestGraphNode {name: 'Alice', age: 30}) RETURN n"
+      V.length result `shouldBe` 1
+      case asNode (V.head $ V.head result) of
+        Just Node{labels, properties, element_id} -> do
+          V.toList labels `shouldContain` ["TestGraphNode"]
+          case H.lookup "name" properties of
+            Just (PsString n) -> n `shouldBe` "Alice"
+            _                 -> expectationFailure "Expected name property"
+          element_id `shouldNotBe` ""
+        Nothing -> expectationFailure $ "Expected BoltNode, got: " <> show (V.head $ V.head result)
+      -- Cleanup
+      liftIO $ withPipe $ \p -> run p $ query "MATCH (n:TestGraphNode) DELETE n" >> pure ()
+
+    it "returns a Relationship" $ do
+      liftIO $ withPipe $ \p -> run p $ do
+        query "CREATE (a:TestGraphRelA)-[r:KNOWS {since: 2020}]->(b:TestGraphRelB) RETURN r"
+      result <- liftIO $ withPipe $ \p -> run p $
+        query "MATCH (a:TestGraphRelA)-[r:KNOWS]->(b:TestGraphRelB) RETURN r"
+      V.length result `shouldBe` 1
+      case asRelationship (V.head $ V.head result) of
+        Just Relationship{type_, properties} -> do
+          type_ `shouldBe` "KNOWS"
+          case H.lookup "since" properties of
+            Just (PsInteger n) -> n `shouldBe` 2020
+            _                  -> expectationFailure "Expected since property"
+        Nothing -> expectationFailure $ "Expected BoltRelationship, got: " <> show (V.head $ V.head result)
+      -- Cleanup
+      liftIO $ withPipe $ \p -> run p $ query "MATCH (a:TestGraphRelA)-[r]->(b:TestGraphRelB) DELETE r, a, b" >> pure ()
+
+    it "returns a Path" $ do
+      liftIO $ withPipe $ \p -> run p $ do
+        query "CREATE (a:TestPath {name: 'start'})-[:STEP]->(b:TestPath {name: 'end'})"
+      result <- liftIO $ withPipe $ \p -> run p $
+        query "MATCH p=(a:TestPath)-[*]->(b:TestPath) RETURN p"
+      V.length result `shouldBe` 1
+      case asPath (V.head $ V.head result) of
+        Just path -> do
+          V.length (nodes path) `shouldBe` 2
+          V.length (rels path) `shouldBe` 1
+        Nothing -> expectationFailure $ "Expected BoltPath, got: " <> show (V.head $ V.head result)
+      -- Cleanup
+      liftIO $ withPipe $ \p -> run p $ query "MATCH (n:TestPath) DETACH DELETE n" >> pure ()
+
+    it "returns a Date" $ do
+      result <- liftIO $ withPipe $ \p -> run p $
+        query "RETURN date('2024-01-15') AS d"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltDate d -> days d `shouldBe` 19737
+        other      -> expectationFailure $ "Expected BoltDate, got: " <> show other
+
+    it "returns a Point2D" $ do
+      result <- liftIO $ withPipe $ \p -> run p $
+        query "RETURN point({x: 1.0, y: 2.0, srid: 7203}) AS p"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltPoint2D Point2D{srid, x, y} -> do
+          srid `shouldBe` 7203
+          x `shouldBe` 1.0
+          y `shouldBe` 2.0
+        other -> expectationFailure $ "Expected BoltPoint2D, got: " <> show other
+
+
 main :: IO ()
-main = runSandwichWithCommandLineArgs defaultOptions integrationTests
+main = runSandwichWithCommandLineArgs defaultOptions $ do
+  integrationTests
+  graphTypeTests

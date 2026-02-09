@@ -1,5 +1,6 @@
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 
@@ -36,7 +37,11 @@ import qualified Data.Vector           as V
 import           Data.PackStream.Ps
 import           Data.PackStream.Result  (Result(..))
 import           Data.PackStream.Integer (PSInteger)
-import           Data.PackStream.Generic (genericToPs, genericFromPs)
+import           Database.Bolty.Value.Helpers (sigNode, sigRel, sigURel, sigPath
+                                              , sigDate, sigTime, sigLocalTime, sigDateTime
+                                              , sigDateTimeZoneId, sigLocalDateTime, sigDuration
+                                              , sigPoint2D, sigPoint3D)
+import           Numeric                (showHex)
 
 
 data Bolt
@@ -94,7 +99,21 @@ instance PackStream Bolt where
   fromPs (PsString t)   = Success (BoltString t)
   fromPs (PsList v)     = BoltList <$> traverse fromPs v
   fromPs (PsDictionary m) = BoltDictionary <$> traverse fromPs m
-  fromPs (PsStructure _ _) = Success BoltNull  -- TODO: decode structures (Node, Relationship, etc.)
+  fromPs ps@(PsStructure t _) = case t of
+    _ | t == sigNode    -> BoltNode <$> fromPs ps
+      | t == sigRel     -> BoltRelationship <$> fromPs ps
+      | t == sigURel    -> BoltUnboundRelationship <$> fromPs ps
+      | t == sigPath    -> BoltPath <$> fromPs ps
+      | t == sigDate    -> BoltDate <$> fromPs ps
+      | t == sigTime    -> BoltTime <$> fromPs ps
+      | t == sigLocalTime    -> BoltLocalTime <$> fromPs ps
+      | t == sigDateTime     -> BoltDateTime <$> fromPs ps
+      | t == sigDateTimeZoneId -> BoltDateTimeZoneId <$> fromPs ps
+      | t == sigLocalDateTime  -> BoltLocalDateTime <$> fromPs ps
+      | t == sigDuration -> BoltDuration <$> fromPs ps
+      | t == sigPoint2D  -> BoltPoint2D <$> fromPs ps
+      | t == sigPoint3D  -> BoltPoint3D <$> fromPs ps
+      | otherwise -> Error $ "unknown structure tag: 0x" <> T.pack (showHex t "")
 
 
 data Node = Node
@@ -105,8 +124,11 @@ data Node = Node
   }
   deriving (Show, Eq, Generic)
 instance PackStream Node where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs Node{id, labels, properties, element_id} =
+    PsStructure sigNode $ V.fromList [toPs id, toPs labels, toPs properties, toPs element_id]
+  fromPs (PsStructure t fs) | t == sigNode, V.length fs == 4 =
+    Node <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> fromPs (fs V.! 3)
+  fromPs other = typeMismatch "Node" other
 
 data Relationship = Relationship
   { id                     :: !Int64
@@ -120,8 +142,15 @@ data Relationship = Relationship
   }
   deriving (Show, Eq, Generic)
 instance PackStream Relationship where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs Relationship{id, startNodeId, endNodeId, type_, properties, element_id, start_node_element_id, end_node_element_id} =
+    PsStructure sigRel $ V.fromList
+      [toPs id, toPs startNodeId, toPs endNodeId, toPs type_, toPs properties
+      , toPs element_id, toPs start_node_element_id, toPs end_node_element_id]
+  fromPs (PsStructure t fs) | t == sigRel, V.length fs == 8 =
+    Relationship <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2)
+                 <*> fromPs (fs V.! 3) <*> fromPs (fs V.! 4) <*> fromPs (fs V.! 5)
+                 <*> fromPs (fs V.! 6) <*> fromPs (fs V.! 7)
+  fromPs other = typeMismatch "Relationship" other
 
 
 data UnboundRelationship = UnboundRelationship
@@ -132,8 +161,11 @@ data UnboundRelationship = UnboundRelationship
   }
   deriving (Show, Eq, Generic)
 instance PackStream UnboundRelationship where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs UnboundRelationship{id, type_, properties, element_id} =
+    PsStructure sigURel $ V.fromList [toPs id, toPs type_, toPs properties, toPs element_id]
+  fromPs (PsStructure t fs) | t == sigURel, V.length fs == 4 =
+    UnboundRelationship <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> fromPs (fs V.! 3)
+  fromPs other = typeMismatch "UnboundRelationship" other
 
 
 data Path = Path
@@ -143,8 +175,11 @@ data Path = Path
   }
   deriving (Show, Eq, Generic)
 instance PackStream Path where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs Path{nodes, rels, indices} =
+    PsStructure sigPath $ V.fromList [toPs nodes, toPs rels, toPs indices]
+  fromPs (PsStructure t fs) | t == sigPath, V.length fs == 3 =
+    Path <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2)
+  fromPs other = typeMismatch "Path" other
 
 
 data Date = Date
@@ -152,8 +187,11 @@ data Date = Date
   }
   deriving (Show, Eq, Generic)
 instance PackStream Date where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs Date{days} =
+    PsStructure sigDate $ V.singleton (toPs days)
+  fromPs (PsStructure t fs) | t == sigDate, V.length fs == 1 =
+    Date <$> fromPs (fs V.! 0)
+  fromPs other = typeMismatch "Date" other
 
 
 data Time = Time
@@ -162,8 +200,11 @@ data Time = Time
   }
   deriving (Show, Eq, Generic)
 instance PackStream Time where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs Time{nanoseconds, tz_offset_seconds} =
+    PsStructure sigTime $ V.fromList [toPs nanoseconds, toPs tz_offset_seconds]
+  fromPs (PsStructure t fs) | t == sigTime, V.length fs == 2 =
+    Time <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1)
+  fromPs other = typeMismatch "Time" other
 
 
 data LocalTime = LocalTime
@@ -171,8 +212,11 @@ data LocalTime = LocalTime
   }
   deriving (Show, Eq, Generic)
 instance PackStream LocalTime where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs LocalTime{nanoseconds} =
+    PsStructure sigLocalTime $ V.singleton (toPs nanoseconds)
+  fromPs (PsStructure t fs) | t == sigLocalTime, V.length fs == 1 =
+    LocalTime <$> fromPs (fs V.! 0)
+  fromPs other = typeMismatch "LocalTime" other
 
 
 data DateTime = DateTime
@@ -182,8 +226,11 @@ data DateTime = DateTime
   }
   deriving (Show, Eq, Generic)
 instance PackStream DateTime where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs DateTime{seconds, nanoseconds, tz_offset_seconds} =
+    PsStructure sigDateTime $ V.fromList [toPs seconds, toPs nanoseconds, toPs tz_offset_seconds]
+  fromPs (PsStructure t fs) | t == sigDateTime, V.length fs == 3 =
+    DateTime <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2)
+  fromPs other = typeMismatch "DateTime" other
 
 
 data DateTimeZoneId = DateTimeZoneId
@@ -193,8 +240,11 @@ data DateTimeZoneId = DateTimeZoneId
   }
   deriving (Show, Eq, Generic)
 instance PackStream DateTimeZoneId where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs DateTimeZoneId{seconds, nanoseconds, tz_id} =
+    PsStructure sigDateTimeZoneId $ V.fromList [toPs seconds, toPs nanoseconds, toPs tz_id]
+  fromPs (PsStructure t fs) | t == sigDateTimeZoneId, V.length fs == 3 =
+    DateTimeZoneId <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2)
+  fromPs other = typeMismatch "DateTimeZoneId" other
 
 
 data LocalDateTime = LocalDateTime
@@ -203,8 +253,11 @@ data LocalDateTime = LocalDateTime
   }
   deriving (Show, Eq, Generic)
 instance PackStream LocalDateTime where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs LocalDateTime{seconds, nanoseconds} =
+    PsStructure sigLocalDateTime $ V.fromList [toPs seconds, toPs nanoseconds]
+  fromPs (PsStructure t fs) | t == sigLocalDateTime, V.length fs == 2 =
+    LocalDateTime <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1)
+  fromPs other = typeMismatch "LocalDateTime" other
 
 
 data Duration = Duration
@@ -215,8 +268,11 @@ data Duration = Duration
   }
   deriving (Show, Eq, Generic)
 instance PackStream Duration where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs Duration{months, days, seconds, nanoseconds} =
+    PsStructure sigDuration $ V.fromList [toPs months, toPs days, toPs seconds, toPs nanoseconds]
+  fromPs (PsStructure t fs) | t == sigDuration, V.length fs == 4 =
+    Duration <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> fromPs (fs V.! 3)
+  fromPs other = typeMismatch "Duration" other
 
 
 data Point2D = Point2D
@@ -226,8 +282,11 @@ data Point2D = Point2D
   }
   deriving (Show, Eq, Generic)
 instance PackStream Point2D where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs Point2D{srid, x, y} =
+    PsStructure sigPoint2D $ V.fromList [toPs srid, toPs x, toPs y]
+  fromPs (PsStructure t fs) | t == sigPoint2D, V.length fs == 3 =
+    Point2D <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2)
+  fromPs other = typeMismatch "Point2D" other
 
 
 data Point3D = Point3D
@@ -238,8 +297,11 @@ data Point3D = Point3D
   }
   deriving (Show, Eq, Generic)
 instance PackStream Point3D where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs Point3D{srid, x, y, z} =
+    PsStructure sigPoint3D $ V.fromList [toPs srid, toPs x, toPs y, toPs z]
+  fromPs (PsStructure t fs) | t == sigPoint3D, V.length fs == 4 =
+    Point3D <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> fromPs (fs V.! 3)
+  fromPs other = typeMismatch "Point3D" other
 
 
 -- = Bolt value extractors

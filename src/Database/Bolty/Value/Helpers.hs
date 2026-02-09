@@ -11,6 +11,8 @@ module Database.Bolty.Value.Helpers
   , dictConst, dict8Code, dict16Code, dict32Code
   , structConst, struct8Code, struct16Code
   , sigNode, sigRel, sigURel, sigPath
+  , sigDate, sigTime, sigLocalTime, sigDateTime, sigDateTimeZoneId, sigLocalDateTime, sigDuration
+  , sigPoint2D, sigPoint3D
   , sigInit, sigHello, sigRun, sigAFail, sigReset, sigDAll, sigPAll, sigGBye
   , sigSucc, sigFail, sigRecs, sigIgn
     -- * Helpers
@@ -119,6 +121,19 @@ sigNode = 78
 sigRel  = 82
 sigURel = 114
 sigPath = 80
+
+sigDate, sigTime, sigLocalTime, sigDateTime, sigDateTimeZoneId, sigLocalDateTime, sigDuration :: Word8
+sigDate            = 0x44  -- 68
+sigTime            = 0x54  -- 84
+sigLocalTime       = 0x74  -- 116
+sigDateTime        = 0x49  -- 73  (BOLT v5+)
+sigDateTimeZoneId  = 0x69  -- 105 (BOLT v5+)
+sigLocalDateTime   = 0x66  -- 102 (BOLT v5+)
+sigDuration        = 0x45  -- 69
+
+sigPoint2D, sigPoint3D :: Word8
+sigPoint2D = 0x58  -- 88
+sigPoint3D = 0x59  -- 89
 
 sigInit, sigHello, sigRun, sigAFail, sigReset, sigDAll, sigPAll, sigGBye :: Word8
 sigInit  = 1

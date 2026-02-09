@@ -51,10 +51,18 @@ Track connection state to prevent invalid operations and enable proper error rec
 - [x] `createPool` / `destroyPool` lifecycle management
 - [x] Re-exported from `Database.Bolty`
 
-## Phase 7: Integration tests and polish
-- [ ] Integration tests against a real Neo4j instance (docker-compose setup)
+## Phase 7: Structure deserialization
+- [x] Manual PackStream instances for all structure types (Node, Relationship, UnboundRelationship, Path)
+- [x] Manual PackStream instances for temporal types (Date, Time, LocalTime, DateTime, DateTimeZoneId, LocalDateTime, Duration)
+- [x] Manual PackStream instances for spatial types (Point2D, Point3D)
+- [x] Bolt fromPs dispatches by structure tag (no more silent BoltNull)
+- [x] Unit tests for structure round-trips (16 tests)
+- [x] Integration tests for graph/temporal/spatial queries (5 tests)
+
+## Phase 8: Integration tests and polish
+- [x] Integration tests against a real Neo4j instance (docker-compose setup)
 - [ ] Test all auth schemes (Basic, Bearer, None)
-- [ ] Test transaction edge cases (rollback on error, nested queries)
+- [x] Test transaction edge cases (rollback on error, nested queries)
 - [ ] Haddock documentation on public API
 - [ ] Routing support for Neo4j cluster deployments
 - [ ] Benchmark suite

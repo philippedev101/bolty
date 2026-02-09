@@ -123,10 +123,10 @@ data RunExplicitTransaction = RunExplicitTransaction
 
 runExplicitTransactionToPs :: RunExplicitTransaction -> Ps
 runExplicitTransactionToPs RunExplicitTransaction{query, parameters, extra} =
-  structureSingleton 0x10 $ PsDictionary $ H.fromList
-    [ ("query", toPs query)
-    , ("parameters", toPs parameters)
-    , ("extra", toPs extra)
+  PsStructure 0x10 $ V.fromList
+    [ toPs query
+    , toPs parameters
+    , toPs extra
     ]
 
 defaultRunAutoCommitTransaction :: RunAutoCommitTransaction
@@ -156,22 +156,23 @@ data RunAutoCommitTransaction = RunAutoCommitTransaction
   deriving (Generic)
 
 runAutoCommitTransactiontoPs :: RunAutoCommitTransaction -> Ps
-runAutoCommitTransactiontoPs RunAutoCommitTransaction{query, parameters, extra, bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} =
-  structureSingleton 0x10 $ PsDictionary $ H.fromList $
-    let tx_timeout_list = case tx_timeout of
-                            Nothing -> []
-                            Just t  -> [("tx_timeout", toPs t)]
-        imp_user_list = case imp_user of
-                          Nothing -> []
-                          Just i  -> [("imp_user", toPs i)]
-    in  [ ("query", toPs query)
-        , ("parameters", toPs parameters)
-        , ("extra", toPs extra)
-        , ("bookmarks", toPs bookmarks)
-        , ("tx_metadata", toPs tx_metadata)
-        , ("mode", toPs $ T.singleton mode)
-        , ("db", toPs db)
-        ] <> tx_timeout_list <> imp_user_list
+runAutoCommitTransactiontoPs RunAutoCommitTransaction{query, parameters, bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} =
+  PsStructure 0x10 $ V.fromList
+    [ toPs query
+    , toPs parameters
+    , PsDictionary $ H.fromList $
+        let tx_timeout_list = case tx_timeout of
+                                Nothing -> []
+                                Just t  -> [("tx_timeout", toPs t)]
+            imp_user_list = case imp_user of
+                              Nothing -> []
+                              Just i  -> [("imp_user", toPs i)]
+        in  [ ("bookmarks", toPs bookmarks)
+            , ("tx_metadata", toPs tx_metadata)
+            , ("mode", toPs $ T.singleton mode)
+            , ("db", toPs db)
+            ] <> tx_timeout_list <> imp_user_list
+    ]
 
 
 
@@ -181,8 +182,12 @@ data Discard = Discard
   }
   deriving (Generic)
 instance PackStream Discard where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs Discard{n, qid} = PsDictionary $ H.fromList
+    [("n", toPs n), ("qid", toPs qid)]
+  fromPs = withDictionary "Discard" $ \m -> do
+    n' <- lookupWithError "n" m "\"n\" not found in Discard"
+    qid' <- lookupWithError "qid" m "\"qid\" not found in Discard"
+    pure $ Discard{n = n', qid = qid'}
 
 data Begin = Begin
   { bookmarks   :: !(V.Vector T.Text)
@@ -234,8 +239,15 @@ data Pull = Pull
   }
   deriving (Generic)
 instance PackStream Pull where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs Pull{n, qid} = PsDictionary $ H.fromList $
+    [("n", toPs n)] <>
+    case qid of
+      Nothing -> []
+      Just q  -> [("qid", toPs q)]
+  fromPs = withDictionary "Pull" $ \m -> do
+    n' <- lookupWithError "n" m "\"n\" not found in Pull"
+    qid' <- lookupMaybe "qid" m
+    pure $ Pull{n = n', qid = qid'}
 
 data RouteExtra = RouteExtra
   { db       :: !(Maybe T.Text)

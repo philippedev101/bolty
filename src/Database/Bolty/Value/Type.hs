@@ -34,6 +34,7 @@ import qualified Data.Text             as T
 import qualified Data.Vector           as V
 
 import           Data.PackStream.Ps
+import           Data.PackStream.Result  (Result(..))
 import           Data.PackStream.Integer (PSInteger)
 import           Data.PackStream.Generic (genericToPs, genericFromPs)
 
@@ -63,8 +64,37 @@ data Bolt
   deriving (Show, Eq, Generic)
 
 instance PackStream Bolt where
-  toPs = genericToPs
-  fromPs = genericFromPs
+  toPs BoltNull                    = PsNull
+  toPs (BoltBoolean b)             = PsBoolean b
+  toPs (BoltInteger n)             = PsInteger n
+  toPs (BoltFloat d)               = PsFloat d
+  toPs (BoltBytes b)               = PsBytes b
+  toPs (BoltString t)              = PsString t
+  toPs (BoltList v)                = PsList (V.map toPs v)
+  toPs (BoltDictionary m)          = PsDictionary (H.map toPs m)
+  toPs (BoltNode n)                = toPs n
+  toPs (BoltRelationship r)        = toPs r
+  toPs (BoltUnboundRelationship r) = toPs r
+  toPs (BoltPath p)                = toPs p
+  toPs (BoltDate d)                = toPs d
+  toPs (BoltTime t)                = toPs t
+  toPs (BoltLocalTime t)           = toPs t
+  toPs (BoltDateTime dt)           = toPs dt
+  toPs (BoltDateTimeZoneId dt)     = toPs dt
+  toPs (BoltLocalDateTime dt)      = toPs dt
+  toPs (BoltDuration d)            = toPs d
+  toPs (BoltPoint2D p)             = toPs p
+  toPs (BoltPoint3D p)             = toPs p
+
+  fromPs PsNull         = Success BoltNull
+  fromPs (PsBoolean b)  = Success (BoltBoolean b)
+  fromPs (PsInteger n)  = Success (BoltInteger n)
+  fromPs (PsFloat d)    = Success (BoltFloat d)
+  fromPs (PsBytes b)    = Success (BoltBytes b)
+  fromPs (PsString t)   = Success (BoltString t)
+  fromPs (PsList v)     = BoltList <$> traverse fromPs v
+  fromPs (PsDictionary m) = BoltDictionary <$> traverse fromPs m
+  fromPs (PsStructure _ _) = Success BoltNull  -- TODO: decode structures (Node, Relationship, etc.)
 
 
 data Node = Node

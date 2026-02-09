@@ -67,6 +67,34 @@ library
     , word8
   default-language: GHC2021
 
+test-suite bolty-integration
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  other-modules:
+      Paths_bolty
+  hs-source-dirs:
+      integration
+  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N
+  build-depends:
+      base >=4.7 && <5
+    , binary
+    , bolty
+    , bytestring
+    , crypton-connection
+    , data-default
+    , extra
+    , mtl
+    , packstream
+    , sandwich
+    , split
+    , text
+    , text-show
+    , unordered-containers
+    , validation-selective
+    , vector
+    , word8
+  default-language: GHC2021
+
 test-suite bolty-test
   type: exitcode-stdio-1.0
   main-is: Main.hs

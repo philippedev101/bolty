@@ -188,6 +188,65 @@ packstreamRoundTripTests = describe "PackStream round-trips" $ do
           ]
     unpack (pack nested) `shouldBe` Right nested
 
+  -- Integer range tests
+  it "round-trips PsInteger tiny positive (127)" $ do
+    unpack (pack (PsInteger 127)) `shouldBe` Right (PsInteger 127)
+
+  it "round-trips PsInteger tiny negative (-16)" $ do
+    unpack (pack (PsInteger (-16))) `shouldBe` Right (PsInteger (-16))
+
+  it "round-trips PsInteger INT_8 range (128)" $ do
+    unpack (pack (PsInteger 128)) `shouldBe` Right (PsInteger 128)
+
+  it "round-trips PsInteger INT_8 range (-128)" $ do
+    unpack (pack (PsInteger (-128))) `shouldBe` Right (PsInteger (-128))
+
+  it "round-trips PsInteger INT_16 range (1000)" $ do
+    unpack (pack (PsInteger 1000)) `shouldBe` Right (PsInteger 1000)
+
+  it "round-trips PsInteger INT_32 range (100000)" $ do
+    unpack (pack (PsInteger 100000)) `shouldBe` Right (PsInteger 100000)
+
+  it "round-trips PsInteger INT_64 range (maxBound)" $ do
+    let big = PsInteger 9223372036854775807
+    unpack (pack big) `shouldBe` Right big
+
+  it "round-trips PsInteger INT_64 range (minBound)" $ do
+    let small = PsInteger (-9223372036854775808)
+    unpack (pack small) `shouldBe` Right small
+
+  -- Bytes tests
+  it "round-trips PsBytes empty" $ do
+    unpack (pack (PsBytes "")) `shouldBe` Right (PsBytes "")
+
+  it "round-trips PsBytes with data" $ do
+    let bs = PsBytes "\x00\x01\x02\xFF"
+    unpack (pack bs) `shouldBe` Right bs
+
+  -- Structure tests
+  it "round-trips PsStructure empty fields" $ do
+    let s = PsStructure 0x01 V.empty
+    unpack (pack s) `shouldBe` Right s
+
+  it "round-trips PsStructure with one field (like HELLO)" $ do
+    let s = PsStructure 0x01 $ V.singleton $ PsDictionary $ H.fromList
+              [("user_agent", PsString "bolty/2.0"), ("scheme", PsString "none")]
+    unpack (pack s) `shouldBe` Right s
+
+  it "round-trips PsStructure with multiple fields" $ do
+    let s = PsStructure 0x4E $ V.fromList  -- Node structure tag
+              [ PsInteger 1                    -- id
+              , PsList (V.fromList [PsString "Person"])  -- labels
+              , PsDictionary (H.fromList [("name", PsString "Alice")])  -- properties
+              , PsString "4:abc:1"             -- element_id
+              ]
+    unpack (pack s) `shouldBe` Right s
+
+  -- Larger collection tests
+  it "round-trips PsList with 16 elements (LIST_8)" $ do
+    let v = PsList $ V.fromList [PsInteger (fromIntegral i) | i <- [0..15 :: Int]]
+    unpack (pack v) `shouldBe` Right v
+
   it "round-trips Text via PackStream class" $ do
     let txt = "hello" :: T.Text
     let result = either R.Error R.Success $ unpack (pack txt)

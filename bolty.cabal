@@ -36,6 +36,7 @@ library
       Database.Bolty.Connection.Server
       Database.Bolty.Connection.Type
       Database.Bolty.Connection.Version
+      Database.Bolty.Decode
       Database.Bolty.Message.Request
       Database.Bolty.Message.Response
       Database.Bolty.Pool

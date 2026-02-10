@@ -3,13 +3,10 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module Database.Bolty.Connection.Type
-  ( BoltActionT(..)
-  , liftE
-  , ConnectionWithTimeout(..)
-  , Config(..)
+  ( Config(..)
   , ValidatedConfig(..)
   , ServerState(..)
-  , Pipe(..)
+  , Connection(..)
   , Error(..)
   , Scheme(..)
   , Principal
@@ -20,40 +17,17 @@ module Database.Bolty.Connection.Type
   , isRoutingError
   ) where
 
-import           Control.Exception               (Exception, SomeException, handle)
-import           Control.Monad.Except            (MonadError(..), ExceptT(..))
-import           Control.Monad.Reader            (MonadReader(..), ReaderT)
-import           Control.Monad.Trans             (MonadTrans(..), MonadIO(..))
+import           Control.Exception               (Exception, SomeException)
 import           Data.Default                    (Default(..))
 import           Data.IORef                      (IORef)
 import           Data.Text                       (Text)
 import           Data.Word                       (Word16, Word32, Word64)
 import           GHC.Generics                    (Generic)
-import           Network.Connection              (Connection)
+import qualified Network.Connection              as NC
 import qualified Data.HashMap.Lazy               as H
 import qualified Data.Text                       as T
 
 import           Database.Bolty.Connection.Version (Version(..))
-
-
--- | Monad Transformer to do all BOLT actions in
-newtype BoltActionT m a = BoltActionT { runBoltActionT :: ReaderT Pipe (ExceptT Error m) a }
-  deriving (Functor, Applicative, Monad, MonadError Error, MonadReader Pipe)
-
-instance MonadTrans BoltActionT where
-  lift = BoltActionT . lift . lift
-
-instance MonadIO m => MonadIO (BoltActionT m) where
-  liftIO = BoltActionT . lift . ExceptT . liftIO . handle (pure . Left . NonboltyError) . fmap Right
-
-liftE :: Monad m => ExceptT Error m a -> BoltActionT m a
-liftE = BoltActionT . lift
-
-
-data ConnectionWithTimeout = ConnectionWithTimeout
-  { connection           :: !Connection
-  , timeout_milliseconds :: !Int
-  }
 
 
 data Config = Config
@@ -115,17 +89,18 @@ data ServerState
   deriving (Show, Eq)
 
 
-data Pipe = Pipe
-  { connection          :: ConnectionWithTimeout
-  , version             :: Word32
-  , server_state        :: IORef ServerState
-  , server_agent        :: Text
-  , connection_id       :: Text
-  , lastActivity        :: IORef Word64
+data Connection = Connection
+  { rawConnection        :: !NC.Connection
+  , timeout_milliseconds :: !Int
+  , version              :: Word32
+  , server_state         :: IORef ServerState
+  , server_agent         :: Text
+  , connection_id        :: Text
+  , lastActivity         :: IORef Word64
   -- ^ Monotonic nanosecond timestamp of last successful operation.
   -- Used by 'PingIfIdle' validation strategy to skip health checks
   -- on recently-used connections.
-  , telemetry_enabled   :: Bool
+  , telemetry_enabled    :: Bool
   -- ^ Whether the server supports telemetry (from HELLO SUCCESS hints).
   }
 

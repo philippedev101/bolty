@@ -20,6 +20,7 @@ import           Data.PackStream                   (pack, unpack)
 import           Data.PackStream.Integer           (toPSInteger)
 import qualified Data.PackStream.Result            as R
 import           Database.Bolty hiding             (Error)
+import           Database.Bolty.Decode            (DecodeError(..))
 import           Database.Bolty.Value.Type        (Node(..), Relationship(..), UnboundRelationship(..)
                                                   , Path(..), Date(..), Time(..), LocalTime(..)
                                                   , DateTime(..), DateTimeZoneId(..), LocalDateTime(..)
@@ -884,6 +885,70 @@ versionHelperTests = describe "Version helpers" $ do
     supportsTelemetry (mkVersion 4 4) `shouldBe` False
 
 
+-- = Decode tests
+
+decodeTests :: TopSpec
+decodeTests = describe "Record decoding" $ do
+  let columns = V.fromList ["name", "age", "active"]
+  let record  = V.fromList [BoltString "Alice", BoltInteger 30, BoltBoolean True]
+
+  it "bool decodes BoltBoolean True" $ do
+    runDecode Database.Bolty.bool (BoltBoolean True) `shouldBe` Right True
+
+  it "bool rejects BoltString" $ do
+    case runDecode Database.Bolty.bool (BoltString "x") of
+      Left (TypeMismatch _ _) -> pure ()
+      other -> expectationFailure $ "Expected TypeMismatch, got: " <> show other
+
+  it "int decodes BoltInteger" $ do
+    case runDecode Database.Bolty.int (BoltInteger 42) of
+      Right n -> n `shouldBe` 42
+      Left e  -> expectationFailure $ "Expected success, got: " <> show e
+
+  it "int64 decodes BoltInteger to Int64" $ do
+    runDecode int64 (BoltInteger 42) `shouldBe` Right (42 :: Int64)
+
+  it "text decodes BoltString" $ do
+    runDecode Database.Bolty.text (BoltString "hello") `shouldBe` Right "hello"
+
+  it "float decodes BoltFloat" $ do
+    runDecode Database.Bolty.float (BoltFloat 3.14) `shouldBe` Right 3.14
+
+  it "nullable text decodes BoltNull to Nothing" $ do
+    runDecode (nullable Database.Bolty.text) BoltNull `shouldBe` Right Nothing
+
+  it "nullable text decodes BoltString to Just" $ do
+    runDecode (nullable Database.Bolty.text) (BoltString "x") `shouldBe` Right (Just "x")
+
+  it "list int decodes BoltList" $ do
+    let v = BoltList $ V.fromList [BoltInteger 1, BoltInteger 2, BoltInteger 3]
+    case runDecode (Database.Bolty.list Database.Bolty.int) v of
+      Right xs -> V.length xs `shouldBe` 3
+      Left e   -> expectationFailure $ "Expected success, got: " <> show e
+
+  it "column 0 text decodes first field" $ do
+    decodeRow (column 0 Database.Bolty.text) columns record `shouldBe` Right "Alice"
+
+  it "column 5 on 3-element record gives IndexOutOfBounds" $ do
+    decodeRow (column 5 Database.Bolty.text) columns record `shouldBe` Left (IndexOutOfBounds 5 3)
+
+  it "field 'name' text finds column by name" $ do
+    decodeRow (field "name" Database.Bolty.text) columns record `shouldBe` Right "Alice"
+
+  it "field 'missing' gives MissingField" $ do
+    decodeRow (field "missing" Database.Bolty.text) columns record `shouldBe` Left (MissingField "missing")
+
+  it "decodeRows maps decoder over multiple records" $ do
+    let recs = V.fromList [record, record]
+    case decodeRows (field "name" Database.Bolty.text) columns recs of
+      Right vs -> vs `shouldBe` V.fromList ["Alice", "Alice"]
+      Left e   -> expectationFailure $ "Expected success, got: " <> show e
+
+  it "RowDecoder Applicative composes" $ do
+    let decoder = (,) <$> field "name" Database.Bolty.text <*> field "age" int64
+    decodeRow decoder columns record `shouldBe` Right ("Alice", 30)
+
+
 -- = Main
 
 main :: IO ()
@@ -908,3 +973,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   sessionConfigTests
   validationStrategyTests
   versionHelperTests
+  decodeTests

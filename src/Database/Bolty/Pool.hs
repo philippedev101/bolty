@@ -15,14 +15,14 @@ module Database.Bolty.Pool
 
 import qualified Control.Exception
 import           Control.Exception                (SomeException, mask, try, fromException, throwIO)
-import           Data.IORef                       (readIORef, writeIORef)
 import           Data.Pool                        (Pool)
 import qualified Data.Pool                        as Pool
 import           GHC.Clock                        (getMonotonicTimeNSec)
 import           GHC.Stack                        (HasCallStack)
 
-import           Database.Bolty.Connection.Type   (Pipe(..), ValidatedConfig, Error(..))
+import           Database.Bolty.Connection.Type   (Connection, ValidatedConfig, Error(..))
 import qualified Database.Bolty.Connection.Pipe   as P
+import           Database.Bolty.Connection.Pipe   (touchConnection, connectionLastActivity)
 
 
 -- | Configuration for retry logic on transient failures.
@@ -84,7 +84,7 @@ defaultPoolConfig = PoolConfig
 
 -- | A pool of Neo4j connections with health-check and retry configuration.
 data BoltPool = BoltPool
-  { bpPool        :: !(Pool Pipe)
+  { bpPool        :: !(Pool Connection)
   , bpMaxRetries  :: !Int
   , bpRetryConfig :: !RetryConfig
   , bpValidation  :: !ValidationStrategy
@@ -114,42 +114,41 @@ destroyPool BoltPool{bpPool} = Pool.destroyAllResources bpPool
 -- Validates the connection using the configured 'ValidationStrategy'.
 -- On connection failure during the action, discards the dead connection and
 -- retries once with a fresh one.
-withConnection :: HasCallStack => BoltPool -> (Pipe -> IO a) -> IO a
+withConnection :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
 withConnection BoltPool{bpPool, bpMaxRetries, bpValidation} action =
     go (bpMaxRetries + 1) True
   where
     go 0 _ = fail "withConnection: no healthy connection available"
     go n canRetryDead = mask $ \restore -> do
-      (pipe, localPool) <- Pool.takeResource bpPool
-      shouldPing <- needsPing bpValidation pipe
-      healthy <- if shouldPing then P.ping pipe else pure True
+      (conn, localPool) <- Pool.takeResource bpPool
+      shouldPing <- needsPing bpValidation conn
+      healthy <- if shouldPing then P.ping conn else pure True
       if healthy
         then do
-          result <- try $ restore (action pipe)
+          result <- try $ restore (action conn)
           case result of
             Right x -> do
-              now <- getMonotonicTimeNSec
-              writeIORef (lastActivity pipe) now
-              Pool.putResource localPool pipe
+              touchConnection conn
+              Pool.putResource localPool conn
               pure x
             Left (e :: SomeException)
               | canRetryDead, isConnectionError e -> do
-                  Pool.destroyResource bpPool localPool pipe
+                  Pool.destroyResource bpPool localPool conn
                   restore $ go n False   -- retry with fresh connection, no more retries
               | otherwise -> do
-                  Pool.destroyResource bpPool localPool pipe
+                  Pool.destroyResource bpPool localPool conn
                   restore $ throwIOSome e
         else do
-          Pool.destroyResource bpPool localPool pipe
+          Pool.destroyResource bpPool localPool conn
           restore $ go (n - 1) canRetryDead
 
     -- | Check if a connection needs a ping based on the validation strategy.
-    needsPing :: ValidationStrategy -> Pipe -> IO Bool
+    needsPing :: ValidationStrategy -> Connection -> IO Bool
     needsPing AlwaysPing _    = pure True
     needsPing NeverPing _     = pure False
-    needsPing (PingIfIdle secs) pipe = do
+    needsPing (PingIfIdle secs) conn = do
       now <- getMonotonicTimeNSec
-      lastAct <- readIORef (lastActivity pipe)
+      lastAct <- connectionLastActivity conn
       let idleNs = now - lastAct
       let thresholdNs = fromIntegral secs * 1_000_000_000
       pure (idleNs >= thresholdNs)

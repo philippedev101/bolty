@@ -3,6 +3,7 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 module Database.Bolty.Routing
   ( -- * Routing table
@@ -25,11 +26,9 @@ module Database.Bolty.Routing
 
 import           Control.Concurrent             (threadDelay)
 import           Control.Concurrent.MVar        (MVar, newMVar, withMVar)
-import           Control.Exception              (SomeException, throwIO, try, fromException)
+import           Control.Exception              (SomeException, throwIO, try, fromException,
+                                                 onException)
 import           Control.Monad                  (when)
-import           Control.Monad.Except           (MonadError(..), runExceptT)
-import           Control.Monad.Reader           (MonadReader(..), runReaderT)
-import           Control.Monad.Trans            (MonadIO(..))
 import           Data.HashMap.Lazy              (HashMap)
 import qualified Data.HashMap.Lazy              as H
 import           Data.IORef                     (IORef, newIORef, readIORef, writeIORef, atomicModifyIORef')
@@ -54,30 +53,27 @@ data AccessMode = ReadAccess | WriteAccess
 
 
 -- | Fetch a routing table from the server. The connection must be in Ready state.
--- Does not change the server state.
-getRoutingTable :: (MonadIO m, HasCallStack)
-                => Maybe Text -> BoltActionT m RoutingTable
-getRoutingTable dbName = do
-  pipe <- ask
-  liftE $ P.requireState pipe [Ready] "ROUTE"
-  liftE $ P.flush pipe $ RRoute Route
+getRoutingTable :: HasCallStack => Connection -> Maybe Text -> IO RoutingTable
+getRoutingTable conn dbName = do
+  P.requireStateIO conn [Ready] "ROUTE"
+  P.flushIO conn $ RRoute Route
     { routing   = H.empty
     , bookmarks = V.empty
     , extra     = RouteExtra{db = dbName, imp_user = Nothing}
     }
-  response <- P.fetch pipe
+  response <- P.fetchIO conn
   case response of
     RSuccess meta ->
       case parseRoutingTable meta of
         Right rt -> pure rt
-        Left err -> throwError $ RoutingTableError err
+        Left err -> throwIO $ RoutingTableError err
     RFailure Failure{code, message} -> do
-      liftE $ P.setState pipe Failed
-      P.reset pipe
-      throwError $ ResponseErrorFailure code message
+      P.setState conn Failed
+      P.reset conn
+      throwIO $ ResponseErrorFailure code message
     _ -> do
-      P.reset pipe
-      throwError $ WrongMessageFormat "Unexpected response to ROUTE"
+      P.reset conn
+      throwIO $ WrongMessageFormat "Unexpected response to ROUTE"
 
 
 -- | Configuration for a routing-aware connection pool.
@@ -166,7 +162,7 @@ roundRobin RoutingPool{rpCounter} addrs = do
 -- | Acquire a connection routed by access mode, run an action, then release.
 -- On connection failure, tries the next address in round-robin order
 -- until all addresses are exhausted.
-withRoutingConnection :: HasCallStack => RoutingPool -> AccessMode -> (Pipe -> IO a) -> IO a
+withRoutingConnection :: HasCallStack => RoutingPool -> AccessMode -> (Connection -> IO a) -> IO a
 withRoutingConnection rp mode action = do
   rt <- getOrRefreshTable rp
   let addrs = case mode of
@@ -179,7 +175,7 @@ withRoutingConnection rp mode action = do
 
 -- | Try addresses in round-robin order, failing over on connection errors.
 tryAddresses :: HasCallStack
-             => RoutingPool -> V.Vector Text -> Int -> Maybe SomeException -> (Pipe -> IO a) -> IO a
+             => RoutingPool -> V.Vector Text -> Int -> Maybe SomeException -> (Connection -> IO a) -> IO a
 tryAddresses _rp _addrs 0 (Just lastErr) _action = throwIO lastErr
 tryAddresses _rp _addrs 0 Nothing _action =
   throwIO $ RoutingTableError "All servers unavailable"
@@ -206,7 +202,7 @@ isServerUnavailable e = case fromException e :: Maybe Error of
 -- | Run a retrying transaction routed by access mode.
 -- Re-acquires routing table and connection on each retry attempt, so that
 -- routing errors (NotALeader) and transient errors trigger fresh routing.
-withRoutingTransaction :: HasCallStack => RoutingPool -> AccessMode -> BoltActionT IO a -> IO a
+withRoutingTransaction :: HasCallStack => RoutingPool -> AccessMode -> (Connection -> IO a) -> IO a
 withRoutingTransaction rp mode action =
   let rc = retryConfig (rpPoolConfig rp)
       maxR = maxRetries rc
@@ -230,6 +226,10 @@ withRoutingTransaction rp mode action =
                 go (n - 1) (min maxD (delay * 2)) maxD
           _ -> throwIO e
 
+    modeChar = case mode of
+      ReadAccess  -> 'r'
+      WriteAccess -> 'w'
+
     attempt = do
       rt <- getOrRefreshTable rp
       let addrs = case mode of
@@ -239,74 +239,11 @@ withRoutingTransaction rp mode action =
         throwIO $ RoutingTableError $ "No servers available for " <> T.pack (show mode)
       addr <- roundRobin rp addrs
       pool <- getOrCreatePool rp addr
-      withConnection pool $ \pipe -> do
-        result <- runExceptT (runReaderT (runBoltActionT (withTx action)) pipe)
-        case result of
-          Right x -> pure x
-          Left  e -> throwIO e
-
-    withTx act = do
-      beginTx
-      result <- act `catchError` \e -> do
-        pipe <- ask
-        st <- liftE $ P.getState pipe
-        when (st == TXready || st == TXstreaming) $
-          catchError rollbackTx (\_ -> pure ())
-        throwError e
-      commitTx
-      pure result
-
-    beginTx = do
-      pipe <- ask
-      liftE $ P.requireState pipe [Ready] "BEGIN"
-      liftE $ P.flush pipe $ RBegin Begin
-        { bookmarks  = V.empty
-        , tx_timeout = Nothing
-        , tx_metadata = H.empty
-        , mode       = 'w'
-        , db         = Nothing
-        , imp_user   = Nothing
-        }
-      response <- P.fetch pipe
-      case response of
-        RSuccess _ -> liftE $ P.setState pipe TXready
-        RFailure Failure{code, message} -> do
-          liftE $ P.setState pipe Failed
-          P.reset pipe
-          throwError $ ResponseErrorFailure code message
-        _ -> do
-          P.reset pipe
-          throwError $ WrongMessageFormat "Unexpected response to BEGIN"
-
-    commitTx = do
-      pipe <- ask
-      liftE $ P.requireState pipe [TXready] "COMMIT"
-      liftE $ P.flush pipe RCommit
-      response <- P.fetch pipe
-      case response of
-        RSuccess _ -> liftE $ P.setState pipe Ready
-        RFailure Failure{code, message} -> do
-          liftE $ P.setState pipe Failed
-          P.reset pipe
-          throwError $ ResponseErrorFailure code message
-        _ -> do
-          P.reset pipe
-          throwError $ WrongMessageFormat "Unexpected response to COMMIT"
-
-    rollbackTx = do
-      pipe <- ask
-      liftE $ P.requireState pipe [TXready] "ROLLBACK"
-      liftE $ P.flush pipe RRollback
-      response <- P.fetch pipe
-      case response of
-        RSuccess _ -> liftE $ P.setState pipe Ready
-        RFailure Failure{code, message} -> do
-          liftE $ P.setState pipe Failed
-          P.reset pipe
-          throwError $ ResponseErrorFailure code message
-        _ -> do
-          P.reset pipe
-          throwError $ WrongMessageFormat "Unexpected response to ROLLBACK"
+      withConnection pool $ \conn -> do
+        P.beginTx conn $ Begin V.empty Nothing H.empty modeChar Nothing Nothing
+        result <- action conn `onException` P.tryRollback conn
+        _ <- P.commitTx conn
+        pure result
 
 
 -- | Get the cached routing table, refreshing if expired.
@@ -352,12 +289,10 @@ tryRefreshFrom rp@RoutingPool{rpConfig, rpRoutingDb, rpCacheRef} (addr:rest) now
   let (h, p) = parseAddress addr
   let cfg = setHostPort rpConfig h p
   result <- try $ do
-    pipe <- P.connect cfg
-    rt <- runExceptT $ runReaderT (runBoltActionT (getRoutingTable rpRoutingDb)) pipe
-    P.close pipe
-    case rt of
-      Left e  -> throwIO e
-      Right r -> pure r
+    conn <- P.connect cfg
+    rt <- getRoutingTable conn rpRoutingDb
+    P.close conn
+    pure rt
   case result of
     Right rt -> do
       let expiresAt = now + fromIntegral (ttl rt) * 1_000_000_000

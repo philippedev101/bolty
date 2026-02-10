@@ -1,106 +1,128 @@
 {-# LANGUAGE DisambiguateRecordFields #-}
 {-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE LambdaCase #-}
 
 module Database.Bolty.Connection
-  ( querySL
-  , requestResponseRun
-  , requestResponsePull
+  ( queryIO
+  , queryPIO
+  , queryIO'
+  , queryPIO'
+  , queryWithFieldsIO
+  , queryPWithFieldsIO
+  , requestResponseRunIO
+  , requestResponsePullIO
   ) where
 
 import Prelude
 
-import           Database.Bolty.Connection.Pipe
+import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Connection.Type
 import           Database.Bolty.Record
 
-import           Control.Monad.Except          (MonadError(..))
-import           Control.Monad.Reader          (MonadReader(..))
-import           Control.Monad.Trans           (MonadIO)
+import           Control.Exception             (throwIO)
 import           Data.Text                     (Text)
 import           GHC.Stack                     (HasCallStack)
 
 import           Database.Bolty.Message.Response
 import           Database.Bolty.Message.Request
 import qualified Data.HashMap.Lazy as H
+import qualified Data.Text as T
 import qualified Data.Vector as V
 import           Data.PackStream.Ps (Ps, fromPs)
 import           Data.PackStream.Result (Result(..))
 
 
-querySL :: MonadIO m => HasCallStack => Text -> H.HashMap Text Ps -> BoltActionT m SuccessPull
-querySL cypher params = do
-  run_response <- requestResponseRun cypher params
-  requestResponsePull
+-- | Run a query, return only records.
+queryIO :: HasCallStack => Connection -> Text -> IO (V.Vector Record)
+queryIO conn cypher = records <$> queryPIO' conn cypher H.empty
 
+-- | Run a parameterized query, return only records.
+queryPIO :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO (V.Vector Record)
+queryPIO conn cypher params = records <$> queryPIO' conn cypher params
 
-requestResponseRun :: MonadIO m => HasCallStack => Text -> H.HashMap Text Ps -> BoltActionT m SuccessRun
-requestResponseRun cypher params = do
-  pipe <- ask
-  st <- liftE $ getState pipe
-  liftE $ requireState pipe [Ready, TXready] "RUN"
+-- | Run a query, return full response.
+queryIO' :: HasCallStack => Connection -> Text -> IO SuccessPull
+queryIO' conn cypher = queryPIO' conn cypher H.empty
+
+-- | Run a parameterized query, return full response.
+queryPIO' :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO SuccessPull
+queryPIO' conn cypher params = do
+  _ <- requestResponseRunIO conn cypher params
+  requestResponsePullIO conn
+
+-- | Send RUN and receive the run response.
+requestResponseRunIO :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO SuccessRun
+requestResponseRunIO conn cypher params = do
+  st <- P.getState conn
+  P.requireStateIO conn [Ready, TXready] "RUN"
   let request = case st of
         TXready -> RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
         _       -> RRunAutoCommitTransaction $ (defaultRunAutoCommitTransaction {query = cypher, parameters = params} :: RunAutoCommitTransaction)
-  liftE $ flush pipe request
-  response <- fetch pipe
+  P.flushIO conn request
+  response <- P.fetchIO conn
   case response of
-    (RSuccess map) -> do
-      liftE $ setState pipe $ case st of
+    RSuccess meta -> do
+      P.setState conn $ case st of
         TXready -> TXstreaming
         _       -> Streaming
-      case makeResponseRunAutoCommitTransaction map of
-        Left err -> throwError $ WrongMessageFormat err
+      case makeResponseRunAutoCommitTransaction meta of
+        Left err -> throwIO $ WrongMessageFormat err
         Right v  -> pure v
-    RIgnored     -> do
-      reset pipe
-      throwError ResponseErrorIgnored
-    RFailure (Failure{code, message}) -> do
-      liftE $ setState pipe Failed
-      reset pipe
-      throwError $ ResponseErrorFailure code message
-    (RRecord _)  -> do
-      reset pipe
-      throwError ResponseErrorRecords
+    RIgnored -> do
+      P.reset conn
+      throwIO ResponseErrorIgnored
+    RFailure Failure{code, message} -> do
+      P.setState conn Failed
+      P.reset conn
+      throwIO $ ResponseErrorFailure code message
+    RRecord _ -> do
+      P.reset conn
+      throwIO ResponseErrorRecords
 
-
-requestResponsePull :: MonadIO m => HasCallStack => BoltActionT m SuccessPull
-requestResponsePull = do
-  pipe <- ask
-  liftE $ requireState pipe [Streaming, TXstreaming] "PULL"
-  liftE $ flush pipe $ RPull defaultPull
-  collectRecords pipe V.empty
+-- | Pull all records from an in-progress query.
+requestResponsePullIO :: HasCallStack => Connection -> IO SuccessPull
+requestResponsePullIO conn = do
+  P.requireStateIO conn [Streaming, TXstreaming] "PULL"
+  P.flushIO conn $ RPull defaultPull
+  go V.empty
   where
-    collectRecords :: MonadIO m => Pipe -> V.Vector Record -> BoltActionT m SuccessPull
-    collectRecords pipe records = do
-      response <- fetch pipe
+    go records = do
+      response <- P.fetchIO conn
       case response of
-        (RSuccess map) -> do
-          let has_more = case H.lookup "has_more" map of
+        RSuccess meta -> do
+          let has_more = case H.lookup "has_more" meta of
                            Just hm -> case fromPs hm of
                              Success True -> True
                              _            -> False
                            Nothing -> False
           if has_more then do
-            -- Send another PULL for the next batch
-            liftE $ flush pipe $ RPull defaultPull
-            collectRecords pipe records
+            P.flushIO conn $ RPull defaultPull
+            go records
           else do
-            st <- liftE $ getState pipe
-            liftE $ setState pipe $ case st of
+            st <- P.getState conn
+            P.setState conn $ case st of
               TXstreaming -> TXready
               _           -> Ready
-            case makeSuccessPull records map of
-              Left err -> throwError $ WrongMessageFormat err
+            case makeSuccessPull records meta of
+              Left err -> throwIO $ WrongMessageFormat err
               Right v  -> pure v
-        RIgnored     -> do
-          reset pipe
-          throwError ResponseErrorIgnored
-        RFailure (Failure{code, message}) -> do
-          liftE $ setState pipe Failed
-          reset pipe
-          throwError $ ResponseErrorFailure code message
-        (RRecord record)  -> collectRecords pipe $ V.snoc records record
+        RIgnored -> do
+          P.reset conn
+          throwIO ResponseErrorIgnored
+        RFailure Failure{code, message} -> do
+          P.setState conn Failed
+          P.reset conn
+          throwIO $ ResponseErrorFailure code message
+        RRecord record -> go $ V.snoc records record
+
+-- | Run a parameterized query, returning column names alongside records.
+queryPWithFieldsIO :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record)
+queryPWithFieldsIO conn cypher params = do
+  runResp <- requestResponseRunIO conn cypher params
+  pullResp <- requestResponsePullIO conn
+  pure (successFields runResp, records pullResp)
+
+-- | Run a query, returning column names alongside records.
+queryWithFieldsIO :: HasCallStack => Connection -> T.Text -> IO (V.Vector T.Text, V.Vector Record)
+queryWithFieldsIO conn cypher = queryPWithFieldsIO conn cypher H.empty

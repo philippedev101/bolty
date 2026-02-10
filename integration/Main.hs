@@ -16,18 +16,13 @@ import qualified Data.Vector                       as V
 import qualified Validation                        as Val
 import           System.Environment                (lookupEnv)
 
+import           Data.Int                          (Int64)
 import           Database.Bolty
+import           Database.Bolty.Decode             (DecodeError(..))
 import           Database.Bolty.Value.Type         (Node(..), Relationship(..), Path(..)
                                                    , Date(..), Point2D(..))
 import           Database.Bolty.Value.Helpers      (supportsLogonLogoff, versionMajor, versionMinor)
 import           Data.PackStream.Ps                (Ps(..))
-import           Data.Word                         (Word32)
-import qualified Database.Bolty.Connection.Type    as CT
-
--- | Extract the negotiated BOLT version from a Pipe.
--- Uses a where clause to avoid DuplicateRecordFields ambiguity.
-pipeVersion :: Pipe -> Word32
-pipeVersion CT.Pipe{CT.version = v} = v
 
 
 -- ================================================================
@@ -79,12 +74,12 @@ mkGetConfig mkConfig = do
     Val.Success vc   -> pure vc
 
 -- | Connect, run action, close
-mkWithPipe :: IO Config -> (Pipe -> IO a) -> IO a
-mkWithPipe mkConfig f = do
+mkWithConn :: IO Config -> (Connection -> IO a) -> IO a
+mkWithConn mkConfig f = do
   cfg <- mkGetConfig mkConfig
-  pipe <- connect cfg
-  result <- f pipe
-  close pipe
+  conn <- connect cfg
+  result <- f conn
+  close conn
   pure result
 
 
@@ -95,7 +90,7 @@ mkWithPipe mkConfig f = do
 coreTestSuite :: String -> IO Config -> TopSpec
 coreTestSuite label mkConfig = do
   let getConf = mkGetConfig mkConfig
-  let wp = mkWithPipe mkConfig
+  let wp = mkWithConn mkConfig
 
   describe (label ++ " - Basic queries") $ do
 
@@ -105,7 +100,7 @@ coreTestSuite label mkConfig = do
       liftIO $ close pipe
 
     it "runs RETURN 1 and gets result" $ do
-      result <- liftIO $ wp $ \p -> run p $ query "RETURN 1 AS n"
+      result <- liftIO $ wp $ \p -> query p "RETURN 1 AS n"
       V.length result `shouldBe` 1
       let record = V.head result
       V.length record `shouldBe` 1
@@ -114,69 +109,69 @@ coreTestSuite label mkConfig = do
         Nothing -> expectationFailure $ "Expected integer, got: " <> show (V.head record)
 
     it "runs RETURN with string" $ do
-      result <- liftIO $ wp $ \p -> run p $ query "RETURN 'hello' AS greeting"
+      result <- liftIO $ wp $ \p -> query p "RETURN 'hello' AS greeting"
       V.length result `shouldBe` 1
       case asText (V.head $ V.head result) of
         Just t  -> t `shouldBe` "hello"
         Nothing -> expectationFailure $ "Expected text, got: " <> show (V.head $ V.head result)
 
     it "runs UNWIND to get multiple rows" $ do
-      result <- liftIO $ wp $ \p -> run p $ query "UNWIND range(1, 5) AS n RETURN n"
+      result <- liftIO $ wp $ \p -> query p "UNWIND range(1, 5) AS n RETURN n"
       V.length result `shouldBe` 5
 
     it "runs query with full metadata" $ do
-      result <- liftIO $ wp $ \p -> run p $ query' "RETURN 42 AS answer"
+      result <- liftIO $ wp $ \p -> query' p "RETURN 42 AS answer"
       V.length (records result) `shouldBe` 1
 
 
   describe (label ++ " - Parameterized queries") $ do
 
     it "passes integer parameter" $ do
-      result <- liftIO $ wp $ \p -> run p $
-        queryP "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
+      result <- liftIO $ wp $ \p ->
+        queryP p "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 42
         Nothing -> expectationFailure $ "Expected 42, got: " <> show (V.head $ V.head result)
 
     it "passes string parameter" $ do
-      result <- liftIO $ wp $ \p -> run p $
-        queryP "RETURN $name AS name" (H.singleton "name" (PsString "Neo"))
+      result <- liftIO $ wp $ \p ->
+        queryP p "RETURN $name AS name" (H.singleton "name" (PsString "Neo"))
       case asText (V.head $ V.head result) of
         Just t  -> t `shouldBe` "Neo"
         Nothing -> expectationFailure $ "Expected 'Neo'"
 
     it "passes boolean parameter" $ do
-      result <- liftIO $ wp $ \p -> run p $
-        queryP "RETURN $b AS b" (H.singleton "b" (PsBoolean True))
+      result <- liftIO $ wp $ \p ->
+        queryP p "RETURN $b AS b" (H.singleton "b" (PsBoolean True))
       case asBool (V.head $ V.head result) of
         Just b  -> b `shouldBe` True
         Nothing -> expectationFailure "Expected True"
 
     it "passes null parameter" $ do
-      result <- liftIO $ wp $ \p -> run p $
-        queryP "RETURN $x AS x" (H.singleton "x" PsNull)
+      result <- liftIO $ wp $ \p ->
+        queryP p "RETURN $x AS x" (H.singleton "x" PsNull)
       case asNull (V.head $ V.head result) of
         Just _  -> pure ()
         Nothing -> expectationFailure "Expected null"
 
     it "passes float parameter" $ do
-      result <- liftIO $ wp $ \p -> run p $
-        queryP "RETURN $x AS x" (H.singleton "x" (PsFloat 3.14))
+      result <- liftIO $ wp $ \p ->
+        queryP p "RETURN $x AS x" (H.singleton "x" (PsFloat 3.14))
       case asFloat (V.head $ V.head result) of
         Just d  -> d `shouldBe` 3.14
         Nothing -> expectationFailure "Expected 3.14"
 
     it "passes multiple parameters" $ do
-      result <- liftIO $ wp $ \p -> run p $
-        queryP "RETURN $a + $b AS sum"
+      result <- liftIO $ wp $ \p ->
+        queryP p "RETURN $a + $b AS sum"
           (H.fromList [("a", PsInteger 10), ("b", PsInteger 32)])
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 42
         Nothing -> expectationFailure "Expected 42"
 
     it "passes list parameter" $ do
-      result <- liftIO $ wp $ \p -> run p $
-        queryP "UNWIND $xs AS x RETURN x"
+      result <- liftIO $ wp $ \p ->
+        queryP p "UNWIND $xs AS x RETURN x"
           (H.singleton "xs" (PsList $ V.fromList [PsInteger 1, PsInteger 2, PsInteger 3]))
       V.length result `shouldBe` 3
 
@@ -184,87 +179,65 @@ coreTestSuite label mkConfig = do
   describe (label ++ " - Transactions") $ do
 
     it "withTransaction commits on success" $ do
-      liftIO $ wp $ \p -> run p $ do
-        withTransaction $ do
-          query "CREATE (n:TestCommit {value: 1})"
+      liftIO $ wp $ \p ->
+        withTransaction p $ \conn -> do
+          _ <- query conn "CREATE (n:TestCommit {value: 1})"
           pure ()
-      result <- liftIO $ wp $ \p -> run p $
-        query "MATCH (n:TestCommit) RETURN n.value AS v"
+      result <- liftIO $ wp $ \p ->
+        query p "MATCH (n:TestCommit) RETURN n.value AS v"
       V.length result `shouldBe` 1
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
-      liftIO $ wp $ \p -> run p $ query "MATCH (n:TestCommit) DELETE n" >> pure ()
+      liftIO $ wp $ \p -> query p "MATCH (n:TestCommit) DELETE n" >> pure ()
 
     it "withTransaction rolls back on error" $ do
-      liftIO $ wp $ \p -> run p $ query "CREATE (n:TestRollback {value: 1})"
+      liftIO $ wp $ \p -> query p "CREATE (n:TestRollback {value: 1})" >> pure ()
       result :: Either SomeException () <- liftIO $ try $
-        wp $ \p -> run p $ do
-          withTransaction $ do
-            query "MATCH (n:TestRollback) DELETE n"
-            query "THIS IS NOT VALID CYPHER"
+        wp $ \p ->
+          withTransaction p $ \conn -> do
+            _ <- query conn "MATCH (n:TestRollback) DELETE n"
+            _ <- query conn "THIS IS NOT VALID CYPHER"
             pure ()
       case result of
         Left _  -> pure ()
         Right _ -> expectationFailure "Expected transaction to fail"
-      count <- liftIO $ wp $ \p -> run p $
-        query "MATCH (n:TestRollback) RETURN count(n) AS c"
+      count <- liftIO $ wp $ \p ->
+        query p "MATCH (n:TestRollback) RETURN count(n) AS c"
       case asInt (V.head $ V.head count) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected count 1"
-      liftIO $ wp $ \p -> run p $ query "MATCH (n:TestRollback) DELETE n" >> pure ()
-
-    it "manual begin/commit works" $ do
-      liftIO $ wp $ \p -> run p $ do
-        begin
-        query "CREATE (n:TestManual {value: 99})"
-        commit
-      result <- liftIO $ wp $ \p -> run p $
-        query "MATCH (n:TestManual) RETURN n.value AS v"
-      case asInt (V.head $ V.head result) of
-        Just n  -> n `shouldBe` 99
-        Nothing -> expectationFailure "Expected 99"
-      liftIO $ wp $ \p -> run p $ query "MATCH (n:TestManual) DELETE n" >> pure ()
-
-    it "manual begin/rollback discards changes" $ do
-      liftIO $ wp $ \p -> run p $ do
-        begin
-        query "CREATE (n:TestManualRB {value: 1})"
-        rollback
-      result <- liftIO $ wp $ \p -> run p $
-        query "MATCH (n:TestManualRB) RETURN count(n) AS c"
-      case asInt (V.head $ V.head result) of
-        Just n  -> n `shouldBe` 0
-        Nothing -> expectationFailure "Expected 0"
+      liftIO $ wp $ \p -> query p "MATCH (n:TestRollback) DELETE n" >> pure ()
 
     it "multiple queries in a transaction" $ do
-      liftIO $ wp $ \p -> run p $ do
-        withTransaction $ do
-          query "CREATE (n:TestMulti {value: 1})"
-          query "CREATE (n:TestMulti {value: 2})"
-          query "CREATE (n:TestMulti {value: 3})"
-      result <- liftIO $ wp $ \p -> run p $
-        query "MATCH (n:TestMulti) RETURN n.value AS v ORDER BY v"
+      liftIO $ wp $ \p ->
+        withTransaction p $ \conn -> do
+          _ <- query conn "CREATE (n:TestMulti {value: 1})"
+          _ <- query conn "CREATE (n:TestMulti {value: 2})"
+          _ <- query conn "CREATE (n:TestMulti {value: 3})"
+          pure ()
+      result <- liftIO $ wp $ \p ->
+        query p "MATCH (n:TestMulti) RETURN n.value AS v ORDER BY v"
       V.length result `shouldBe` 3
-      liftIO $ wp $ \p -> run p $ query "MATCH (n:TestMulti) DELETE n" >> pure ()
+      liftIO $ wp $ \p -> query p "MATCH (n:TestMulti) DELETE n" >> pure ()
 
     it "query with parameters inside transaction" $ do
-      liftIO $ wp $ \p -> run p $ do
-        withTransaction $ do
-          queryP "CREATE (n:TestTxParam {name: $name})" (H.singleton "name" (PsString "alice"))
-      result <- liftIO $ wp $ \p -> run p $
-        query "MATCH (n:TestTxParam) RETURN n.name AS name"
+      liftIO $ wp $ \p ->
+        withTransaction p $ \conn ->
+          queryP conn "CREATE (n:TestTxParam {name: $name})" (H.singleton "name" (PsString "alice"))
+      result <- liftIO $ wp $ \p ->
+        query p "MATCH (n:TestTxParam) RETURN n.name AS name"
       case asText (V.head $ V.head result) of
         Just t  -> t `shouldBe` "alice"
         Nothing -> expectationFailure "Expected 'alice'"
-      liftIO $ wp $ \p -> run p $ query "MATCH (n:TestTxParam) DELETE n" >> pure ()
+      liftIO $ wp $ \p -> query p "MATCH (n:TestTxParam) DELETE n" >> pure ()
 
 
   describe (label ++ " - Graph type queries") $ do
 
     it "returns a Node" $ do
-      result <- liftIO $ wp $ \p -> run p $ do
-        query "CREATE (n:TestGraphNode {name: 'Alice', age: 30}) RETURN n"
+      result <- liftIO $ wp $ \p ->
+        query p "CREATE (n:TestGraphNode {name: 'Alice', age: 30}) RETURN n"
       V.length result `shouldBe` 1
       case asNode (V.head $ V.head result) of
         Just Node{labels, properties} -> do
@@ -273,13 +246,13 @@ coreTestSuite label mkConfig = do
             Just (PsString n) -> n `shouldBe` "Alice"
             _                 -> expectationFailure "Expected name property"
         Nothing -> expectationFailure $ "Expected BoltNode, got: " <> show (V.head $ V.head result)
-      liftIO $ wp $ \p -> run p $ query "MATCH (n:TestGraphNode) DELETE n" >> pure ()
+      liftIO $ wp $ \p -> query p "MATCH (n:TestGraphNode) DELETE n" >> pure ()
 
     it "returns a Relationship" $ do
-      liftIO $ wp $ \p -> run p $ do
-        query "CREATE (a:TestGraphRelA)-[r:KNOWS {since: 2020}]->(b:TestGraphRelB) RETURN r"
-      result <- liftIO $ wp $ \p -> run p $
-        query "MATCH (a:TestGraphRelA)-[r:KNOWS]->(b:TestGraphRelB) RETURN r"
+      liftIO $ wp $ \p ->
+        query p "CREATE (a:TestGraphRelA)-[r:KNOWS {since: 2020}]->(b:TestGraphRelB) RETURN r"
+      result <- liftIO $ wp $ \p ->
+        query p "MATCH (a:TestGraphRelA)-[r:KNOWS]->(b:TestGraphRelB) RETURN r"
       V.length result `shouldBe` 1
       case asRelationship (V.head $ V.head result) of
         Just Relationship{type_, properties} -> do
@@ -288,32 +261,32 @@ coreTestSuite label mkConfig = do
             Just (PsInteger n) -> n `shouldBe` 2020
             _                  -> expectationFailure "Expected since property"
         Nothing -> expectationFailure $ "Expected BoltRelationship, got: " <> show (V.head $ V.head result)
-      liftIO $ wp $ \p -> run p $ query "MATCH (a:TestGraphRelA)-[r]->(b:TestGraphRelB) DELETE r, a, b" >> pure ()
+      liftIO $ wp $ \p -> query p "MATCH (a:TestGraphRelA)-[r]->(b:TestGraphRelB) DELETE r, a, b" >> pure ()
 
     it "returns a Path" $ do
-      liftIO $ wp $ \p -> run p $ do
-        query "CREATE (a:TestPath {name: 'start'})-[:STEP]->(b:TestPath {name: 'end'})"
-      result <- liftIO $ wp $ \p -> run p $
-        query "MATCH p=(a:TestPath)-[*]->(b:TestPath) RETURN p"
+      liftIO $ wp $ \p ->
+        query p "CREATE (a:TestPath {name: 'start'})-[:STEP]->(b:TestPath {name: 'end'})"
+      result <- liftIO $ wp $ \p ->
+        query p "MATCH p=(a:TestPath)-[*]->(b:TestPath) RETURN p"
       V.length result `shouldBe` 1
       case asPath (V.head $ V.head result) of
         Just path -> do
           V.length (nodes path) `shouldBe` 2
           V.length (rels path) `shouldBe` 1
         Nothing -> expectationFailure $ "Expected BoltPath, got: " <> show (V.head $ V.head result)
-      liftIO $ wp $ \p -> run p $ query "MATCH (n:TestPath) DETACH DELETE n" >> pure ()
+      liftIO $ wp $ \p -> query p "MATCH (n:TestPath) DETACH DELETE n" >> pure ()
 
     it "returns a Date" $ do
-      result <- liftIO $ wp $ \p -> run p $
-        query "RETURN date('2024-01-15') AS d"
+      result <- liftIO $ wp $ \p ->
+        query p "RETURN date('2024-01-15') AS d"
       V.length result `shouldBe` 1
       case V.head $ V.head result of
         BoltDate d -> days d `shouldBe` 19737
         other      -> expectationFailure $ "Expected BoltDate, got: " <> show other
 
     it "returns a Point2D" $ do
-      result <- liftIO $ wp $ \p -> run p $
-        query "RETURN point({x: 1.0, y: 2.0, srid: 7203}) AS p"
+      result <- liftIO $ wp $ \p ->
+        query p "RETURN point({x: 1.0, y: 2.0, srid: 7203}) AS p"
       V.length result `shouldBe` 1
       case V.head $ V.head result of
         BoltPoint2D Point2D{srid, x, y} -> do
@@ -326,23 +299,23 @@ coreTestSuite label mkConfig = do
   describe (label ++ " - Retry transactions") $ do
 
     it "withRetryTransaction commits on success" $ do
-      liftIO $ wp $ \p -> run p $ do
-        withRetryTransaction defaultRetryConfig $ do
-          query "CREATE (n:TestRetryCommit {value: 1})"
+      liftIO $ wp $ \p ->
+        withRetryTransaction defaultRetryConfig p $ \conn -> do
+          _ <- query conn "CREATE (n:TestRetryCommit {value: 1})"
           pure ()
-      result <- liftIO $ wp $ \p -> run p $
-        query "MATCH (n:TestRetryCommit) RETURN n.value AS v"
+      result <- liftIO $ wp $ \p ->
+        query p "MATCH (n:TestRetryCommit) RETURN n.value AS v"
       V.length result `shouldBe` 1
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
-      liftIO $ wp $ \p -> run p $ query "MATCH (n:TestRetryCommit) DELETE n" >> pure ()
+      liftIO $ wp $ \p -> query p "MATCH (n:TestRetryCommit) DELETE n" >> pure ()
 
     it "withRetryTransaction propagates non-transient errors" $ do
       result :: Either SomeException () <- liftIO $ try $
-        wp $ \p -> run p $ do
-          withRetryTransaction defaultRetryConfig $ do
-            query "THIS IS NOT VALID CYPHER"
+        wp $ \p ->
+          withRetryTransaction defaultRetryConfig p $ \conn -> do
+            _ <- query conn "THIS IS NOT VALID CYPHER"
             pure ()
       case result of
         Left _  -> pure ()
@@ -351,16 +324,16 @@ coreTestSuite label mkConfig = do
     it "withTransaction' works through pool" $ do
       cfg <- liftIO getConf
       pool <- liftIO $ createPool cfg defaultPoolConfig
-      liftIO $ withTransaction' pool $ do
-        query "CREATE (n:TestPoolTx {value: 42})"
+      liftIO $ withTransaction' pool $ \conn -> do
+        _ <- query conn "CREATE (n:TestPoolTx {value: 42})"
         pure ()
-      result <- liftIO $ withConnection pool $ \p -> run p $
-        query "MATCH (n:TestPoolTx) RETURN n.value AS v"
+      result <- liftIO $ withConnection pool $ \p ->
+        query p "MATCH (n:TestPoolTx) RETURN n.value AS v"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 42
         Nothing -> expectationFailure "Expected 42"
-      liftIO $ withConnection pool $ \p -> run p $
-        query "MATCH (n:TestPoolTx) DELETE n" >> pure ()
+      liftIO $ withConnection pool $ \p ->
+        query p "MATCH (n:TestPoolTx) DELETE n" >> pure ()
       liftIO $ destroyPool pool
 
 
@@ -374,10 +347,10 @@ coreTestSuite label mkConfig = do
 
     it "ping resets state to Ready" $ do
       liftIO $ wp $ \p -> do
-        run p $ query "RETURN 1 AS n"
+        _ <- query p "RETURN 1 AS n"
         healthy <- ping p
         healthy `shouldBe` True
-        result <- run p $ query "RETURN 2 AS n"
+        result <- query p "RETURN 2 AS n"
         case asInt (V.head $ V.head result) of
           Just n  -> n `shouldBe` 2
           Nothing -> fail "Expected 2"
@@ -386,7 +359,7 @@ coreTestSuite label mkConfig = do
       cfg <- liftIO getConf
       pool <- liftIO $ createPool cfg defaultPoolConfig
       result <- liftIO $ withConnection pool $ \p ->
-        run p $ query "RETURN 42 AS n"
+        query p "RETURN 42 AS n"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 42
         Nothing -> expectationFailure "Expected 42"
@@ -396,9 +369,9 @@ coreTestSuite label mkConfig = do
       cfg <- liftIO getConf
       pool <- liftIO $ createPool cfg defaultPoolConfig
       r1 <- liftIO $ withConnection pool $ \p ->
-        run p $ query "RETURN 1 AS n"
+        query p "RETURN 1 AS n"
       r2 <- liftIO $ withConnection pool $ \p ->
-        run p $ query "RETURN 2 AS n"
+        query p "RETURN 2 AS n"
       case asInt (V.head $ V.head r1) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
@@ -423,7 +396,7 @@ validationTestSuite label mkConfig = do
       let pc = defaultPoolConfig { validationStrategy = AlwaysPing }
       pool <- liftIO $ createPool cfg pc
       result <- liftIO $ withConnection pool $ \p ->
-        run p $ query "RETURN 1 AS n"
+        query p "RETURN 1 AS n"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
@@ -434,7 +407,7 @@ validationTestSuite label mkConfig = do
       let pc = defaultPoolConfig { validationStrategy = NeverPing }
       pool <- liftIO $ createPool cfg pc
       result <- liftIO $ withConnection pool $ \p ->
-        run p $ query "RETURN 2 AS n"
+        query p "RETURN 2 AS n"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 2
         Nothing -> expectationFailure "Expected 2"
@@ -445,7 +418,7 @@ validationTestSuite label mkConfig = do
       let pc = defaultPoolConfig { validationStrategy = PingIfIdle 0 }
       pool <- liftIO $ createPool cfg pc
       result <- liftIO $ withConnection pool $ \p ->
-        run p $ query "RETURN 3 AS n"
+        query p "RETURN 3 AS n"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 3
         Nothing -> expectationFailure "Expected 3"
@@ -457,10 +430,10 @@ validationTestSuite label mkConfig = do
       pool <- liftIO $ createPool cfg pc
       -- First use - will ping since connection is fresh from pool
       r1 <- liftIO $ withConnection pool $ \p ->
-        run p $ query "RETURN 10 AS n"
+        query p "RETURN 10 AS n"
       -- Second use - should skip ping (connection was just active)
       r2 <- liftIO $ withConnection pool $ \p ->
-        run p $ query "RETURN 20 AS n"
+        query p "RETURN 20 AS n"
       case asInt (V.head $ V.head r1) of
         Just n  -> n `shouldBe` 10
         Nothing -> expectationFailure "Expected 10"
@@ -474,9 +447,9 @@ validationTestSuite label mkConfig = do
       let pc = defaultPoolConfig { validationStrategy = AlwaysPing }
       pool <- liftIO $ createPool cfg pc
       results <- liftIO $ sequence
-        [ withConnection pool $ \p -> run p $ query "RETURN 1 AS n"
-        , withConnection pool $ \p -> run p $ query "RETURN 2 AS n"
-        , withConnection pool $ \p -> run p $ query "RETURN 3 AS n"
+        [ withConnection pool $ \p -> query p "RETURN 1 AS n"
+        , withConnection pool $ \p -> query p "RETURN 2 AS n"
+        , withConnection pool $ \p -> query p "RETURN 3 AS n"
         ]
       length results `shouldBe` 3
       liftIO $ destroyPool pool
@@ -485,16 +458,16 @@ validationTestSuite label mkConfig = do
       cfg <- liftIO getConf
       let pc = defaultPoolConfig { validationStrategy = NeverPing }
       pool <- liftIO $ createPool cfg pc
-      liftIO $ withTransaction' pool $ do
-        query "CREATE (n:TestNeverPingTx {value: 1})"
+      liftIO $ withTransaction' pool $ \conn -> do
+        _ <- query conn "CREATE (n:TestNeverPingTx {value: 1})"
         pure ()
-      result <- liftIO $ withConnection pool $ \p -> run p $
-        query "MATCH (n:TestNeverPingTx) RETURN n.value AS v"
+      result <- liftIO $ withConnection pool $ \p ->
+        query p "MATCH (n:TestNeverPingTx) RETURN n.value AS v"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
-      liftIO $ withConnection pool $ \p -> run p $
-        query "MATCH (n:TestNeverPingTx) DELETE n" >> pure ()
+      liftIO $ withConnection pool $ \p ->
+        query p "MATCH (n:TestNeverPingTx) DELETE n" >> pure ()
       liftIO $ destroyPool pool
 
 
@@ -518,16 +491,16 @@ routingTestSuite label mkBaseConfig = do
   describe (label ++ " - Routing") $ do
 
     it "fetches routing table" $ do
-      result <- liftIO $ wrp $ \p -> run p $
-        getRoutingTable Nothing
+      result <- liftIO $ wrp $ \p ->
+        getRoutingTable p Nothing
       (ttl result > 0) `shouldBe` True
       (V.length (writers result) > 0) `shouldBe` True
       (V.length (readers result) > 0) `shouldBe` True
       (V.length (routers result) > 0) `shouldBe` True
 
     it "routing table addresses contain host:port format" $ do
-      result <- liftIO $ wrp $ \p -> run p $
-        getRoutingTable Nothing
+      result <- liftIO $ wrp $ \p ->
+        getRoutingTable p Nothing
       let allAddrs = writers result <> readers result <> routers result
       V.forM_ allAddrs $ \addr ->
         T.isInfixOf ":" addr `shouldBe` True
@@ -536,7 +509,7 @@ routingTestSuite label mkBaseConfig = do
       cfg <- liftIO getRoutingConf
       rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
       result <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "RETURN 1 AS n"
+        query p "RETURN 1 AS n"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected integer 1"
@@ -546,41 +519,39 @@ routingTestSuite label mkBaseConfig = do
       cfg <- liftIO getRoutingConf
       rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
       liftIO $ withRoutingConnection rp WriteAccess $ \p ->
-        run p $ do
-          query "CREATE (n:TestRoutingWrite {value: 1})"
-          pure ()
+        query p "CREATE (n:TestRoutingWrite {value: 1})" >> pure ()
       result <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "MATCH (n:TestRoutingWrite) RETURN n.value AS v"
+        query p "MATCH (n:TestRoutingWrite) RETURN n.value AS v"
       V.length result `shouldBe` 1
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
       liftIO $ withRoutingConnection rp WriteAccess $ \p ->
-        run p $ query "MATCH (n:TestRoutingWrite) DELETE n" >> pure ()
+        query p "MATCH (n:TestRoutingWrite) DELETE n" >> pure ()
       liftIO $ destroyRoutingPool rp
 
     it "withRoutingTransaction creates and reads back data" $ do
       cfg <- liftIO getRoutingConf
       rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
-      liftIO $ withRoutingTransaction rp WriteAccess $ do
-        query "CREATE (n:TestRoutingTx {value: 42})"
+      liftIO $ withRoutingTransaction rp WriteAccess $ \conn -> do
+        _ <- query conn "CREATE (n:TestRoutingTx {value: 42})"
         pure ()
       result <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "MATCH (n:TestRoutingTx) RETURN n.value AS v"
+        query p "MATCH (n:TestRoutingTx) RETURN n.value AS v"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 42
         Nothing -> expectationFailure "Expected 42"
       liftIO $ withRoutingConnection rp WriteAccess $ \p ->
-        run p $ query "MATCH (n:TestRoutingTx) DELETE n" >> pure ()
+        query p "MATCH (n:TestRoutingTx) DELETE n" >> pure ()
       liftIO $ destroyRoutingPool rp
 
     it "routing works after forced table refresh" $ do
       cfg <- liftIO getRoutingConf
       rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
       _ <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "RETURN 1 AS n"
+        query p "RETURN 1 AS n"
       result <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "RETURN 2 AS n"
+        query p "RETURN 2 AS n"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 2
         Nothing -> expectationFailure "Expected 2"
@@ -599,12 +570,12 @@ isAuthFailed e = case fromException e of
 
 authSchemeTests :: TopSpec
 authSchemeTests = do
-  let wpNoAuth = mkWithPipe noAuthConfig
+  let wpNoAuth = mkWithConn noAuthConfig
 
   describe "Auth schemes" $ do
 
     it "connects with None scheme to no-auth server" $ do
-      result <- liftIO $ wpNoAuth $ \p -> run p $ query "RETURN 1 AS n"
+      result <- liftIO $ wpNoAuth $ \p -> query p "RETURN 1 AS n"
       V.length result `shouldBe` 1
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
@@ -618,7 +589,7 @@ authSchemeTests = do
         Val.Success vc   -> do
           result :: Either SomeException () <- liftIO $ try $ do
             pipe <- connect vc
-            _ <- run pipe $ query "RETURN 1"
+            _ <- query pipe "RETURN 1"
             close pipe
           case result of
             Left e | isAuthFailed e -> pure ()
@@ -633,7 +604,7 @@ authSchemeTests = do
         Val.Success vc   -> do
           result :: Either SomeException () <- liftIO $ try $ do
             pipe <- connect vc
-            _ <- run pipe $ query "RETURN 1"
+            _ <- query pipe "RETURN 1"
             close pipe
           case result of
             Left e | isAuthFailed e -> pure ()
@@ -655,23 +626,23 @@ sessionTestSuite label mkConfig = do
       cfg <- liftIO getConf
       pool <- liftIO $ createPool cfg defaultPoolConfig
       session <- liftIO $ createSession pool defaultSessionConfig
-      result <- liftIO $ writeTransaction session $ do
-        query "CREATE (n:TestSessionWrite {value: 1}) RETURN n.value AS v"
+      result <- liftIO $ writeTransaction session $ \conn ->
+        query conn "CREATE (n:TestSessionWrite {value: 1}) RETURN n.value AS v"
       V.length result `shouldBe` 1
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
       -- cleanup
-      liftIO $ withConnection pool $ \p -> run p $
-        query "MATCH (n:TestSessionWrite) DELETE n" >> pure ()
+      liftIO $ withConnection pool $ \p ->
+        query p "MATCH (n:TestSessionWrite) DELETE n" >> pure ()
       liftIO $ destroyPool pool
 
     it "readTransaction executes read query" $ do
       cfg <- liftIO getConf
       pool <- liftIO $ createPool cfg defaultPoolConfig
       session <- liftIO $ createSession pool defaultSessionConfig
-      result <- liftIO $ readTransaction session $ do
-        query "RETURN 42 AS n"
+      result <- liftIO $ readTransaction session $ \conn ->
+        query conn "RETURN 42 AS n"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 42
         Nothing -> expectationFailure "Expected 42"
@@ -682,25 +653,25 @@ sessionTestSuite label mkConfig = do
       pool <- liftIO $ createPool cfg defaultPoolConfig
       session <- liftIO $ createSession pool defaultSessionConfig
       -- First create a node to verify rollback later
-      liftIO $ withConnection pool $ \p -> run p $
-        query "CREATE (n:TestSessionRB {value: 1})" >> pure ()
+      liftIO $ withConnection pool $ \p ->
+        query p "CREATE (n:TestSessionRB {value: 1})" >> pure ()
       -- Transaction that should fail and rollback
       result :: Either SomeException () <- liftIO $ try $
-        writeTransaction session $ do
-          query "MATCH (n:TestSessionRB) DELETE n"
-          query "THIS IS NOT VALID CYPHER"
+        writeTransaction session $ \conn -> do
+          _ <- query conn "MATCH (n:TestSessionRB) DELETE n"
+          _ <- query conn "THIS IS NOT VALID CYPHER"
           pure ()
       case result of
         Left _  -> pure ()
         Right _ -> expectationFailure "Expected transaction to fail"
       -- Node should still exist (rollback)
-      count <- liftIO $ withConnection pool $ \p -> run p $
-        query "MATCH (n:TestSessionRB) RETURN count(n) AS c"
+      count <- liftIO $ withConnection pool $ \p ->
+        query p "MATCH (n:TestSessionRB) RETURN count(n) AS c"
       case asInt (V.head $ V.head count) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected count 1"
-      liftIO $ withConnection pool $ \p -> run p $
-        query "MATCH (n:TestSessionRB) DELETE n" >> pure ()
+      liftIO $ withConnection pool $ \p ->
+        query p "MATCH (n:TestSessionRB) DELETE n" >> pure ()
       liftIO $ destroyPool pool
 
     it "writeTransaction produces a bookmark" $ do
@@ -711,13 +682,13 @@ sessionTestSuite label mkConfig = do
       bms0 <- liftIO $ getLastBookmarks session
       bms0 `shouldBe` []
       -- After a write transaction, there should be a bookmark
-      liftIO $ writeTransaction session $ do
-        query "CREATE (n:TestSessionBM {value: 1})" >> pure ()
+      liftIO $ writeTransaction session $ \conn ->
+        query conn "CREATE (n:TestSessionBM {value: 1})" >> pure ()
       bms1 <- liftIO $ getLastBookmarks session
       length bms1 `shouldBe` 1
       -- Cleanup
-      liftIO $ withConnection pool $ \p -> run p $
-        query "MATCH (n:TestSessionBM) DELETE n" >> pure ()
+      liftIO $ withConnection pool $ \p ->
+        query p "MATCH (n:TestSessionBM) DELETE n" >> pure ()
       liftIO $ destroyPool pool
 
     it "bookmarks update after each transaction" $ do
@@ -725,20 +696,20 @@ sessionTestSuite label mkConfig = do
       pool <- liftIO $ createPool cfg defaultPoolConfig
       session <- liftIO $ createSession pool defaultSessionConfig
       -- First transaction
-      liftIO $ writeTransaction session $ do
-        query "CREATE (n:TestSessionBM2 {value: 1})" >> pure ()
+      liftIO $ writeTransaction session $ \conn ->
+        query conn "CREATE (n:TestSessionBM2 {value: 1})" >> pure ()
       bms1 <- liftIO $ getLastBookmarks session
       length bms1 `shouldBe` 1
       -- Second transaction
-      liftIO $ writeTransaction session $ do
-        query "CREATE (n:TestSessionBM2 {value: 2})" >> pure ()
+      liftIO $ writeTransaction session $ \conn ->
+        query conn "CREATE (n:TestSessionBM2 {value: 2})" >> pure ()
       bms2 <- liftIO $ getLastBookmarks session
       length bms2 `shouldBe` 1
       -- Bookmark should have changed
       (bms1 /= bms2) `shouldBe` True
       -- Cleanup
-      liftIO $ withConnection pool $ \p -> run p $
-        query "MATCH (n:TestSessionBM2) DELETE n" >> pure ()
+      liftIO $ withConnection pool $ \p ->
+        query p "MATCH (n:TestSessionBM2) DELETE n" >> pure ()
       liftIO $ destroyPool pool
 
     it "initial bookmarks are passed to first transaction" $ do
@@ -746,21 +717,21 @@ sessionTestSuite label mkConfig = do
       pool <- liftIO $ createPool cfg defaultPoolConfig
       -- First session: create data and get bookmark
       session1 <- liftIO $ createSession pool defaultSessionConfig
-      liftIO $ writeTransaction session1 $ do
-        query "CREATE (n:TestSessionCross {value: 99})" >> pure ()
+      liftIO $ writeTransaction session1 $ \conn ->
+        query conn "CREATE (n:TestSessionCross {value: 99})" >> pure ()
       bms <- liftIO $ getLastBookmarks session1
       -- Second session: use bookmark from first session
       let cfg2 = defaultSessionConfig { sessionBookmarks = bms }
       session2 <- liftIO $ createSession pool cfg2
-      result <- liftIO $ readTransaction session2 $ do
-        query "MATCH (n:TestSessionCross) RETURN n.value AS v"
+      result <- liftIO $ readTransaction session2 $ \conn ->
+        query conn "MATCH (n:TestSessionCross) RETURN n.value AS v"
       V.length result `shouldBe` 1
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 99
         Nothing -> expectationFailure "Expected 99"
       -- Cleanup
-      liftIO $ withConnection pool $ \p -> run p $
-        query "MATCH (n:TestSessionCross) DELETE n" >> pure ()
+      liftIO $ withConnection pool $ \p ->
+        query p "MATCH (n:TestSessionCross) DELETE n" >> pure ()
       liftIO $ destroyPool pool
 
 
@@ -778,16 +749,16 @@ routingSessionTests = do
       cfg <- liftIO getRoutingConf
       rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
       session <- liftIO $ createRoutingSession rp defaultSessionConfig
-      liftIO $ writeTransaction session $ do
-        query "CREATE (n:TestRoutingSession {value: 1})" >> pure ()
-      result <- liftIO $ readTransaction session $ do
-        query "MATCH (n:TestRoutingSession) RETURN n.value AS v"
+      liftIO $ writeTransaction session $ \conn ->
+        query conn "CREATE (n:TestRoutingSession {value: 1})" >> pure ()
+      result <- liftIO $ readTransaction session $ \conn ->
+        query conn "MATCH (n:TestRoutingSession) RETURN n.value AS v"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
       -- Cleanup
-      liftIO $ withRoutingConnection rp WriteAccess $ \p -> run p $
-        query "MATCH (n:TestRoutingSession) DELETE n" >> pure ()
+      liftIO $ withRoutingConnection rp WriteAccess $ \p ->
+        query p "MATCH (n:TestRoutingSession) DELETE n" >> pure ()
       liftIO $ destroyRoutingPool rp
 
     it "routing session produces bookmarks" $ do
@@ -796,13 +767,13 @@ routingSessionTests = do
       session <- liftIO $ createRoutingSession rp defaultSessionConfig
       bms0 <- liftIO $ getLastBookmarks session
       bms0 `shouldBe` []
-      liftIO $ writeTransaction session $ do
-        query "CREATE (n:TestRoutingSessBM {value: 1})" >> pure ()
+      liftIO $ writeTransaction session $ \conn ->
+        query conn "CREATE (n:TestRoutingSessBM {value: 1})" >> pure ()
       bms1 <- liftIO $ getLastBookmarks session
       length bms1 `shouldBe` 1
       -- Cleanup
-      liftIO $ withRoutingConnection rp WriteAccess $ \p -> run p $
-        query "MATCH (n:TestRoutingSessBM) DELETE n" >> pure ()
+      liftIO $ withRoutingConnection rp WriteAccess $ \p ->
+        query p "MATCH (n:TestRoutingSessBM) DELETE n" >> pure ()
       liftIO $ destroyRoutingPool rp
 
 
@@ -821,14 +792,14 @@ failoverTests = do
       rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
       -- Normal operation
       r1 <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "RETURN 1 AS n"
+        query p "RETURN 1 AS n"
       case asInt (V.head $ V.head r1) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
       -- Invalidate cache and verify it still works (triggers refresh)
       liftIO $ invalidateRoutingTable rp
       r2 <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "RETURN 2 AS n"
+        query p "RETURN 2 AS n"
       case asInt (V.head $ V.head r2) of
         Just n  -> n `shouldBe` 2
         Nothing -> expectationFailure "Expected 2"
@@ -838,15 +809,16 @@ failoverTests = do
       cfg <- liftIO getRoutingConf
       rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
       liftIO $ invalidateRoutingTable rp
-      liftIO $ withRoutingTransaction rp WriteAccess $ do
-        query "CREATE (n:TestFailoverTx {value: 1})" >> pure ()
+      liftIO $ withRoutingTransaction rp WriteAccess $ \conn -> do
+        _ <- query conn "CREATE (n:TestFailoverTx {value: 1})"
+        pure ()
       result <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "MATCH (n:TestFailoverTx) RETURN n.value AS v"
+        query p "MATCH (n:TestFailoverTx) RETURN n.value AS v"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
       liftIO $ withRoutingConnection rp WriteAccess $ \p ->
-        run p $ query "MATCH (n:TestFailoverTx) DELETE n" >> pure ()
+        query p "MATCH (n:TestFailoverTx) DELETE n" >> pure ()
       liftIO $ destroyRoutingPool rp
 
     it "session writeTransaction works after cache invalidation" $ do
@@ -854,15 +826,16 @@ failoverTests = do
       rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
       session <- liftIO $ createRoutingSession rp defaultSessionConfig
       liftIO $ invalidateRoutingTable rp
-      liftIO $ writeTransaction session $ do
-        query "CREATE (n:TestFailoverSess {value: 1})" >> pure ()
-      result <- liftIO $ readTransaction session $ do
-        query "MATCH (n:TestFailoverSess) RETURN n.value AS v"
+      liftIO $ writeTransaction session $ \conn -> do
+        _ <- query conn "CREATE (n:TestFailoverSess {value: 1})"
+        pure ()
+      result <- liftIO $ readTransaction session $ \conn ->
+        query conn "MATCH (n:TestFailoverSess) RETURN n.value AS v"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
       liftIO $ withRoutingConnection rp WriteAccess $ \p ->
-        run p $ query "MATCH (n:TestFailoverSess) DELETE n" >> pure ()
+        query p "MATCH (n:TestFailoverSess) DELETE n" >> pure ()
       liftIO $ destroyRoutingPool rp
 
     it "repeated cache invalidation does not break operations" $ do
@@ -873,7 +846,7 @@ failoverTests = do
       liftIO $ invalidateRoutingTable rp
       liftIO $ invalidateRoutingTable rp
       result <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "RETURN 42 AS n"
+        query p "RETURN 42 AS n"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 42
         Nothing -> expectationFailure "Expected 42"
@@ -886,14 +859,14 @@ failoverTests = do
 
 routingEdgeCaseTests :: TopSpec
 routingEdgeCaseTests = do
-  let wp5 = mkWithPipe neo4j5Config
+  let wp5 = mkWithConn neo4j5Config
   let getRoutingConf5 = mkGetConfig (do cfg <- neo4j5Config; pure cfg { routing = Routing })
 
   describe "Routing edge cases" $ do
 
     it "getRoutingTable works even without routing flag in HELLO" $ do
       -- CE accepts ROUTE even without routing in HELLO
-      result <- liftIO $ wp5 $ \p -> run p $ getRoutingTable Nothing
+      result <- liftIO $ wp5 $ \p -> getRoutingTable p Nothing
       (ttl result > 0) `shouldBe` True
 
     it "createRoutingPool to unreachable host fails" $ do
@@ -914,9 +887,9 @@ routingEdgeCaseTests = do
       cfg <- liftIO getRoutingConf5
       rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
       r1 <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "RETURN 1 AS n"
+        query p "RETURN 1 AS n"
       r2 <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
-        run p $ query "RETURN 2 AS n"
+        query p "RETURN 2 AS n"
       case asInt (V.head $ V.head r1) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
@@ -939,7 +912,7 @@ routingEdgeCaseTests = do
 logonLogoffTestSuite :: TopSpec
 logonLogoffTestSuite = do
   let getConf = mkGetConfig neo4j5Config
-  let wp = mkWithPipe neo4j5Config
+  let wp = mkWithConn neo4j5Config
 
   describe "LOGON/LOGOFF (Bolt 5.1+)" $ do
 
@@ -947,39 +920,39 @@ logonLogoffTestSuite = do
       cfg <- liftIO getConf
       pipe <- liftIO $ connect cfg
       -- Verify negotiated version is 5.1+
-      let ver = pipeVersion pipe
+      let ver = connectionVersion pipe
       versionMajor ver `shouldBe` 5
       (versionMinor ver >= 1) `shouldBe` True
       liftIO $ close pipe
 
     it "queries work after 5.1+ handshake" $ do
-      result <- liftIO $ wp $ \p -> run p $ query "RETURN 42 AS n"
+      result <- liftIO $ wp $ \p -> query p "RETURN 42 AS n"
       V.length result `shouldBe` 1
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 42
         Nothing -> expectationFailure "Expected 42"
 
     it "transactions work after 5.1+ handshake" $ do
-      liftIO $ wp $ \p -> run p $ do
-        withTransaction $ do
-          query "CREATE (n:TestLogonTx {value: 1})"
+      liftIO $ wp $ \p ->
+        withTransaction p $ \conn -> do
+          _ <- query conn "CREATE (n:TestLogonTx {value: 1})"
           pure ()
-      result <- liftIO $ wp $ \p -> run p $
-        query "MATCH (n:TestLogonTx) RETURN n.value AS v"
+      result <- liftIO $ wp $ \p ->
+        query p "MATCH (n:TestLogonTx) RETURN n.value AS v"
       V.length result `shouldBe` 1
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
-      liftIO $ wp $ \p -> run p $ query "MATCH (n:TestLogonTx) DELETE n" >> pure ()
+      liftIO $ wp $ \p -> query p "MATCH (n:TestLogonTx) DELETE n" >> pure ()
 
     it "logoff + logon re-authenticates on same connection" $ do
       cfg <- liftIO getConf
       pipe <- liftIO $ connect cfg
       -- Verify version supports logon/logoff
-      let ver = pipeVersion pipe
+      let ver = connectionVersion pipe
       if supportsLogonLogoff ver then do
         -- Query before logoff
-        r1 <- liftIO $ run pipe $ query "RETURN 1 AS n"
+        r1 <- liftIO $ query pipe "RETURN 1 AS n"
         case asInt (V.head $ V.head r1) of
           Just n  -> n `shouldBe` 1
           Nothing -> expectationFailure "Expected 1"
@@ -987,7 +960,7 @@ logonLogoffTestSuite = do
         liftIO $ logoff pipe
         liftIO $ logon pipe (Basic "neo4j" "testpassword")
         -- Query after re-auth
-        r2 <- liftIO $ run pipe $ query "RETURN 2 AS n"
+        r2 <- liftIO $ query pipe "RETURN 2 AS n"
         case asInt (V.head $ V.head r2) of
           Just n  -> n `shouldBe` 2
           Nothing -> expectationFailure "Expected 2"
@@ -998,15 +971,15 @@ logonLogoffTestSuite = do
     it "logoff + logon with None scheme on no-auth server" $ do
       naCfg <- liftIO $ mkGetConfig noAuthConfig
       pipe <- liftIO $ connect naCfg
-      let ver = pipeVersion pipe
+      let ver = connectionVersion pipe
       if supportsLogonLogoff ver then do
-        r1 <- liftIO $ run pipe $ query "RETURN 1 AS n"
+        r1 <- liftIO $ query pipe "RETURN 1 AS n"
         case asInt (V.head $ V.head r1) of
           Just n  -> n `shouldBe` 1
           Nothing -> expectationFailure "Expected 1"
         liftIO $ logoff pipe
         liftIO $ logon pipe None
-        r2 <- liftIO $ run pipe $ query "RETURN 2 AS n"
+        r2 <- liftIO $ query pipe "RETURN 2 AS n"
         case asInt (V.head $ V.head r2) of
           Just n  -> n `shouldBe` 2
           Nothing -> expectationFailure "Expected 2"
@@ -1031,7 +1004,7 @@ telemetryTestSuite = do
       -- Send telemetry (no-op if server doesn't support it)
       liftIO $ sendTelemetry pipe ManagedTransactions
       -- Verify connection still works
-      result <- liftIO $ run pipe $ query "RETURN 1 AS n"
+      result <- liftIO $ query pipe "RETURN 1 AS n"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 1
         Nothing -> expectationFailure "Expected 1"
@@ -1041,18 +1014,58 @@ telemetryTestSuite = do
       cfg <- liftIO getConf
       pool <- liftIO $ createPool cfg defaultPoolConfig
       session <- liftIO $ createSession pool defaultSessionConfig
-      result <- liftIO $ writeTransaction session $ do
-        query "RETURN 42 AS n"
+      result <- liftIO $ writeTransaction session $ \conn ->
+        query conn "RETURN 42 AS n"
       case asInt (V.head $ V.head result) of
         Just n  -> n `shouldBe` 42
         Nothing -> expectationFailure "Expected 42"
       -- Second transaction should also work (telemetry already sent)
-      result2 <- liftIO $ readTransaction session $ do
-        query "RETURN 99 AS n"
+      result2 <- liftIO $ readTransaction session $ \conn ->
+        query conn "RETURN 99 AS n"
       case asInt (V.head $ V.head result2) of
         Just n  -> n `shouldBe` 99
         Nothing -> expectationFailure "Expected 99"
       liftIO $ destroyPool pool
+
+
+-- ================================================================
+-- Decode integration tests
+-- ================================================================
+
+decodeTestSuite :: TopSpec
+decodeTestSuite = do
+  let wp = mkWithConn neo4j5Config
+
+  describe "Record decoding (integration)" $ do
+
+    it "queryAs decodes RETURN 1 with column 0 int64" $ do
+      result <- liftIO $ wp $ \p ->
+        queryAs (column 0 int64) p "RETURN 1 AS n"
+      V.length result `shouldBe` 1
+      V.head result `shouldBe` (1 :: Int64)
+
+    it "queryPAs with parameters decodes correctly" $ do
+      result <- liftIO $ wp $ \p ->
+        queryPAs (column 0 int64) p "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
+      V.head result `shouldBe` (42 :: Int64)
+
+    it "queryAs with field 'name' text" $ do
+      result <- liftIO $ wp $ \p ->
+        queryAs (field "name" Database.Bolty.text) p "RETURN 'hello' AS name"
+      V.head result `shouldBe` "hello"
+
+    it "queryDecode returns Left on type mismatch" $ do
+      result <- liftIO $ wp $ \p ->
+        queryDecode (field "n" Database.Bolty.text) p "RETURN 1 AS n"
+      case result of
+        Left (TypeMismatch _ _) -> pure ()
+        other -> expectationFailure $ "Expected Left TypeMismatch, got: " <> show other
+
+    it "queryAs with multi-column Applicative decoder" $ do
+      result <- liftIO $ wp $ \p ->
+        queryAs ((,) <$> field "name" Database.Bolty.text <*> field "age" int64) p
+          "RETURN 'Alice' AS name, 30 AS age"
+      V.head result `shouldBe` ("Alice" :: T.Text, 30 :: Int64)
 
 
 -- ================================================================
@@ -1088,3 +1101,5 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   logonLogoffTestSuite
   -- Telemetry tests
   telemetryTestSuite
+  -- Decode tests (Neo4j 5)
+  decodeTestSuite

@@ -1,5 +1,20 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- | Type-safe decoding of query result records.
+--
+-- Instead of manually pattern-matching on 'Bolt' values, build composable
+-- 'Decode' and 'RowDecoder' values that validate types at extraction time.
+--
+-- @
+-- import Database.Bolty.Decode
+--
+-- data Person = Person { pName :: Text, pAge :: Int64 }
+--
+-- personDecoder :: 'RowDecoder' Person
+-- personDecoder = Person
+--   \<$\> 'field' \"name\" 'text'
+--   \<*\> 'field' \"age\"  'int64'
+-- @
 module Database.Bolty.Decode
   ( DecodeError(..)
   , Decode(..)
@@ -26,15 +41,20 @@ import           Database.Bolty.Value.Type
 import           Database.Bolty.Record   (Record)
 
 
+-- | Errors that can occur when decoding a 'Bolt' value or record row.
 data DecodeError
   = TypeMismatch { expected :: T.Text, got :: T.Text }
+  -- ^ The value had a different type than expected.
   | MissingField T.Text
-  | IndexOutOfBounds Int Int  -- requested index, actual length
+  -- ^ A named field was not present in the column list.
+  | IndexOutOfBounds Int Int
+  -- ^ Column index was out of range (requested index, actual length).
   deriving (Show, Eq)
 
 instance Exception DecodeError
 
 
+-- | A decoder for a single 'Bolt' value.
 newtype Decode a = Decode { runDecode :: Bolt -> Either DecodeError a }
 
 instance Functor Decode where
@@ -83,12 +103,15 @@ boltTypeName (BoltPoint3D _)        = "Point3D"
 
 -- * Primitive decoders
 
+-- | Decode a 'BoltBoolean'.
 bool :: Decode Bool
 bool = fromExtractor "Boolean" asBool
 
+-- | Decode a 'BoltInteger' as a 'PSInteger'.
 int :: Decode PSInteger
 int = fromExtractor "Integer" asInt
 
+-- | Decode a 'BoltInteger' narrowed to 'Int64'. Fails if the value is out of range.
 int64 :: Decode Int64
 int64 = Decode $ \b -> case asInt b of
   Just n  -> case fromPSInteger n of
@@ -96,43 +119,53 @@ int64 = Decode $ \b -> case asInt b of
     Nothing -> Left $ TypeMismatch "Int64" "Integer (out of range)"
   Nothing -> Left $ TypeMismatch "Integer" (boltTypeName b)
 
+-- | Decode a 'BoltFloat'.
 float :: Decode Double
 float = fromExtractor "Float" asFloat
 
+-- | Decode a 'BoltString'.
 text :: Decode T.Text
 text = fromExtractor "String" asText
 
+-- | Decode a 'BoltBytes'.
 bytes :: Decode BS.ByteString
 bytes = fromExtractor "Bytes" asBytes
 
+-- | Make a decoder nullable: returns 'Nothing' for 'BoltNull', otherwise applies the inner decoder.
 nullable :: Decode a -> Decode (Maybe a)
 nullable (Decode f) = Decode $ \b -> case b of
   BoltNull -> Right Nothing
   _        -> Just <$> f b
 
+-- | Decode a 'BoltList', applying the element decoder to each item.
 list :: Decode a -> Decode (V.Vector a)
 list (Decode f) = Decode $ \b -> case b of
   BoltList v -> traverse f v
   _          -> Left $ TypeMismatch "List" (boltTypeName b)
 
+-- | Decode a 'BoltDictionary'.
 dict :: Decode (H.HashMap T.Text Bolt)
 dict = fromExtractor "Dictionary" asDict
 
 
 -- * Graph type decoders
 
+-- | Decode a 'BoltNode'.
 node :: Decode Node
 node = fromExtractor "Node" asNode
 
+-- | Decode a 'BoltRelationship'.
 relationship :: Decode Relationship
 relationship = fromExtractor "Relationship" asRelationship
 
+-- | Decode a 'BoltPath'.
 path :: Decode Path
 path = fromExtractor "Path" asPath
 
 
 -- * Record-level decoders
 
+-- | A decoder for a full result row. Compose with 'Applicative' to decode multiple columns.
 newtype RowDecoder a = RowDecoder
   { runRowDecoder :: V.Vector T.Text -> Record -> Either DecodeError a }
 
@@ -163,8 +196,10 @@ field name (Decode f) = RowDecoder $ \cols rec ->
 
 -- * Running decoders
 
+-- | Decode a single record row.
 decodeRow :: RowDecoder a -> V.Vector T.Text -> Record -> Either DecodeError a
 decodeRow (RowDecoder f) = f
 
+-- | Decode all records in a result set. Fails on the first 'DecodeError'.
 decodeRows :: RowDecoder a -> V.Vector T.Text -> V.Vector Record -> Either DecodeError (V.Vector a)
 decodeRows decoder cols = traverse (decodeRow decoder cols)

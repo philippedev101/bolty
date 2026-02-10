@@ -2,6 +2,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE FlexibleContexts #-}
 
+-- | Internal module. Not part of the public API.
 module Database.Bolty.Connection.Connection
   ( connect
   , close

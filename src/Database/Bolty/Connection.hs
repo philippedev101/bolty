@@ -3,6 +3,7 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 
+-- | Internal module. Not part of the public API.
 module Database.Bolty.Connection
   ( queryIO
   , queryPIO

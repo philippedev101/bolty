@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- | Query logging types for observability.
 module Database.Bolty.Logging
   ( QueryLog(..)
   ) where

@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- | Query statistics (nodes created, relationships deleted, etc.).
 module Database.Bolty.Stats
   ( QueryStats(..)
   , parseStats

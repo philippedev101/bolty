@@ -2,6 +2,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 
+-- | Internal module. Not part of the public API.
 module Database.Bolty.Connection.Pipe
   ( connect
   , close
@@ -313,18 +314,23 @@ sendTelemetry Connection{telemetry_enabled, version, rawConnection, timeout_mill
 -- Connection accessors
 -- ---------------------------------------------------------------------------
 
+-- | Get the negotiated BOLT protocol version.
 connectionVersion :: Connection -> Word32
 connectionVersion Connection{version} = version
 
+-- | Get the server agent string.
 connectionAgent :: Connection -> T.Text
 connectionAgent Connection{server_agent} = server_agent
 
+-- | Get the server-assigned connection ID.
 connectionId :: Connection -> T.Text
 connectionId Connection{connection_id} = connection_id
 
+-- | Get the server-advertised idle timeout in seconds, if any.
 connectionServerIdleTimeout :: Connection -> Maybe Int
 connectionServerIdleTimeout Connection{serverIdleTimeout} = serverIdleTimeout
 
+-- | Check whether the server supports telemetry.
 connectionTelemetryEnabled :: Connection -> Bool
 connectionTelemetryEnabled Connection{telemetry_enabled} = telemetry_enabled
 

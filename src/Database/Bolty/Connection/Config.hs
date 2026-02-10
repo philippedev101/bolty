@@ -3,6 +3,7 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 
+-- | Internal module. Not part of the public API.
 module Database.Bolty.Connection.Config
   ( validateConfig
   ) where
@@ -15,6 +16,7 @@ import           Database.Bolty.Connection.Version (boltVersionsToSpec)
 import           Database.Bolty.Util               (whenInvalid)
 
 
+-- | Validate a 'Config', returning either validation errors or a 'ValidatedConfig'.
 validateConfig :: Config -> V.Validation [T.Text] ValidatedConfig
 validateConfig Config{host, port, scheme, use_tls, versions, timeout, user_agent, routing, queryLogger, notificationHandler} = do
   h <- whenInvalid host (T.null host) "Host can not be empty"

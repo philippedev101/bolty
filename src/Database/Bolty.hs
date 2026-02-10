@@ -3,6 +3,23 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
+-- | Haskell driver for Neo4j over the BOLT protocol (4.4+).
+--
+-- This is the main entry point for using bolty. It re-exports everything
+-- needed to connect, run queries, manage transactions, and decode results.
+--
+-- @
+-- import qualified Database.Bolty as Bolt
+-- import           Data.Default   (def)
+--
+-- main :: IO ()
+-- main = do
+--   cfg  <- Bolt.'validateConfig' def{ Bolt.'scheme' = Bolt.'Basic' \"neo4j\" \"password\" }
+--   conn <- Bolt.'connect' cfg
+--   rows <- Bolt.'query' conn \"MATCH (n) RETURN n LIMIT 10\"
+--   print rows
+--   Bolt.'close' conn
+-- @
 module Database.Bolty
   ( -- * Configuration
     Config(..)

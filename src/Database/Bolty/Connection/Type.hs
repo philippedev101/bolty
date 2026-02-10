@@ -2,6 +2,7 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 
+-- | Core types for Neo4j BOLT connections: configuration, errors, and connection handles.
 module Database.Bolty.Connection.Type
   ( Config(..)
   , ValidatedConfig(..)
@@ -32,16 +33,25 @@ import           Database.Bolty.Logging          (QueryLog(..))
 import           Database.Bolty.Notification     (Notification)
 
 
+-- | Connection configuration. Use 'Data.Default.def' for sensible defaults and
+-- override the fields you need. Must be validated with 'validateConfig' before use.
 data Config = Config
   { host         :: T.Text
+  -- ^ Server hostname or IP address. Default: @\"127.0.0.1\"@.
   , port         :: Word16
+  -- ^ Server port. Default: @7687@.
   , scheme       :: Scheme
+  -- ^ Authentication scheme. Default: 'None'.
   , use_tls      :: Bool
+  -- ^ Whether to use TLS. Default: @True@.
   , versions     :: [Version]
+  -- ^ BOLT protocol versions to negotiate, in preference order.
   , timeout      :: Int
-  -- ^ in milliseconds (ms)
+  -- ^ Connection timeout in milliseconds. Default: @10000@.
   , routing      :: Routing
+  -- ^ Routing configuration. Default: 'NoRouting'.
   , user_agent   :: UserAgent
+  -- ^ User-agent string sent in HELLO.
   , queryLogger          :: Maybe (QueryLog -> IO ())
   -- ^ Optional callback fired after each query completes.
   , notificationHandler  :: Maybe (Notification -> IO ())
@@ -68,12 +78,14 @@ instance Default Config where
     , notificationHandler = Nothing
     }
 
+-- | A validated configuration ready for 'Database.Bolty.connect'. Created via 'validateConfig'.
 data ValidatedConfig = ValidatedConfig
   { host                 :: T.Text
   , port                 :: Word16
   , scheme               :: Scheme
   , use_tls              :: Bool
   , versions             :: [Word32]
+  -- ^ Encoded BOLT version words.
   , timeout              :: Int
   , routing              :: Routing
   , user_agent           :: UserAgent
@@ -97,13 +109,17 @@ data ServerState
   deriving (Show, Eq)
 
 
+-- | An open connection to a Neo4j server. Obtain via 'Database.Bolty.connect'.
 data Connection = Connection
   { rawConnection        :: !NC.Connection
   , timeout_milliseconds :: !Int
   , version              :: Word32
+  -- ^ Negotiated BOLT protocol version.
   , server_state         :: IORef ServerState
   , server_agent         :: Text
+  -- ^ Server agent string from HELLO response.
   , connection_id        :: Text
+  -- ^ Server-assigned connection ID.
   , lastActivity         :: IORef Word64
   -- ^ Monotonic nanosecond timestamp of last successful operation.
   -- Used by 'PingIfIdle' validation strategy to skip health checks
@@ -122,46 +138,75 @@ data Connection = Connection
 
 instance Exception Error
 
+-- | Errors that can occur during BOLT communication.
 data Error
   = TimeOut T.Text
+  -- ^ A network operation timed out.
   | AuthentificationFailed
+  -- ^ The server rejected the authentication credentials.
   | UnsupportedServerVersion Word32
+  -- ^ No mutually supported BOLT version could be negotiated.
   | ResetFailed
+  -- ^ A RESET message failed (connection is likely defunct).
   | CannotReadResponse T.Text
+  -- ^ Failed to parse a response from the server.
   | NonboltyError SomeException
+  -- ^ A non-BOLT exception (e.g. network IO error).
   | ResponseErrorRecords
+  -- ^ Received records when a non-record response was expected.
   | WrongMessageFormat T.Text
+  -- ^ The server sent an unexpected message type.
   | ResponseErrorIgnored
+  -- ^ The server sent an IGNORED response.
   | ResponseErrorFailure T.Text T.Text
+  -- ^ A FAILURE response with Neo4j error code and message.
   | InvalidState ServerState T.Text
+  -- ^ Attempted an operation in an invalid server state.
   | RoutingTableError T.Text
+  -- ^ Failed to fetch or parse a routing table.
   deriving (Show)
 
 
-type Principal = T.Text -- username
-type Credentials = T.Text -- password
+-- | Username for authentication.
+type Principal = T.Text
+-- | Password or token for authentication.
+type Credentials = T.Text
 
+-- | Authentication scheme for the HELLO handshake.
 data Scheme
   = None
+  -- ^ No authentication.
   | Basic !Principal !Credentials
+  -- ^ Basic username\/password authentication.
   | Kerberos
+  -- ^ Kerberos authentication (ticket obtained externally).
   | Bearer !Credentials
+  -- ^ Bearer token authentication (e.g. SSO).
   deriving (Eq, Generic)
 
 
+-- | Routing mode for cluster-aware connections.
 data Routing
   = NoRouting
+  -- ^ Direct connection (no routing).
   | Routing
+  -- ^ Use server-side routing with default settings.
   | RoutingSpec
       { address        :: !T.Text
+      -- ^ Advertised address for routing (e.g. @\"core1:7687\"@).
       , urlQueryParams :: !(H.HashMap T.Text T.Text)
+      -- ^ Additional routing context parameters.
       }
+  -- ^ Use server-side routing with explicit address and parameters.
   deriving (Eq)
 
 
+-- | User-agent identifier sent to the server in the HELLO message.
 data UserAgent = UserAgent
   { name    :: !T.Text
+  -- ^ Application name.
   , version :: !T.Text
+  -- ^ Application version.
   }
   deriving (Eq)
 

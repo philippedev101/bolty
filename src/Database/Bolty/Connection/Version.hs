@@ -2,6 +2,7 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 
+-- | Internal module. Not part of the public API.
 module Database.Bolty.Connection.Version
   ( boltVersionsToSpec
   , Version(..)
@@ -17,6 +18,7 @@ import qualified Validation          as V
 import           TextShow            (showt)
 
 
+-- | A BOLT protocol version (major.minor).
 data Version = Version
   { minor :: Word8
   , major :: Word8

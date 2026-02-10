@@ -5,6 +5,7 @@
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
+-- | Cluster-aware routing: automatic server discovery and failover for Neo4j causal clusters.
 module Database.Bolty.Routing
   ( -- * Routing table
     getRoutingTable

@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- | Server notification types (warnings, deprecations, performance hints).
 module Database.Bolty.Notification
   ( Notification(..)
   , Severity(..)

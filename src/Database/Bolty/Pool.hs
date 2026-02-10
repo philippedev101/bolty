@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 
+-- | Connection pooling with health-check validation and retry configuration.
 module Database.Bolty.Pool
   ( BoltPool(..)
   , PoolConfig(..)

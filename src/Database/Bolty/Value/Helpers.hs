@@ -1,3 +1,4 @@
+-- | Internal module. Not part of the public API.
 module Database.Bolty.Value.Helpers
   ( -- * Checkers
     isTinyInt, isTinyWord, isTinyText, isTinyList, isTinyDict, isTinyStruct

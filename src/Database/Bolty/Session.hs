@@ -4,6 +4,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
+-- | Sessions: managed transactions with automatic bookmark tracking for causal consistency.
 module Database.Bolty.Session
   ( -- * Bookmark management
     BookmarkManager

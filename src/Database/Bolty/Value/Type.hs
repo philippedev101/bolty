@@ -4,6 +4,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 
+-- | Bolt value types: the Haskell representation of Neo4j values returned by queries.
 module Database.Bolty.Value.Type
   ( Bolt(..)
     -- * Bolt value extractors
@@ -44,6 +45,7 @@ import           Database.Bolty.Value.Helpers (sigNode, sigRel, sigURel, sigPath
 import           Numeric                (showHex)
 
 
+-- | A typed Neo4j value. Every field in a query result record is a 'Bolt'.
 data Bolt
   = BoltNull
   | BoltBoolean !Bool
@@ -116,11 +118,16 @@ instance PackStream Bolt where
       | otherwise -> Error $ "unknown structure tag: 0x" <> T.pack (showHex t "")
 
 
+-- | A graph node.
 data Node = Node
   { id         :: !Int64
+  -- ^ Legacy numeric ID (use 'element_id' for BOLT 5+).
   , labels     :: !(V.Vector T.Text)
+  -- ^ Node labels.
   , properties :: !(H.HashMap T.Text Ps)
+  -- ^ Node properties.
   , element_id :: !T.Text
+  -- ^ Element ID string (empty on BOLT 4.x).
   }
   deriving (Show, Eq, Generic)
 instance PackStream Node where
@@ -134,15 +141,24 @@ instance PackStream Node where
     Node <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> pure ""
   fromPs other = typeMismatch "Node" other
 
+-- | A graph relationship (edge).
 data Relationship = Relationship
   { id                     :: !Int64
+  -- ^ Legacy numeric ID.
   , startNodeId            :: !Int64
+  -- ^ Legacy numeric ID of the start node.
   , endNodeId              :: !Int64
+  -- ^ Legacy numeric ID of the end node.
   , type_                  :: !T.Text
+  -- ^ Relationship type name.
   , properties             :: !(H.HashMap T.Text Ps)
+  -- ^ Relationship properties.
   , element_id             :: !T.Text
+  -- ^ Element ID string (empty on BOLT 4.x).
   , start_node_element_id  :: !T.Text
+  -- ^ Start node element ID (empty on BOLT 4.x).
   , end_node_element_id    :: !T.Text
+  -- ^ End node element ID (empty on BOLT 4.x).
   }
   deriving (Show, Eq, Generic)
 instance PackStream Relationship where
@@ -162,11 +178,14 @@ instance PackStream Relationship where
   fromPs other = typeMismatch "Relationship" other
 
 
+-- | A relationship without start\/end node information (used in paths).
 data UnboundRelationship = UnboundRelationship
   { id         :: !Int64
   , type_      :: !T.Text
+  -- ^ Relationship type name.
   , properties :: !(H.HashMap T.Text Ps)
   , element_id :: !T.Text
+  -- ^ Element ID string (empty on BOLT 4.x).
   }
   deriving (Show, Eq, Generic)
 instance PackStream UnboundRelationship where
@@ -181,10 +200,14 @@ instance PackStream UnboundRelationship where
   fromPs other = typeMismatch "UnboundRelationship" other
 
 
+-- | A graph path: an alternating sequence of nodes and relationships.
 data Path = Path
   { nodes   :: !(V.Vector Node)
+  -- ^ Unique nodes in the path.
   , rels    :: !(V.Vector UnboundRelationship)
+  -- ^ Unique relationships in the path.
   , indices :: !(V.Vector Int64)
+  -- ^ Indices into 'nodes' and 'rels' describing the traversal order.
   }
   deriving (Show, Eq, Generic)
 instance PackStream Path where
@@ -195,6 +218,7 @@ instance PackStream Path where
   fromPs other = typeMismatch "Path" other
 
 
+-- | A date (days since Unix epoch).
 data Date = Date
   { days :: !Int64
   }
@@ -207,9 +231,12 @@ instance PackStream Date where
   fromPs other = typeMismatch "Date" other
 
 
+-- | A time with timezone offset.
 data Time = Time
   { nanoseconds       :: !Int64
+  -- ^ Nanoseconds since midnight.
   , tz_offset_seconds :: !Int64
+  -- ^ Timezone offset in seconds from UTC.
   }
   deriving (Show, Eq, Generic)
 instance PackStream Time where
@@ -220,8 +247,10 @@ instance PackStream Time where
   fromPs other = typeMismatch "Time" other
 
 
+-- | A local time (no timezone).
 data LocalTime = LocalTime
   { nanoseconds :: !Int64
+  -- ^ Nanoseconds since midnight.
   }
   deriving (Show, Eq, Generic)
 instance PackStream LocalTime where
@@ -232,10 +261,14 @@ instance PackStream LocalTime where
   fromPs other = typeMismatch "LocalTime" other
 
 
+-- | A date-time with timezone offset.
 data DateTime = DateTime
   { seconds           :: !Int64
+  -- ^ Seconds since Unix epoch.
   , nanoseconds       :: !Int64
+  -- ^ Nanosecond adjustment.
   , tz_offset_seconds :: !Int64
+  -- ^ Timezone offset in seconds from UTC.
   }
   deriving (Show, Eq, Generic)
 instance PackStream DateTime where
@@ -246,10 +279,14 @@ instance PackStream DateTime where
   fromPs other = typeMismatch "DateTime" other
 
 
+-- | A date-time with named timezone (e.g. @\"Europe\/Paris\"@).
 data DateTimeZoneId = DateTimeZoneId
   { seconds     :: !Int64
+  -- ^ Seconds since Unix epoch.
   , nanoseconds :: !Int64
+  -- ^ Nanosecond adjustment.
   , tz_id       :: !T.Text
+  -- ^ IANA timezone identifier.
   }
   deriving (Show, Eq, Generic)
 instance PackStream DateTimeZoneId where
@@ -260,9 +297,12 @@ instance PackStream DateTimeZoneId where
   fromPs other = typeMismatch "DateTimeZoneId" other
 
 
+-- | A local date-time (no timezone).
 data LocalDateTime = LocalDateTime
   { seconds     :: !Int64
+  -- ^ Seconds since Unix epoch.
   , nanoseconds :: !Int64
+  -- ^ Nanosecond adjustment.
   }
   deriving (Show, Eq, Generic)
 instance PackStream LocalDateTime where
@@ -273,6 +313,7 @@ instance PackStream LocalDateTime where
   fromPs other = typeMismatch "LocalDateTime" other
 
 
+-- | A temporal duration (months, days, seconds, nanoseconds).
 data Duration = Duration
   { months      :: !Int64
   , days        :: !Int64
@@ -288,8 +329,10 @@ instance PackStream Duration where
   fromPs other = typeMismatch "Duration" other
 
 
+-- | A 2D spatial point.
 data Point2D = Point2D
   { srid :: !Int64
+  -- ^ Spatial Reference Identifier (e.g. 4326 for WGS-84).
   , x    :: !Double
   , y    :: !Double
   }
@@ -302,8 +345,10 @@ instance PackStream Point2D where
   fromPs other = typeMismatch "Point2D" other
 
 
+-- | A 3D spatial point.
 data Point3D = Point3D
   { srid :: !Int64
+  -- ^ Spatial Reference Identifier (e.g. 4979 for WGS-84-3D).
   , x    :: !Double
   , y    :: !Double
   , z    :: !Double
@@ -319,46 +364,57 @@ instance PackStream Point3D where
 
 -- = Bolt value extractors
 
+-- | Extract a null value.
 asNull :: Bolt -> Maybe ()
 asNull BoltNull = Just ()
 asNull _        = Nothing
 
+-- | Extract a boolean value.
 asBool :: Bolt -> Maybe Bool
 asBool (BoltBoolean b) = Just b
 asBool _               = Nothing
 
+-- | Extract an integer value.
 asInt :: Bolt -> Maybe PSInteger
 asInt (BoltInteger i) = Just i
 asInt _               = Nothing
 
+-- | Extract a floating-point value.
 asFloat :: Bolt -> Maybe Double
 asFloat (BoltFloat d) = Just d
 asFloat _             = Nothing
 
+-- | Extract a byte string value.
 asBytes :: Bolt -> Maybe BS.ByteString
 asBytes (BoltBytes b) = Just b
 asBytes _             = Nothing
 
+-- | Extract a text value.
 asText :: Bolt -> Maybe T.Text
 asText (BoltString t) = Just t
 asText _              = Nothing
 
+-- | Extract a list value.
 asList :: Bolt -> Maybe (V.Vector Bolt)
 asList (BoltList v) = Just v
 asList _            = Nothing
 
+-- | Extract a dictionary value.
 asDict :: Bolt -> Maybe (H.HashMap T.Text Bolt)
 asDict (BoltDictionary m) = Just m
 asDict _                  = Nothing
 
+-- | Extract a node value.
 asNode :: Bolt -> Maybe Node
 asNode (BoltNode n) = Just n
 asNode _            = Nothing
 
+-- | Extract a relationship value.
 asRelationship :: Bolt -> Maybe Relationship
 asRelationship (BoltRelationship r) = Just r
 asRelationship _                    = Nothing
 
+-- | Extract a path value.
 asPath :: Bolt -> Maybe Path
 asPath (BoltPath p) = Just p
 asPath _            = Nothing

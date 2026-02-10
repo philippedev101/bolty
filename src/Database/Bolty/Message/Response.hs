@@ -3,6 +3,7 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE ApplicativeDo #-}
 
+-- | Internal module. Not part of the public API.
 module Database.Bolty.Message.Response
   ( Response(..)
   , Failure(..)
@@ -165,11 +166,13 @@ mapToSuccessPull records map = do
 
 
 
+-- | Full query result: records plus server metadata.
 data SuccessPull = SuccessPull
   { records :: !(V.Vector Record)
   , infos   :: !PullInfos
   }
 
+-- | Server metadata from a PULL SUCCESS response.
 data PullInfos = PullInfos
   { bookmark :: !(Maybe T.Text)
   -- ^ the bookmark after committing this transaction (Autocommit Transaction only, absent in explicit transactions).

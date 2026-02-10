@@ -6,5 +6,4 @@
 *.svg
 hie.yaml
 test_runs/
-bench-results/
 *.hs_old

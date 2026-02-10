@@ -76,9 +76,6 @@ instance Default Config where
     , use_tls    = True
     , versions   = [ Version{major = 5, minor = 0}
                    , Version{major = 4, minor = 4}
-                   , Version{major = 4, minor = 3}
-                   , Version{major = 4, minor = 2}
-                   , Version{major = 4, minor = 1}
                    ]
     , timeout    = 10_000
     , routing    = NoRouting
@@ -135,6 +132,7 @@ data Error
   | ResponseErrorIgnored
   | ResponseErrorFailure T.Text T.Text
   | InvalidState ServerState T.Text
+  | RoutingTableError T.Text
   deriving (Show)
 
 
@@ -169,4 +167,5 @@ data UserAgent = UserAgent
 -- | Check if an error is a transient Neo4j failure that can be retried.
 isTransient :: Error -> Bool
 isTransient (ResponseErrorFailure code _) = "Neo.TransientError." `T.isPrefixOf` code
+isTransient (RoutingTableError _) = True
 isTransient _ = False

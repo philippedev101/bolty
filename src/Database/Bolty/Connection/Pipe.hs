@@ -25,6 +25,7 @@ import           Control.Monad.Except
 import           Data.Persist            (putBE, runPutLazy)
 import qualified Data.Persist            as P
 import           Data.IORef             (newIORef, readIORef, writeIORef)
+import           Data.Bits                      (shiftR, (.&.))
 import           Data.Word
 import           GHC.Stack              (HasCallStack)
 import           Prelude
@@ -116,7 +117,7 @@ handshake c ValidatedConfig{versions, user_agent, scheme, routing} = do
     C.send c (encodeStrict (0x6060B017 :: Word32))
     C.send c $ P.runPut $ mapM_ putBE versions
     server_version :: Word32 <- C.receiveBinary c 4
-    when (server_version `notElem` versions) $ throwError $ UnsupportedServerVersion server_version
+    when (not $ versionAccepted server_version versions) $ throwError $ UnsupportedServerVersion server_version
     sendRequest c $ RHello $ Hello{user_agent, scheme, routing}
     response <- receiveResponse c
     case response of
@@ -128,6 +129,25 @@ handshake c ValidatedConfig{versions, user_agent, scheme, routing} = do
   where
     psToText (PsString t) = t
     psToText _            = ""
+
+
+-- | Check if a server version response matches any of the client's version specs.
+-- The client sends compact version specs: word32 = [0, range, minor, major].
+-- The server responds with: word32 = [0, 0, minor, major].
+-- A server version matches a spec if the majors match and the server minor
+-- falls in [spec_minor - range, spec_minor].
+versionAccepted :: Word32 -> [Word32] -> Bool
+versionAccepted serverVer = any matches
+  where
+    serverMajor = fromIntegral (serverVer .&. 0xFF) :: Word8
+    serverMinor = fromIntegral ((serverVer `shiftR` 8) .&. 0xFF) :: Word8
+    matches spec =
+      let specMajor = fromIntegral (spec .&. 0xFF) :: Word8
+          specMinor = fromIntegral ((spec `shiftR` 8) .&. 0xFF) :: Word8
+          specRange = fromIntegral ((spec `shiftR` 16) .&. 0xFF) :: Word8
+      in serverMajor == specMajor
+         && serverMinor <= specMinor
+         && serverMinor >= specMinor - specRange
 
 
 receiveResponse :: MonadPipe m => ConnectionWithTimeout -> m Response

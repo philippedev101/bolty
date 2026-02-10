@@ -126,8 +126,12 @@ data Node = Node
 instance PackStream Node where
   toPs Node{id, labels, properties, element_id} =
     PsStructure sigNode $ V.fromList [toPs id, toPs labels, toPs properties, toPs element_id]
+  -- BOLT 5+: 4 fields (id, labels, properties, element_id)
   fromPs (PsStructure t fs) | t == sigNode, V.length fs == 4 =
     Node <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> fromPs (fs V.! 3)
+  -- BOLT 4.x: 3 fields (id, labels, properties) — no element_id
+  fromPs (PsStructure t fs) | t == sigNode, V.length fs == 3 =
+    Node <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> pure ""
   fromPs other = typeMismatch "Node" other
 
 data Relationship = Relationship
@@ -146,10 +150,15 @@ instance PackStream Relationship where
     PsStructure sigRel $ V.fromList
       [toPs id, toPs startNodeId, toPs endNodeId, toPs type_, toPs properties
       , toPs element_id, toPs start_node_element_id, toPs end_node_element_id]
+  -- BOLT 5+: 8 fields (id, startNodeId, endNodeId, type_, properties, element_id, start_node_element_id, end_node_element_id)
   fromPs (PsStructure t fs) | t == sigRel, V.length fs == 8 =
     Relationship <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2)
                  <*> fromPs (fs V.! 3) <*> fromPs (fs V.! 4) <*> fromPs (fs V.! 5)
                  <*> fromPs (fs V.! 6) <*> fromPs (fs V.! 7)
+  -- BOLT 4.x: 5 fields (id, startNodeId, endNodeId, type_, properties) — no element_id fields
+  fromPs (PsStructure t fs) | t == sigRel, V.length fs == 5 =
+    Relationship <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2)
+                 <*> fromPs (fs V.! 3) <*> fromPs (fs V.! 4) <*> pure "" <*> pure "" <*> pure ""
   fromPs other = typeMismatch "Relationship" other
 
 
@@ -163,8 +172,12 @@ data UnboundRelationship = UnboundRelationship
 instance PackStream UnboundRelationship where
   toPs UnboundRelationship{id, type_, properties, element_id} =
     PsStructure sigURel $ V.fromList [toPs id, toPs type_, toPs properties, toPs element_id]
+  -- BOLT 5+: 4 fields (id, type_, properties, element_id)
   fromPs (PsStructure t fs) | t == sigURel, V.length fs == 4 =
     UnboundRelationship <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> fromPs (fs V.! 3)
+  -- BOLT 4.x: 3 fields (id, type_, properties) — no element_id
+  fromPs (PsStructure t fs) | t == sigURel, V.length fs == 3 =
+    UnboundRelationship <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> pure ""
   fromPs other = typeMismatch "UnboundRelationship" other
 
 

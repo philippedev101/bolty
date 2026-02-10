@@ -14,14 +14,16 @@ import qualified Validation                        as Val
 
 import           Data.PackStream.Ps                (Ps(..), PackStream(..))
 import           Data.PackStream                   (pack, unpack)
+import           Data.PackStream.Integer           (toPSInteger)
 import qualified Data.PackStream.Result            as R
 import           Database.Bolty hiding             (Error)
 import           Database.Bolty.Value.Type        (Node(..), Relationship(..), UnboundRelationship(..)
                                                   , Path(..), Date(..), Time(..), LocalTime(..)
                                                   , DateTime(..), DateTimeZoneId(..), LocalDateTime(..)
                                                   , Duration(..), Point2D(..), Point3D(..))
-import           Database.Bolty.Message.Request    (Request(..), Hello(..))
-import           Database.Bolty.Message.Response   (Response(..))
+import           Database.Bolty.Message.Request    (Request(..), Hello(..), Route(..), RouteExtra(..))
+import           Database.Bolty.Message.Response   (Response(..), RoutingTable(..), parseRoutingTable)
+import           Database.Bolty.Routing            (parseAddress)
 
 
 -- = Config validation tests
@@ -62,17 +64,17 @@ configTests = describe "Config validation" $ do
 
 versionTests :: TopSpec
 versionTests = describe "Version validation" $ do
-  it "rejects minor version for major < 4" $ do
-    let cfg = (def :: Config) { versions = [Version 1 3] }
+  it "rejects major version < 4" $ do
+    let cfg = (def :: Config) { versions = [Version 0 3] }
     case validateConfig cfg of
       Val.Failure _ -> pure ()
-      Val.Success _ -> expectationFailure "Minor version on major < 4 should be rejected"
+      Val.Success _ -> expectationFailure "Major version < 4 should be rejected"
 
-  it "accepts version 4.1" $ do
+  it "rejects version 4.1 (below 4.4 floor)" $ do
     let cfg = (def :: Config) { versions = [Version 1 4] }
     case validateConfig cfg of
-      Val.Failure errs -> expectationFailure $ "Version 4.1 should validate: " <> show errs
-      Val.Success _    -> pure ()
+      Val.Failure _ -> pure ()
+      Val.Success _ -> expectationFailure "Version 4.1 should be rejected (below 4.4 floor)"
 
   it "accepts version 5.0" $ do
     let cfg = (def :: Config) { versions = [Version 0 5] }
@@ -473,6 +475,155 @@ retryTests = describe "Retry logic" $ do
     maxDelay defaultRetryConfig `shouldBe` 5_000_000
 
 
+-- = Route serialization tests
+
+routeTests :: TopSpec
+routeTests = describe "Route serialization" $ do
+
+  it "Route serializes to 3-field structure with tag 0x66" $ do
+    let route = Route H.empty V.empty (RouteExtra Nothing Nothing)
+    let ps = toPs (RRoute route)
+    case ps of
+      PsStructure 0x66 fields -> V.length fields `shouldBe` 3
+      _ -> expectationFailure $ "expected structure with tag 0x66, got: " <> show ps
+
+  it "Route with address and bookmarks round-trips through PackStream" $ do
+    let route = Route (H.singleton "address" (PsString "localhost:7687"))
+                      (V.fromList ["bk1", "bk2"])
+                      (RouteExtra (Just "neo4j") Nothing)
+    let ps = toPs (RRoute route)
+    let encoded = pack ps
+    case unpack encoded of
+      Left e   -> expectationFailure $ "decode failed: " <> T.unpack e
+      Right ps' -> ps' `shouldBe` ps
+
+  it "Route round-trips through Request fromPs/toPs" $ do
+    let route = Route H.empty V.empty (RouteExtra Nothing Nothing)
+    let request = RRoute route
+    let ps = toPs request
+    case (fromPs ps :: R.Result Request) of
+      R.Success (RRoute Route{routing, bookmarks, extra}) -> do
+        H.null routing `shouldBe` True
+        V.null bookmarks `shouldBe` True
+      R.Success other -> expectationFailure $ "expected RRoute, got other Request"
+      R.Error e -> expectationFailure $ "fromPs failed: " <> T.unpack e
+
+
+-- = Routing table parsing tests
+
+routingTableTests :: TopSpec
+routingTableTests = describe "parseRoutingTable" $ do
+
+  it "parses valid response with multiple roles" $ do
+    let meta = H.singleton "rt" $ PsDictionary $ H.fromList
+          [ ("ttl", PsInteger (toPSInteger (300 :: Int64)))
+          , ("db", PsString "neo4j")
+          , ("servers", PsList $ V.fromList
+              [ PsDictionary $ H.fromList
+                  [ ("role", PsString "ROUTE")
+                  , ("addresses", PsList $ V.fromList [PsString "r1:7687", PsString "r2:7687"])
+                  ]
+              , PsDictionary $ H.fromList
+                  [ ("role", PsString "READ")
+                  , ("addresses", PsList $ V.fromList [PsString "rd1:7687"])
+                  ]
+              , PsDictionary $ H.fromList
+                  [ ("role", PsString "WRITE")
+                  , ("addresses", PsList $ V.fromList [PsString "wr1:7687"])
+                  ]
+              ])
+          ]
+    case parseRoutingTable meta of
+      Right RoutingTable{ttl, db, routers, readers, writers} -> do
+        ttl `shouldBe` 300
+        db `shouldBe` "neo4j"
+        V.length routers `shouldBe` 2
+        V.length readers `shouldBe` 1
+        V.length writers `shouldBe` 1
+        V.head routers `shouldBe` "r1:7687"
+        V.head readers `shouldBe` "rd1:7687"
+        V.head writers `shouldBe` "wr1:7687"
+      Left e -> expectationFailure $ "parse failed: " <> T.unpack e
+
+  it "fails on missing rt key" $ do
+    let meta = H.singleton "other" (PsString "value")
+    case parseRoutingTable meta of
+      Left _  -> pure ()
+      Right _ -> expectationFailure "expected failure for missing rt key"
+
+  it "fails on missing servers key" $ do
+    let meta = H.singleton "rt" $ PsDictionary $ H.fromList
+          [ ("ttl", PsInteger (toPSInteger (300 :: Int64)))
+          , ("db", PsString "neo4j")
+          ]
+    case parseRoutingTable meta of
+      Left _  -> pure ()
+      Right _ -> expectationFailure "expected failure for missing servers key"
+
+  it "handles CE single-server-all-roles response" $ do
+    let addr = PsString "localhost:7687"
+    let meta = H.singleton "rt" $ PsDictionary $ H.fromList
+          [ ("ttl", PsInteger (toPSInteger (300 :: Int64)))
+          , ("db", PsString "neo4j")
+          , ("servers", PsList $ V.fromList
+              [ PsDictionary $ H.fromList
+                  [ ("role", PsString "ROUTE"), ("addresses", PsList $ V.singleton addr) ]
+              , PsDictionary $ H.fromList
+                  [ ("role", PsString "READ"), ("addresses", PsList $ V.singleton addr) ]
+              , PsDictionary $ H.fromList
+                  [ ("role", PsString "WRITE"), ("addresses", PsList $ V.singleton addr) ]
+              ])
+          ]
+    case parseRoutingTable meta of
+      Right RoutingTable{routers, readers, writers} -> do
+        V.length routers `shouldBe` 1
+        V.length readers `shouldBe` 1
+        V.length writers `shouldBe` 1
+        V.head routers `shouldBe` "localhost:7687"
+        V.head readers `shouldBe` "localhost:7687"
+        V.head writers `shouldBe` "localhost:7687"
+      Left e -> expectationFailure $ "parse failed: " <> T.unpack e
+
+  it "isTransient returns True for RoutingTableError" $ do
+    isTransient (RoutingTableError "test") `shouldBe` True
+
+
+-- = parseAddress tests
+
+parseAddressTests :: TopSpec
+parseAddressTests = describe "parseAddress" $ do
+
+  it "parses host:port" $ do
+    parseAddress "localhost:7687" `shouldBe` ("localhost", 7687)
+
+  it "parses host with non-default port" $ do
+    parseAddress "db.example.com:9999" `shouldBe` ("db.example.com", 9999)
+
+  it "falls back to 7687 for missing port" $ do
+    parseAddress "localhost" `shouldBe` ("localhost", 7687)
+
+  it "falls back to 7687 for non-numeric port" $ do
+    parseAddress "localhost:abc" `shouldBe` ("localhost", 7687)
+
+  it "parses port 0" $ do
+    parseAddress "host:0" `shouldBe` ("host", 0)
+
+
+-- = RoutingPoolConfig tests
+
+routingPoolConfigTests :: TopSpec
+routingPoolConfigTests = describe "RoutingPool config" $ do
+
+  it "defaultRoutingPoolConfig has refreshBuffer == 10" $ do
+    refreshBuffer defaultRoutingPoolConfig `shouldBe` 10
+
+  it "defaultRoutingPoolConfig has routingDb == Nothing" $ do
+    routingDb defaultRoutingPoolConfig `shouldBe` Nothing
+
+  it "defaultRoutingPoolConfig uses defaultPoolConfig" $ do
+    maxConnections (poolConfig defaultRoutingPoolConfig) `shouldBe` 10
+
+
 -- = Main
 
 main :: IO ()
@@ -486,3 +637,7 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   structureRoundTripTests
   poolConfigTests
   retryTests
+  routeTests
+  routingTableTests
+  parseAddressTests
+  routingPoolConfigTests

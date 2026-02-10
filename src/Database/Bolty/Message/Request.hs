@@ -28,7 +28,6 @@ import qualified Data.Text                     as T
 import qualified Data.Vector                   as V
 
 import           Data.PackStream
-import           Data.PackStream.Generic       (genericToPs, genericFromPs)
 import           Data.PackStream.Ps
 import           Database.Bolty.Connection.Instances ()
 import           Database.Bolty.Connection.Type (UserAgent(..), Scheme(..), Routing(..))
@@ -61,7 +60,7 @@ instance PackStream Request where
   toPs (RBegin begin) = structureSingleton 0x11 $ toPs begin
   toPs (RCommit) = PsStructure 0x12 V.empty
   toPs (RRollback) = PsStructure 0x13 V.empty
-  toPs (RRoute route) = structureSingleton 0x66 $ toPs route
+  toPs (RRoute route) = routeToPs route
   fromPs (PsStructure 0x01 fields) = fromOneField fields RHello "expected exactly one field for Hello"
   fromPs (PsStructure 0x02 fields) = if V.null fields then Success RGoodbye else Error "additional data on RGoodbye request is not allowed"
   fromPs (PsStructure 0x0F fields) = if V.null fields then Success RReset else Error "additional data on RReset request is not allowed"
@@ -71,7 +70,7 @@ instance PackStream Request where
   fromPs (PsStructure 0x11 fields) = fromOneField fields RBegin "expected exactly one field for Begin"
   fromPs (PsStructure 0x12 fields) = if V.null fields then Success RCommit else Error "additional data on RCommit request is not allowed"
   fromPs (PsStructure 0x13 fields) = if V.null fields then Success RRollback else Error "additional data on RRollback request is not allowed"
-  fromPs (PsStructure 0x66 fields) = fromOneField fields RRoute "expected exactly one field for Route"
+  fromPs (PsStructure 0x66 fields) = fromPsToRoute fields
   fromPs _                         = Error "Could not decode Request"
 
 
@@ -221,14 +220,27 @@ instance PackStream Begin where
 
 
 data Route = Route
-  { routing   :: !(H.HashMap T.Text Ps) -- Only "address" specified 
+  { routing   :: !(H.HashMap T.Text Ps) -- Only "address" specified
   , bookmarks :: !(V.Vector T.Text)
   , extra     :: RouteExtra
   }
-  deriving (Generic)
-instance PackStream Route where
-  toPs = genericToPs
-  fromPs = genericFromPs
+
+routeToPs :: Route -> Ps
+routeToPs Route{routing, bookmarks, extra} =
+  PsStructure 0x66 $ V.fromList
+    [ toPs routing
+    , toPs bookmarks
+    , toPs extra
+    ]
+
+fromPsToRoute :: V.Vector Ps -> Result Request
+fromPsToRoute fields
+  | V.length fields /= 3 = Error "expected exactly 3 fields for Route"
+  | otherwise = do
+      routing   <- fromPs (fields V.! 0)
+      bookmarks <- fromPs (fields V.! 1)
+      extra     <- fromPs (fields V.! 2)
+      Success $ RRoute Route{routing, bookmarks, extra}
 
 defaultPull :: Pull
 defaultPull = Pull{n = -1, qid = Nothing}
@@ -254,7 +266,9 @@ data RouteExtra = RouteExtra
   , imp_user :: !(Maybe T.Text)
   }
 instance PackStream RouteExtra where
-  toPs RouteExtra{db, imp_user} = PsDictionary $ H.fromList [("db", toPs db), ("imp_user", toPs imp_user)]
+  toPs RouteExtra{db, imp_user} = PsDictionary $ H.fromList $
+    maybe [] (\d -> [("db", toPs d)]) db <>
+    maybe [] (\i -> [("imp_user", toPs i)]) imp_user
   toBinary route_extra = putPs $ toPs route_extra
   fromPs = withDictionary "RouteExtra" f
     where f map = do

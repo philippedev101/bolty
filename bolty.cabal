@@ -40,6 +40,7 @@ library
       Database.Bolty.Message.Response
       Database.Bolty.Pool
       Database.Bolty.Record
+      Database.Bolty.Routing
       Database.Bolty.Util
       Database.Bolty.Value.Helpers
       Database.Bolty.Value.Type
@@ -74,7 +75,7 @@ test-suite bolty-integration
       Paths_bolty
   hs-source-dirs:
       integration
-  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N
+  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -eventlog
   build-depends:
       base >=4.7 && <5
     , bolty

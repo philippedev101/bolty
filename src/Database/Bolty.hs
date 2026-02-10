@@ -1,3 +1,4 @@
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -55,6 +56,17 @@ module Database.Bolty
   , createPool
   , destroyPool
   , withConnection
+    -- * Routing
+  , AccessMode(..)
+  , RoutingTable(..)
+  , RoutingPool
+  , RoutingPoolConfig(..)
+  , defaultRoutingPoolConfig
+  , createRoutingPool
+  , destroyRoutingPool
+  , withRoutingConnection
+  , withRoutingTransaction
+  , getRoutingTable
     -- * PackStream re-exports
   , Ps(..)
   ) where
@@ -68,6 +80,10 @@ import           Database.Bolty.Message.Request     (Request(..)
 import           Database.Bolty.Message.Response
 import           Database.Bolty.Pool
 import           Database.Bolty.Record
+import           Database.Bolty.Routing (AccessMode(..), RoutingPool, RoutingPoolConfig(..),
+                                        defaultRoutingPoolConfig, createRoutingPool,
+                                        destroyRoutingPool, withRoutingConnection,
+                                        withRoutingTransaction, getRoutingTable)
 import           Database.Bolty.Value.Type          (Bolt(..), asNull, asBool, asInt, asFloat
                                                     , asBytes, asText, asList, asDict
                                                     , asNode, asRelationship, asPath)

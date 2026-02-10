@@ -34,10 +34,11 @@ instance Ord Version where
 
 validateVersion :: Version -> Maybe T.Text
 validateVersion Version{minor, major}
-  | major < 4 && minor /= 0  = Just "Major versions below 4.0 do not support specifying a minor version"
+  | major < 4                = Just "Bolt protocol versions below 4.4 are not supported"
+  | major == 4 && minor < 4  = Just "Bolt protocol version 4.4 is the minimum supported minor; 4.0-4.3 are not supported"
   | major == 4 && minor > 4  = Just "Bolt protocol version 4 does not have any minor versions higher than 4 (4.4 is the highest minor)"
   | major == 5 && minor > 0  = Just "The driver is not forward compatible beyond Bolt 5.0, please open a github issue."
-  | major > 5                = Just "The latest support Bolt major version is 5, please open a github issue for support for later protocols"
+  | major > 5                = Just "The latest supported Bolt major version is 5, please open a github issue for support for later protocols"
   | otherwise                = Nothing
 
 boltVersionsToSpec :: [Version] -> V.Validation [T.Text] [Word32]
@@ -65,7 +66,9 @@ word8ToWord32 a b c d
   .|. fromIntegral d
 
 compactVersions :: [Version] -> [Word32]
-compactVersions versions = snd $ foldl' f (Nothing, []) $ reverse $ sort versions
+compactVersions versions =
+  let (trailing, acc) = foldl' f (Nothing, []) $ reverse $ sort versions
+  in acc <> maybe [] (\p -> [versionAndBelowToWord p]) trailing
   where versionAndBelowToWord :: (Version, Word8) -> Word32
         versionAndBelowToWord (Version{minor, major}, versions_below) = word8ToWord32 0 versions_below minor major
 

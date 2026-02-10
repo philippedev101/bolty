@@ -15,7 +15,8 @@ module Database.Bolty.Message.Response
   , SuccessPull(..), PullInfos(..)
   , makeSuccessPull, mapToSuccessPull
   , SuccessCommit(..)
-  , SuccessRoute(..), Server(..)
+  , RoutingTable(..)
+  , parseRoutingTable
   ) where
 
 import           Data.Int                      (Int64)
@@ -25,6 +26,7 @@ import qualified Data.Vector                   as V
 
 import qualified Data.PackStream               as PS
 import           Data.PackStream.Ps            as PS
+import           Data.PackStream.Integer       (fromPSInteger)
 import           Database.Bolty.Record         (Record)
 
 -- the server always responds with one summary message if the connection is still open
@@ -182,20 +184,66 @@ data SuccessCommit = SuccessCommit
   }
 
 
-data SuccessRoute = SuccessRoute
-  { ttl :: !Int64
-  -- ^ specifies for how many seconds this routing table should be considered valid.
-  , db :: !T.Text
-  -- ^ specifies for how many seconds this routing table should be considered valid.
-  , servers :: !(V.Vector Server)
-  -- ^ specifies for how many seconds this routing table should be considered valid.
+-- | A parsed routing table returned by the ROUTE message.
+data RoutingTable = RoutingTable
+  { ttl     :: !Int64
+  -- ^ Seconds to cache this routing table.
+  , db      :: !T.Text
+  -- ^ Database name this routing table is for.
+  , routers :: !(V.Vector T.Text)
+  -- ^ "host:port" addresses for ROUTE role.
+  , readers :: !(V.Vector T.Text)
+  -- ^ "host:port" addresses for READ role.
+  , writers :: !(V.Vector T.Text)
+  -- ^ "host:port" addresses for WRITE role.
   }
+  deriving (Show, Eq)
 
-data Server = Server
-  { routeAddresses :: !(V.Vector T.Text)
-  -- ^ addresses for role "ROUTE"
-  , readAddresses :: !(V.Vector T.Text)
-  -- ^ addresses for role "READ"
-  , writeAddresses :: !(V.Vector T.Text)
-  -- ^ addresses for role "WRITE"
-  }
+
+-- | Parse a routing table from the SUCCESS response metadata of a ROUTE message.
+-- The expected wire format is:
+-- @{"rt": {"ttl": N, "db": "name", "servers": [{"addresses": [...], "role": "WRITE"}, ...]}}@
+parseRoutingTable :: H.HashMap T.Text Ps -> Either T.Text RoutingTable
+parseRoutingTable meta = do
+  rtPs <- case H.lookup "rt" meta of
+    Just (PsDictionary m) -> Right m
+    Just _  -> Left "\"rt\" field should be a dictionary"
+    Nothing -> Left "\"rt\" key not found in ROUTE response"
+  ttl <- case H.lookup "ttl" rtPs of
+    Just (PsInteger n) -> case fromPSInteger n of
+      Just i  -> Right i
+      Nothing -> Left "\"ttl\" integer out of Int64 range"
+    Just _  -> Left "\"ttl\" should be an integer"
+    Nothing -> Left "\"ttl\" not found in routing table"
+  db <- case H.lookup "db" rtPs of
+    Just (PsString s) -> Right s
+    Just _  -> Left "\"db\" should be a string"
+    Nothing -> Left "\"db\" not found in routing table"
+  serversPs <- case H.lookup "servers" rtPs of
+    Just (PsList v) -> Right v
+    Just _  -> Left "\"servers\" should be a list"
+    Nothing -> Left "\"servers\" not found in routing table"
+  let (routers, readers, writers) = V.foldl' classifyServer (V.empty, V.empty, V.empty) serversPs
+  Right RoutingTable{ttl, db, routers, readers, writers}
+
+
+-- | Classify a single server entry from the routing table by its role.
+classifyServer :: (V.Vector T.Text, V.Vector T.Text, V.Vector T.Text)
+               -> Ps
+               -> (V.Vector T.Text, V.Vector T.Text, V.Vector T.Text)
+classifyServer (rout, rd, wr) (PsDictionary m) =
+  case (H.lookup "role" m, H.lookup "addresses" m) of
+    (Just (PsString role), Just (PsList addrs)) ->
+      let addrTexts = V.mapMaybe extractText addrs
+      in case role of
+           "ROUTE" -> (rout <> addrTexts, rd, wr)
+           "READ"  -> (rout, rd <> addrTexts, wr)
+           "WRITE" -> (rout, rd, wr <> addrTexts)
+           _       -> (rout, rd, wr)
+    _ -> (rout, rd, wr)
+classifyServer acc _ = acc
+
+
+extractText :: Ps -> Maybe T.Text
+extractText (PsString t) = Just t
+extractText _            = Nothing

@@ -709,6 +709,80 @@ routingSessionTests = do
 
 
 -- ================================================================
+-- Failover tests
+-- ================================================================
+
+failoverTests :: TopSpec
+failoverTests = do
+  let getRoutingConf = mkGetConfig (do cfg <- neo4j5Config; pure cfg { routing = Routing })
+
+  describe "Failover" $ do
+
+    it "withRoutingConnection works after cache invalidation" $ do
+      cfg <- liftIO getRoutingConf
+      rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
+      -- Normal operation
+      r1 <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
+        run p $ query "RETURN 1 AS n"
+      case asInt (V.head $ V.head r1) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      -- Invalidate cache and verify it still works (triggers refresh)
+      liftIO $ invalidateRoutingTable rp
+      r2 <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
+        run p $ query "RETURN 2 AS n"
+      case asInt (V.head $ V.head r2) of
+        Just n  -> n `shouldBe` 2
+        Nothing -> expectationFailure "Expected 2"
+      liftIO $ destroyRoutingPool rp
+
+    it "withRoutingTransaction works after cache invalidation" $ do
+      cfg <- liftIO getRoutingConf
+      rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
+      liftIO $ invalidateRoutingTable rp
+      liftIO $ withRoutingTransaction rp WriteAccess $ do
+        query "CREATE (n:TestFailoverTx {value: 1})" >> pure ()
+      result <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
+        run p $ query "MATCH (n:TestFailoverTx) RETURN n.value AS v"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      liftIO $ withRoutingConnection rp WriteAccess $ \p ->
+        run p $ query "MATCH (n:TestFailoverTx) DELETE n" >> pure ()
+      liftIO $ destroyRoutingPool rp
+
+    it "session writeTransaction works after cache invalidation" $ do
+      cfg <- liftIO getRoutingConf
+      rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
+      session <- liftIO $ createRoutingSession rp defaultSessionConfig
+      liftIO $ invalidateRoutingTable rp
+      liftIO $ writeTransaction session $ do
+        query "CREATE (n:TestFailoverSess {value: 1})" >> pure ()
+      result <- liftIO $ readTransaction session $ do
+        query "MATCH (n:TestFailoverSess) RETURN n.value AS v"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      liftIO $ withRoutingConnection rp WriteAccess $ \p ->
+        run p $ query "MATCH (n:TestFailoverSess) DELETE n" >> pure ()
+      liftIO $ destroyRoutingPool rp
+
+    it "repeated cache invalidation does not break operations" $ do
+      cfg <- liftIO getRoutingConf
+      rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
+      -- Invalidate multiple times
+      liftIO $ invalidateRoutingTable rp
+      liftIO $ invalidateRoutingTable rp
+      liftIO $ invalidateRoutingTable rp
+      result <- liftIO $ withRoutingConnection rp ReadAccess $ \p ->
+        run p $ query "RETURN 42 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+      liftIO $ destroyRoutingPool rp
+
+
+-- ================================================================
 -- Routing edge case tests (shared, uses Neo4j 5 config)
 -- ================================================================
 
@@ -780,6 +854,8 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   sessionTestSuite "Neo4j 4.4" neo4j44Config
   -- Routing session tests (Neo4j 5 only - requires routing pool)
   routingSessionTests
+  -- Failover tests (Neo4j 5 only)
+  failoverTests
   -- Auth scheme tests (Neo4j 5 + no-auth server)
   authSchemeTests
   -- Routing edge cases

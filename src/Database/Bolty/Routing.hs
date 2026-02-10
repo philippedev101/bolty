@@ -18,13 +18,14 @@ module Database.Bolty.Routing
   , destroyRoutingPool
   , withRoutingConnection
   , withRoutingTransaction
+  , invalidateRoutingTable
     -- * Internals (exported for testing)
   , parseAddress
   ) where
 
 import           Control.Concurrent             (threadDelay)
 import           Control.Concurrent.MVar        (MVar, newMVar, withMVar)
-import           Control.Exception              (throwIO)
+import           Control.Exception              (SomeException, throwIO, try, fromException)
 import           Control.Monad                  (when)
 import           Control.Monad.Except           (MonadError(..), runExceptT)
 import           Control.Monad.Reader           (MonadReader(..), runReaderT)
@@ -33,6 +34,7 @@ import           Data.HashMap.Lazy              (HashMap)
 import qualified Data.HashMap.Lazy              as H
 import           Data.IORef                     (IORef, newIORef, readIORef, writeIORef, atomicModifyIORef')
 import           Data.Text                      (Text)
+import           Data.List                      (isInfixOf)
 import qualified Data.Text                      as T
 import qualified Data.Vector                    as V
 import           Data.Word                      (Word16, Word64)
@@ -148,6 +150,12 @@ destroyRoutingPool RoutingPool{rpPoolsRef} = do
   writeIORef rpPoolsRef H.empty
 
 
+-- | Invalidate the cached routing table, forcing a refresh on the next operation.
+-- Use this when a routing error (e.g. NotALeader) indicates the table is stale.
+invalidateRoutingTable :: RoutingPool -> IO ()
+invalidateRoutingTable RoutingPool{rpCacheRef} = writeIORef rpCacheRef Nothing
+
+
 -- | Pick the next address from a vector using round-robin.
 roundRobin :: RoutingPool -> V.Vector Text -> IO Text
 roundRobin RoutingPool{rpCounter} addrs = do
@@ -156,6 +164,8 @@ roundRobin RoutingPool{rpCounter} addrs = do
 
 
 -- | Acquire a connection routed by access mode, run an action, then release.
+-- On connection failure, tries the next address in round-robin order
+-- until all addresses are exhausted.
 withRoutingConnection :: HasCallStack => RoutingPool -> AccessMode -> (Pipe -> IO a) -> IO a
 withRoutingConnection rp mode action = do
   rt <- getOrRefreshTable rp
@@ -164,41 +174,77 @@ withRoutingConnection rp mode action = do
         WriteAccess -> writers rt
   when (V.null addrs) $
     throwIO $ RoutingTableError $ "No servers available for " <> T.pack (show mode)
+  tryAddresses rp addrs (V.length addrs) Nothing action
+
+
+-- | Try addresses in round-robin order, failing over on connection errors.
+tryAddresses :: HasCallStack
+             => RoutingPool -> V.Vector Text -> Int -> Maybe SomeException -> (Pipe -> IO a) -> IO a
+tryAddresses _rp _addrs 0 (Just lastErr) _action = throwIO lastErr
+tryAddresses _rp _addrs 0 Nothing _action =
+  throwIO $ RoutingTableError "All servers unavailable"
+tryAddresses rp addrs remaining _lastErr action = do
   addr <- roundRobin rp addrs
   pool <- getOrCreatePool rp addr
-  withConnection pool action
+  result <- try $ withConnection pool action
+  case result of
+    Right x -> pure x
+    Left (e :: SomeException)
+      | remaining > 1, isServerUnavailable e ->
+          tryAddresses rp addrs (remaining - 1) (Just e) action
+      | otherwise -> throwIO e
+
+
+-- | Check if an exception indicates the server is unavailable (connection refused,
+-- broken pipe, no healthy connection in pool, etc.) as opposed to a query-level error.
+isServerUnavailable :: SomeException -> Bool
+isServerUnavailable e = case fromException e :: Maybe Error of
+  Just (NonboltyError _) -> True   -- IO exceptions (connection refused, broken pipe, etc.)
+  _ -> "no healthy connection" `isInfixOf` show e
 
 
 -- | Run a retrying transaction routed by access mode.
+-- Re-acquires routing table and connection on each retry attempt, so that
+-- routing errors (NotALeader) and transient errors trigger fresh routing.
 withRoutingTransaction :: HasCallStack => RoutingPool -> AccessMode -> BoltActionT IO a -> IO a
-withRoutingTransaction rp mode action = do
-  rt <- getOrRefreshTable rp
-  let addrs = case mode of
-        ReadAccess  -> readers rt
-        WriteAccess -> writers rt
-  when (V.null addrs) $
-    throwIO $ RoutingTableError $ "No servers available for " <> T.pack (show mode)
-  addr <- roundRobin rp addrs
-  pool <- getOrCreatePool rp addr
+withRoutingTransaction rp mode action =
   let rc = retryConfig (rpPoolConfig rp)
-  withConnection pool $ \pipe -> do
-    result <- runExceptT (runReaderT (runBoltActionT (withRetryTx rc action)) pipe)
-    case result of
-      Right x -> pure x
-      Left  e -> throwIO e
+      maxR = maxRetries rc
+      initD = initialDelay rc
+      maxD = maxDelay rc
+  in go maxR initD maxD
   where
-    withRetryTx :: RetryConfig -> BoltActionT IO a -> BoltActionT IO a
-    withRetryTx RetryConfig{maxRetries, initialDelay, maxDelay} act =
-        go maxRetries initialDelay
-      where
-        go 0 _     = withTx act
-        go n delay = withTx act `catchError` \e ->
-          if isTransient e then do
-            liftIO $ threadDelay delay
-            go (n - 1) (min maxDelay (delay * 2))
-          else throwError e
+    go 0 _ _    = attempt
+    go n delay maxD = do
+      result <- try attempt
+      case result of
+        Right x -> pure x
+        Left (e :: SomeException) -> case fromException e :: Maybe Error of
+          Just err
+            | isTransient err -> do
+                threadDelay delay
+                go (n - 1) (min maxD (delay * 2)) maxD
+            | isRoutingError err -> do
+                invalidateRoutingTable rp
+                threadDelay delay
+                go (n - 1) (min maxD (delay * 2)) maxD
+          _ -> throwIO e
 
-    withTx :: MonadIO m => BoltActionT m a -> BoltActionT m a
+    attempt = do
+      rt <- getOrRefreshTable rp
+      let addrs = case mode of
+            ReadAccess  -> readers rt
+            WriteAccess -> writers rt
+      when (V.null addrs) $
+        throwIO $ RoutingTableError $ "No servers available for " <> T.pack (show mode)
+      addr <- roundRobin rp addrs
+      pool <- getOrCreatePool rp addr
+      withConnection pool $ \pipe -> do
+        result <- runExceptT (runReaderT (runBoltActionT (withTx action)) pipe)
+        case result of
+          Right x -> pure x
+          Left  e -> throwIO e
+
     withTx act = do
       beginTx
       result <- act `catchError` \e -> do
@@ -210,7 +256,6 @@ withRoutingTransaction rp mode action = do
       commitTx
       pure result
 
-    beginTx :: MonadIO m => BoltActionT m ()
     beginTx = do
       pipe <- ask
       liftE $ P.requireState pipe [Ready] "BEGIN"
@@ -233,7 +278,6 @@ withRoutingTransaction rp mode action = do
           P.reset pipe
           throwError $ WrongMessageFormat "Unexpected response to BEGIN"
 
-    commitTx :: MonadIO m => BoltActionT m ()
     commitTx = do
       pipe <- ask
       liftE $ P.requireState pipe [TXready] "COMMIT"
@@ -249,7 +293,6 @@ withRoutingTransaction rp mode action = do
           P.reset pipe
           throwError $ WrongMessageFormat "Unexpected response to COMMIT"
 
-    rollbackTx :: MonadIO m => BoltActionT m ()
     rollbackTx = do
       pipe <- ask
       liftE $ P.requireState pipe [TXready] "ROLLBACK"
@@ -278,11 +321,12 @@ getOrRefreshTable rp@RoutingPool{rpCacheRef, rpRefreshBuf} = do
     _ -> refreshRoutingTable rp
 
 
--- | Refresh the routing table by connecting to the seed address.
+-- | Refresh the routing table. Tries known router addresses from the cached
+-- table first, then falls back to the seed address from the initial config.
 refreshRoutingTable :: RoutingPool -> IO RoutingTable
 refreshRoutingTable rp@RoutingPool{rpConfig, rpRoutingDb, rpCacheRef, rpRefreshLock} =
   withMVar rpRefreshLock $ \_ -> do
-    -- Double-check after acquiring lock
+    -- Double-check after acquiring lock (another thread may have refreshed)
     cached <- readIORef rpCacheRef
     now <- getMonotonicTimeNSec
     let bufferNs = fromIntegral (rpRefreshBuf rp) * 1_000_000_000
@@ -290,15 +334,48 @@ refreshRoutingTable rp@RoutingPool{rpConfig, rpRoutingDb, rpCacheRef, rpRefreshL
       Just CachedRoutingTable{cachedTable, expiresAtNs}
         | now + bufferNs < expiresAtNs -> pure cachedTable
       _ -> do
-        pipe <- P.connect rpConfig
-        result <- runExceptT $ runReaderT (runBoltActionT (getRoutingTable rpRoutingDb)) pipe
-        P.close pipe
-        case result of
-          Left e   -> throwIO e
-          Right rt -> do
-            let expiresAt = now + fromIntegral (ttl rt) * 1_000_000_000
-            writeIORef rpCacheRef $ Just CachedRoutingTable{cachedTable = rt, expiresAtNs = expiresAt}
-            pure rt
+        -- Build list of addresses to try: known routers first, seed last
+        let knownRouters = case cached of
+              Just CachedRoutingTable{cachedTable} -> V.toList (routers cachedTable)
+              Nothing -> []
+        let seedAddr = seedAddress rpConfig
+        let allAddrs = dedupAddrs (knownRouters <> [seedAddr])
+        tryRefreshFrom rp allAddrs now
+
+
+-- | Try to refresh the routing table from a list of router addresses.
+-- Tries each in order, falling through on failure.
+tryRefreshFrom :: RoutingPool -> [Text] -> Word64 -> IO RoutingTable
+tryRefreshFrom _rp [] _now =
+  throwIO $ RoutingTableError "Could not reach any router to refresh routing table"
+tryRefreshFrom rp@RoutingPool{rpConfig, rpRoutingDb, rpCacheRef} (addr:rest) now = do
+  let (h, p) = parseAddress addr
+  let cfg = setHostPort rpConfig h p
+  result <- try $ do
+    pipe <- P.connect cfg
+    rt <- runExceptT $ runReaderT (runBoltActionT (getRoutingTable rpRoutingDb)) pipe
+    P.close pipe
+    case rt of
+      Left e  -> throwIO e
+      Right r -> pure r
+  case result of
+    Right rt -> do
+      let expiresAt = now + fromIntegral (ttl rt) * 1_000_000_000
+      writeIORef rpCacheRef $ Just CachedRoutingTable{cachedTable = rt, expiresAtNs = expiresAt}
+      pure rt
+    Left (_ :: SomeException)
+      | not (null rest) -> tryRefreshFrom rp rest now
+      | otherwise -> throwIO $ RoutingTableError "Could not reach any router to refresh routing table"
+
+
+-- | Remove duplicate addresses while preserving order.
+dedupAddrs :: [Text] -> [Text]
+dedupAddrs = go []
+  where
+    go _seen [] = []
+    go seen (x:xs)
+      | x `elem` seen = go seen xs
+      | otherwise      = x : go (x:seen) xs
 
 
 -- | Get or create a pool for a given address.
@@ -335,3 +412,8 @@ setRouting ValidatedConfig{host, port, scheme, use_tls, versions, timeout, user_
 setHostPort :: ValidatedConfig -> Text -> Word16 -> ValidatedConfig
 setHostPort ValidatedConfig{scheme, use_tls, versions, timeout, routing, user_agent} h p =
   ValidatedConfig{host = h, port = p, scheme, use_tls, versions, timeout, routing, user_agent}
+
+
+-- | Extract "host:port" from a ValidatedConfig (avoids ambiguous record field access).
+seedAddress :: ValidatedConfig -> Text
+seedAddress ValidatedConfig{host = h, port = p} = h <> ":" <> T.pack (show p)

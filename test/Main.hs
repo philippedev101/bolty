@@ -626,6 +626,28 @@ routingPoolConfigTests = describe "RoutingPool config" $ do
     maxConnections (poolConfig defaultRoutingPoolConfig) `shouldBe` 10
 
 
+-- = Routing error detection tests
+
+routingErrorTests :: TopSpec
+routingErrorTests = describe "Routing error detection" $ do
+
+  it "isRoutingError returns True for NotALeader" $ do
+    isRoutingError (ResponseErrorFailure "Neo.ClientError.Cluster.NotALeader" "not a leader") `shouldBe` True
+
+  it "isRoutingError returns True for ForbiddenOnReadOnlyDatabase" $ do
+    isRoutingError (ResponseErrorFailure "Neo.ClientError.General.ForbiddenOnReadOnlyDatabase" "read only") `shouldBe` True
+
+  it "isRoutingError returns False for transient error" $ do
+    isRoutingError (ResponseErrorFailure "Neo.TransientError.Transaction.DeadlockDetected" "deadlock") `shouldBe` False
+
+  it "isRoutingError returns False for syntax error" $ do
+    isRoutingError (ResponseErrorFailure "Neo.ClientError.Statement.SyntaxError" "bad syntax") `shouldBe` False
+
+  it "isRoutingError returns False for non-response errors" $ do
+    isRoutingError ResetFailed `shouldBe` False
+    isRoutingError (RoutingTableError "test") `shouldBe` False
+
+
 -- = Bookmark management tests
 
 bookmarkTests :: TopSpec
@@ -705,5 +727,6 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   routingTableTests
   parseAddressTests
   routingPoolConfigTests
+  routingErrorTests
   bookmarkTests
   sessionConfigTests

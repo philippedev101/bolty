@@ -17,6 +17,7 @@ module Database.Bolty.Connection.Type
   , Routing(..)
   , UserAgent(..)
   , isTransient
+  , isRoutingError
   ) where
 
 import           Control.Exception               (Exception, SomeException, handle)
@@ -169,3 +170,13 @@ isTransient :: Error -> Bool
 isTransient (ResponseErrorFailure code _) = "Neo.TransientError." `T.isPrefixOf` code
 isTransient (RoutingTableError _) = True
 isTransient _ = False
+
+-- | Check if an error indicates stale routing information.
+-- These errors mean the driver sent a request to the wrong server
+-- (e.g. a write to a read replica). The routing table should be
+-- invalidated and the operation retried on a fresh leader.
+isRoutingError :: Error -> Bool
+isRoutingError (ResponseErrorFailure code _) =
+     "Neo.ClientError.Cluster.NotALeader" `T.isPrefixOf` code
+  || "Neo.ClientError.General.ForbiddenOnReadOnlyDatabase" `T.isPrefixOf` code
+isRoutingError _ = False

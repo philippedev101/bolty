@@ -24,7 +24,7 @@ module Database.Bolty.Session
   ) where
 
 import           Control.Concurrent             (threadDelay)
-import           Control.Exception              (throwIO)
+import           Control.Exception              (SomeException, fromException, throwIO, try)
 import           Control.Monad                  (when)
 import           Control.Monad.Except           (MonadError(..), runExceptT)
 import           Control.Monad.Reader           (MonadReader(..), runReaderT)
@@ -41,7 +41,8 @@ import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Message.Request (Request(..), Begin(Begin))
 import           Database.Bolty.Message.Response (Response(..), Failure(..), extractBookmark)
 import           Database.Bolty.Pool
-import           Database.Bolty.Routing (AccessMode(..), RoutingPool(..), withRoutingConnection)
+import           Database.Bolty.Routing (AccessMode(..), RoutingPool(..), withRoutingConnection,
+                                        invalidateRoutingTable)
 
 
 -- ---------------------------------------------------------------------------
@@ -155,14 +156,38 @@ writeTransaction session action = managedTransaction session WriteAccess action
 
 
 -- | Internal: run a managed transaction with the given access mode.
+-- Re-acquires a connection on each retry so that routing errors (NotALeader)
+-- result in fresh routing table lookups.
 managedTransaction :: HasCallStack => Session -> AccessMode -> BoltActionT IO a -> IO a
 managedTransaction Session{sPool, sBookmarks, sConfig, sRetry} mode action =
-  withSessionConnection sPool mode $ \pipe -> do
-    result <- runExceptT $ runReaderT (runBoltActionT (withRetryTx sRetry txBody)) pipe
-    case result of
-      Right x -> pure x
-      Left  e -> throwIO e
+  let maxR = maxRetries sRetry
+      initD = initialDelay sRetry
+      maxD = maxDelay sRetry
+  in go maxR initD maxD
   where
+    go 0 _ _    = attempt
+    go n delay maxD = do
+      result <- try attempt
+      case result of
+        Right x -> pure x
+        Left (e :: SomeException) -> case fromException e :: Maybe Error of
+          Just err
+            | isTransient err -> do
+                threadDelay delay
+                go (n - 1) (min maxD (delay * 2)) maxD
+            | isRoutingError err -> do
+                invalidatePool sPool
+                threadDelay delay
+                go (n - 1) (min maxD (delay * 2)) maxD
+          _ -> throwIO e
+
+    attempt =
+      withSessionConnection sPool mode $ \pipe -> do
+        result <- runExceptT $ runReaderT (runBoltActionT txBody) pipe
+        case result of
+          Right x -> pure x
+          Left  e -> throwIO e
+
     txBody = do
       -- Get current bookmarks and begin the transaction
       bms <- liftIO $ getBookmarks sBookmarks
@@ -181,15 +206,8 @@ managedTransaction Session{sPool, sBookmarks, sConfig, sRetry} mode action =
         Nothing -> pure ()
       pure result
 
-    withRetryTx RetryConfig{maxRetries, initialDelay, maxDelay} act =
-        go maxRetries initialDelay
-      where
-        go 0 _     = act
-        go n delay = act `catchError` \e ->
-          if isTransient e then do
-            liftIO $ threadDelay delay
-            go (n - 1) (min maxDelay (delay * 2))
-          else throwError e
+    invalidatePool (RoutedPool rp) = invalidateRoutingTable rp
+    invalidatePool (DirectPool _)  = pure ()
 
 
 -- | Acquire a connection based on pool type and access mode.

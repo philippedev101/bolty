@@ -38,6 +38,7 @@ module Database.Bolty
   , defaultRetryConfig
     -- * Error helpers
   , isTransient
+  , isRoutingError
     -- * Types
   , Bolt(..)
   , Record
@@ -66,6 +67,7 @@ module Database.Bolty
   , destroyRoutingPool
   , withRoutingConnection
   , withRoutingTransaction
+  , invalidateRoutingTable
   , getRoutingTable
     -- * Sessions
   , Session
@@ -93,7 +95,8 @@ import           Database.Bolty.Record
 import           Database.Bolty.Routing (AccessMode(..), RoutingPool, RoutingPoolConfig(..),
                                         defaultRoutingPoolConfig, createRoutingPool,
                                         destroyRoutingPool, withRoutingConnection,
-                                        withRoutingTransaction, getRoutingTable)
+                                        withRoutingTransaction, invalidateRoutingTable,
+                                        getRoutingTable)
 import           Database.Bolty.Session (Session, SessionConfig(..), defaultSessionConfig,
                                         BookmarkManager, createSession, createRoutingSession,
                                         readTransaction, writeTransaction, getLastBookmarks)

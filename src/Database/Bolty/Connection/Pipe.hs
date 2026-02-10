@@ -22,8 +22,8 @@ import           Control.Monad          (when, unless)
 import           Control.Monad.Trans    (MonadIO(..))
 import           Control.Monad.Extra    (whenMaybe, whileJustM)
 import           Control.Monad.Except
-import           Data.Binary
-import           Data.Binary.Put        (runPut)
+import           Data.Persist            (putBE, runPutLazy)
+import qualified Data.Persist            as P
 import           Data.IORef             (newIORef, readIORef, writeIORef)
 import           Data.Word
 import           GHC.Stack              (HasCallStack)
@@ -114,7 +114,7 @@ handshake :: MonadPipe m => ConnectionWithTimeout -> ValidatedConfig -> m (Word3
 handshake c ValidatedConfig{versions, user_agent, scheme, routing} = do
     -- https://neo4j.com/docs/bolt/current/bolt/handshake/#_bolt_identification
     C.send c (encodeStrict (0x6060B017 :: Word32))
-    C.send c $ BSL.toStrict $ runPut $ mapM_ Data.Binary.put versions
+    C.send c $ P.runPut $ mapM_ putBE versions
     server_version :: Word32 <- C.receiveBinary c 4
     when (server_version `notElem` versions) $ throwError $ UnsupportedServerVersion server_version
     sendRequest c $ RHello $ Hello{user_agent, scheme, routing}
@@ -151,7 +151,7 @@ sendRequest c request = do
   C.send c (BS.pack [0, 0])
   where addChunkHeader :: BSL.ByteString -> BSL.ByteString
         addChunkHeader chunk = let size = fromIntegral (BSL.length chunk) :: Word16
-                                in encode size <> chunk
+                                in runPutLazy (putBE size) <> chunk
 
 
 flush :: MonadPipe m => Pipe -> Request -> m ()

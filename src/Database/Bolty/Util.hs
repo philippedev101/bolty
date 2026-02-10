@@ -11,17 +11,17 @@ module Database.Bolty.Util
   ) where
 
 import           Control.Exception.Extra          (Partial)
-import           Data.Binary                      (Binary, decode, encode)
 import           Data.ByteString.Builder          (toLazyByteString, lazyByteStringHex)
 import           Data.Int                         (Int64)
 import           Data.List.Split                  (chunksOf)
+import           Data.Persist                     (Persist, Put, HasEndianness, putByteString, runPut, runGet, putBE, getBE, BigEndian(..))
+import qualified Data.Persist                     as P
 import           Data.Word8                       (toUpper)
 import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Lazy             as BSL
 import qualified Data.Text                        as T
 import qualified Data.Text.Encoding               as T
 import qualified Validation                       as V
-import           Data.Binary.Put                  (Put, putBuilder)
 
 
 chunksOfBSL :: Partial => Int64 -> BSL.ByteString -> [BSL.ByteString]
@@ -45,14 +45,16 @@ repeatedlyBS f bs
   where (b, bs') = f bs
 
 
-putTextUtf8 :: T.Text -> Put
-putTextUtf8 = putBuilder . T.encodeUtf8Builder
+putTextUtf8 :: T.Text -> Put ()
+putTextUtf8 = putByteString . T.encodeUtf8
 
-decodeStrict :: Binary a => BS.ByteString -> a
-decodeStrict = decode . BSL.fromStrict
+decodeStrict :: forall a. (Persist (BigEndian a), HasEndianness a) => BS.ByteString -> a
+decodeStrict bs = case runGet (getBE @a) bs of
+  Left e  -> error $ "decodeStrict: " ++ e
+  Right v -> v
 
-encodeStrict :: Binary a => a -> BS.ByteString
-encodeStrict = BSL.toStrict . encode
+encodeStrict :: (Persist (BigEndian a), HasEndianness a) => a -> BS.ByteString
+encodeStrict = runPut . putBE
 
 
 lazyByteStringToHex :: BSL.ByteString -> BS.ByteString

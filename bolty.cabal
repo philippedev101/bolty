@@ -50,13 +50,13 @@ library
   ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe
   build-depends:
       base >=4.7 && <5
-    , binary
     , bytestring
     , crypton-connection
     , data-default
     , extra
     , mtl
     , packstream
+    , persist
     , resource-pool
     , split
     , text
@@ -77,7 +77,6 @@ test-suite bolty-integration
   ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N
   build-depends:
       base >=4.7 && <5
-    , binary
     , bolty
     , bytestring
     , crypton-connection
@@ -85,6 +84,7 @@ test-suite bolty-integration
     , extra
     , mtl
     , packstream
+    , persist
     , sandwich
     , split
     , text
@@ -105,7 +105,6 @@ test-suite bolty-test
   ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
   build-depends:
       base >=4.7 && <5
-    , binary
     , bolty
     , bytestring
     , crypton-connection
@@ -113,6 +112,7 @@ test-suite bolty-test
     , extra
     , mtl
     , packstream
+    , persist
     , sandwich
     , split
     , text
@@ -143,6 +143,7 @@ benchmark bolty-bench
     , extra
     , hspec
     , mtl
+    , persist
     , split
     , text
     , text-show

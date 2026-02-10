@@ -11,18 +11,14 @@ module Database.Bolty.Connection.Connection
   ) where
 
 import           Control.Monad.Trans    (MonadIO(..))
-import           Data.Binary            (Binary, decode)
-import           Data.Bits              (Bits)
 import           Data.Default           (Default(..))
-import           Data.Typeable          (Typeable)
+import           Data.Persist           (Persist, BigEndian(..), HasEndianness, runGet, getBE)
 import           Data.Word              (Word16)
-import           Foreign.Storable       (Storable)
 import           GHC.Stack              (HasCallStack, withFrozenCallStack)
 import           Network.Connection     (ConnectionParams(..), connectTo, connectionClose,
                                         connectionGetExact, connectionPut,
                                         initConnectionContext)
 import qualified Data.ByteString        as BS
-import qualified Data.ByteString.Lazy   as BSL
 import qualified Data.Text              as T
 import qualified System.Timeout         as ST (timeout)
 import           TextShow               (TextShow, showt)
@@ -60,9 +56,13 @@ receiveBytestring ConnectionWithTimeout{connection, timeout_milliseconds} size =
   liftIO $ timeoutThrow timeout_milliseconds ("receiving " <> showt size <> " bytes") $ connectionGetExact connection size
 
 
-receiveBinary :: (Typeable a, Binary a, Storable a, Bits a, MonadIO m, HasCallStack) => ConnectionWithTimeout -> Int -> m a
+receiveBinary :: forall a m. (Persist (BigEndian a), HasEndianness a, MonadIO m, HasCallStack) => ConnectionWithTimeout -> Int -> m a
 receiveBinary ConnectionWithTimeout{connection, timeout_milliseconds} size =
-  fmap (decode . BSL.fromStrict) $ liftIO $ timeoutThrow timeout_milliseconds ("receiving data" :: T.Text) $ connectionGetExact connection size
+  fmap decodeBE $ liftIO $ timeoutThrow timeout_milliseconds ("receiving data" :: T.Text) $ connectionGetExact connection size
+  where
+    decodeBE bs = case runGet (getBE @a) bs of
+      Left e  -> error $ "receiveBinary: " ++ e
+      Right a -> a
 
 
 send :: (MonadIO m, HasCallStack) => ConnectionWithTimeout -> BS.ByteString -> m ()

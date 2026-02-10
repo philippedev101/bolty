@@ -25,6 +25,7 @@ import           Control.Monad.Except
 import           Data.Persist            (putBE, runPutLazy)
 import qualified Data.Persist            as P
 import           Data.IORef             (newIORef, readIORef, writeIORef)
+import           GHC.Clock             (getMonotonicTimeNSec)
 import           Data.Bits                      (shiftR, (.&.))
 import           Data.Word
 import           GHC.Stack              (HasCallStack)
@@ -58,8 +59,10 @@ connect ValidatedConfig{..} = do
   c <- C.connect use_tls host port timeout
   (server_version, agent, conn_id) <- exceptToThrow $ handshake c ValidatedConfig{..}
   stateRef <- liftIO $ newIORef Ready
+  now <- liftIO getMonotonicTimeNSec
+  actRef <- liftIO $ newIORef now
   pure $ Pipe { connection = c, version = server_version, server_state = stateRef
-              , server_agent = agent, connection_id = conn_id }
+              , server_agent = agent, connection_id = conn_id, lastActivity = actRef }
 
 
 close :: (MonadIO m, HasCallStack) => Pipe -> m ()

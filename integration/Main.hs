@@ -401,6 +401,96 @@ coreTestSuite label mkConfig = do
 
 
 -- ================================================================
+-- Connection validation test suite
+-- ================================================================
+
+validationTestSuite :: String -> IO Config -> TopSpec
+validationTestSuite label mkConfig = do
+  let getConf = mkGetConfig mkConfig
+
+  describe (label ++ " - Connection validation") $ do
+
+    it "AlwaysPing pool works" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { validationStrategy = AlwaysPing }
+      pool <- liftIO $ createPool cfg pc
+      result <- liftIO $ withConnection pool $ \p ->
+        run p $ query "RETURN 1 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      liftIO $ destroyPool pool
+
+    it "NeverPing pool works" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { validationStrategy = NeverPing }
+      pool <- liftIO $ createPool cfg pc
+      result <- liftIO $ withConnection pool $ \p ->
+        run p $ query "RETURN 2 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 2
+        Nothing -> expectationFailure "Expected 2"
+      liftIO $ destroyPool pool
+
+    it "PingIfIdle 0 always pings (acts like AlwaysPing)" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { validationStrategy = PingIfIdle 0 }
+      pool <- liftIO $ createPool cfg pc
+      result <- liftIO $ withConnection pool $ \p ->
+        run p $ query "RETURN 3 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 3
+        Nothing -> expectationFailure "Expected 3"
+      liftIO $ destroyPool pool
+
+    it "PingIfIdle 3600 skips ping for recent connections" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { validationStrategy = PingIfIdle 3600 }
+      pool <- liftIO $ createPool cfg pc
+      -- First use - will ping since connection is fresh from pool
+      r1 <- liftIO $ withConnection pool $ \p ->
+        run p $ query "RETURN 10 AS n"
+      -- Second use - should skip ping (connection was just active)
+      r2 <- liftIO $ withConnection pool $ \p ->
+        run p $ query "RETURN 20 AS n"
+      case asInt (V.head $ V.head r1) of
+        Just n  -> n `shouldBe` 10
+        Nothing -> expectationFailure "Expected 10"
+      case asInt (V.head $ V.head r2) of
+        Just n  -> n `shouldBe` 20
+        Nothing -> expectationFailure "Expected 20"
+      liftIO $ destroyPool pool
+
+    it "pool survives multiple checkouts with AlwaysPing" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { validationStrategy = AlwaysPing }
+      pool <- liftIO $ createPool cfg pc
+      results <- liftIO $ sequence
+        [ withConnection pool $ \p -> run p $ query "RETURN 1 AS n"
+        , withConnection pool $ \p -> run p $ query "RETURN 2 AS n"
+        , withConnection pool $ \p -> run p $ query "RETURN 3 AS n"
+        ]
+      length results `shouldBe` 3
+      liftIO $ destroyPool pool
+
+    it "withTransaction' works with NeverPing pool" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { validationStrategy = NeverPing }
+      pool <- liftIO $ createPool cfg pc
+      liftIO $ withTransaction' pool $ do
+        query "CREATE (n:TestNeverPingTx {value: 1})"
+        pure ()
+      result <- liftIO $ withConnection pool $ \p -> run p $
+        query "MATCH (n:TestNeverPingTx) RETURN n.value AS v"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      liftIO $ withConnection pool $ \p -> run p $
+        query "MATCH (n:TestNeverPingTx) DELETE n" >> pure ()
+      liftIO $ destroyPool pool
+
+
+-- ================================================================
 -- Routing test suite — runs against any Neo4j version
 -- ================================================================
 
@@ -844,6 +934,9 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   coreTestSuite "Neo4j 5" neo4j5Config
   -- Core test suite against Neo4j 4.4
   coreTestSuite "Neo4j 4.4" neo4j44Config
+  -- Connection validation tests
+  validationTestSuite "Neo4j 5" neo4j5Config
+  validationTestSuite "Neo4j 4.4" neo4j44Config
   -- Routing tests against Neo4j 5
   routingTestSuite "Neo4j 5" neo4j5Config
   -- Routing tests against Neo4j 4.4

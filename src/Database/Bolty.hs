@@ -54,6 +54,7 @@ module Database.Bolty
   , BoltPool
   , PoolConfig(..)
   , defaultPoolConfig
+  , ValidationStrategy(..)
   , createPool
   , destroyPool
   , withConnection

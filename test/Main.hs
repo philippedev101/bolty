@@ -710,6 +710,33 @@ sessionConfigTests = describe "Session config" $ do
     sessionBookmarks defaultSessionConfig `shouldBe` []
 
 
+-- = Validation strategy tests
+
+validationStrategyTests :: TopSpec
+validationStrategyTests = describe "Validation strategy" $ do
+
+  it "defaultPoolConfig uses AlwaysPing" $ do
+    validationStrategy defaultPoolConfig `shouldBe` AlwaysPing
+
+  it "AlwaysPing /= NeverPing" $ do
+    (AlwaysPing == NeverPing) `shouldBe` False
+
+  it "PingIfIdle 30 == PingIfIdle 30" $ do
+    (PingIfIdle 30 == PingIfIdle 30) `shouldBe` True
+
+  it "PingIfIdle 10 /= PingIfIdle 60" $ do
+    (PingIfIdle 10 == PingIfIdle 60) `shouldBe` False
+
+  it "show AlwaysPing" $ do
+    show AlwaysPing `shouldBe` "AlwaysPing"
+
+  it "show NeverPing" $ do
+    show NeverPing `shouldBe` "NeverPing"
+
+  it "show PingIfIdle 30" $ do
+    show (PingIfIdle 30) `shouldBe` "PingIfIdle 30"
+
+
 -- = Main
 
 main :: IO ()
@@ -730,3 +757,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   routingErrorTests
   bookmarkTests
   sessionConfigTests
+  validationStrategyTests

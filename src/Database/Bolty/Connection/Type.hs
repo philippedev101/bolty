@@ -27,7 +27,7 @@ import           Control.Monad.Trans             (MonadTrans(..), MonadIO(..))
 import           Data.Default                    (Default(..))
 import           Data.IORef                      (IORef)
 import           Data.Text                       (Text)
-import           Data.Word                       (Word16, Word32)
+import           Data.Word                       (Word16, Word32, Word64)
 import           GHC.Generics                    (Generic)
 import           Network.Connection              (Connection)
 import qualified Data.HashMap.Lazy               as H
@@ -116,6 +116,10 @@ data Pipe = Pipe
   , server_state  :: IORef ServerState
   , server_agent  :: Text
   , connection_id :: Text
+  , lastActivity  :: IORef Word64
+  -- ^ Monotonic nanosecond timestamp of last successful operation.
+  -- Used by 'PingIfIdle' validation strategy to skip health checks
+  -- on recently-used connections.
   }
 
 

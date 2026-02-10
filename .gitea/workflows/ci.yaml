@@ -14,10 +14,15 @@ jobs:
         with:
           path: bolty
 
-      - name: Clone sibling repos
-        run: |
-          git clone https://github.com/philippedev101/packstream.git packstream
-          git clone https://github.com/philippedev101/bolty-streamly.git bolty-streamly
+      - uses: actions/checkout@v4
+        with:
+          repository: philippedev101/packstream
+          path: packstream
+
+      - uses: actions/checkout@v4
+        with:
+          repository: philippedev101/bolty-streamly
+          path: bolty-streamly
 
       - name: Install system dependencies
         run: |

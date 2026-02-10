@@ -31,7 +31,6 @@ import qualified Data.Text                     as T
 import qualified Data.Vector                   as V
 
 import           Data.PackStream
-import           Data.PackStream.Ps
 import           Data.PackStream.Integer       (toPSInteger, fromPSInteger)
 import           Database.Bolty.Connection.Instances ()
 import           Database.Bolty.Connection.Type (UserAgent(..), Scheme(..), Routing(..))

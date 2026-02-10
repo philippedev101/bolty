@@ -13,7 +13,7 @@ module Database.Bolty.Connection.Connection
 
 import           Control.Monad.Trans    (MonadIO(..))
 import           Data.Default           (Default(..))
-import           Data.Persist           (Persist, BigEndian(..), HasEndianness, runGet, getBE)
+import           Data.Persist           (HasEndianness, runGet, getBE)
 import           Data.Word              (Word16)
 import           GHC.Stack              (HasCallStack, withFrozenCallStack)
 import           Network.Connection     (Connection, ConnectionParams(..), connectTo, connectionClose,
@@ -55,7 +55,7 @@ receiveBytestring conn timeout size =
   liftIO $ timeoutThrow timeout ("receiving " <> showt size <> " bytes") $ connectionGetExact conn size
 
 
-receiveBinary :: forall a m. (Persist (BigEndian a), HasEndianness a, MonadIO m, HasCallStack) => Connection -> Int -> Int -> m a
+receiveBinary :: forall a m. (HasEndianness a, MonadIO m, HasCallStack) => Connection -> Int -> Int -> m a
 receiveBinary conn timeout size =
   fmap decodeBE $ liftIO $ timeoutThrow timeout ("receiving data" :: T.Text) $ connectionGetExact conn size
   where

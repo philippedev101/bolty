@@ -96,6 +96,7 @@ instance PS.PackStream Failure where
     code <- PS.lookupWithError "code" map "expected \"code\" in Failure response"
     message <- PS.lookupWithError "message" map "expected \"message\" in Failure response"
     PS.Success $ Failure code message
+  fromPs _ = PS.Error "expected dictionary for Failure"
 
 
 

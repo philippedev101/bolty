@@ -117,7 +117,7 @@ data RoutingPool = RoutingPool
 
 -- | Create a routing-aware connection pool. Connects to the seed address,
 -- fetches the initial routing table, and sets up per-address pools.
-createRoutingPool :: HasCallStack => ValidatedConfig -> RoutingPoolConfig -> IO RoutingPool
+createRoutingPool :: ValidatedConfig -> RoutingPoolConfig -> IO RoutingPool
 createRoutingPool cfg RoutingPoolConfig{..} = do
   let routingCfg = setRouting cfg Routing
   cacheRef <- newIORef Nothing
@@ -262,7 +262,7 @@ getOrRefreshTable rp@RoutingPool{rpCacheRef, rpRefreshBuf} = do
 -- | Refresh the routing table. Tries known router addresses from the cached
 -- table first, then falls back to the seed address from the initial config.
 refreshRoutingTable :: RoutingPool -> IO RoutingTable
-refreshRoutingTable rp@RoutingPool{rpConfig, rpRoutingDb, rpCacheRef, rpRefreshLock} =
+refreshRoutingTable rp@RoutingPool{rpConfig, rpCacheRef, rpRefreshLock} =
   withMVar rpRefreshLock $ \_ -> do
     -- Double-check after acquiring lock (another thread may have refreshed)
     cached <- readIORef rpCacheRef

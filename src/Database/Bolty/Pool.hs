@@ -14,7 +14,6 @@ module Database.Bolty.Pool
   , withConnection
   ) where
 
-import qualified Control.Exception
 import           Control.Exception                (SomeException, mask, try, fromException, throwIO)
 import           Data.Pool                        (Pool)
 import qualified Data.Pool                        as Pool

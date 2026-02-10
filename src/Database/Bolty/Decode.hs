@@ -36,7 +36,7 @@ import qualified Data.HashMap.Lazy       as H
 import qualified Data.Text               as T
 import qualified Data.Vector             as V
 
-import           Data.PackStream.Integer (PSInteger, FromPSInteger, fromPSInteger)
+import           Data.PackStream.Integer (PSInteger, fromPSInteger)
 import           Database.Bolty.Value.Type
 import           Database.Bolty.Record   (Record)
 

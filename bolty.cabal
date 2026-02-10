@@ -53,7 +53,7 @@ library
       Paths_bolty
   hs-source-dirs:
       src
-  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe
+  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-all-missed-specialisations -Wno-ambiguous-fields -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-role-annotations -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-name-shadowing -Wno-operator-whitespace -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-safe -Wno-simplifiable-class-constraints -Wno-unsafe
   build-depends:
       base >=4.7 && <5
     , bytestring
@@ -80,7 +80,7 @@ test-suite bolty-integration
       Paths_bolty
   hs-source-dirs:
       integration
-  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -eventlog
+  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-all-missed-specialisations -Wno-ambiguous-fields -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-role-annotations -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-name-shadowing -Wno-operator-whitespace -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-safe -Wno-simplifiable-class-constraints -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -eventlog
   build-depends:
       base >=4.7 && <5
     , bolty
@@ -108,7 +108,7 @@ test-suite bolty-test
       Paths_bolty
   hs-source-dirs:
       test
-  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
+  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-all-missed-specialisations -Wno-ambiguous-fields -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-role-annotations -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-name-shadowing -Wno-operator-whitespace -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-safe -Wno-simplifiable-class-constraints -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
   build-depends:
       base >=4.7 && <5
     , bolty
@@ -136,7 +136,7 @@ benchmark bolty-bench
       Paths_bolty
   hs-source-dirs:
       bench
-  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
+  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-all-missed-specialisations -Wno-ambiguous-fields -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-role-annotations -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-name-shadowing -Wno-operator-whitespace -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-safe -Wno-simplifiable-class-constraints -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
   build-depends:
       base
     , base64-bytestring

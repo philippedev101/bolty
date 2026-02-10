@@ -35,18 +35,24 @@ ghc-options:
   - -Weverything
   - -Werror=identities
   - -Werror=incomplete-record-updates
+  - -Wno-all-missed-specialisations
+  - -Wno-ambiguous-fields
+  - -Wno-implicit-prelude
+  - -Wno-missed-specialisations
   - -Wno-missing-deriving-strategies
   - -Wno-missing-import-lists
   - -Wno-missing-kind-signatures
   - -Wno-missing-local-signatures
+  - -Wno-missing-role-annotations
   - -Wno-missing-safe-haskell-mode
   - -Wno-monomorphism-restriction
+  - -Wno-name-shadowing
+  - -Wno-operator-whitespace
+  - -Wno-partial-fields
   - -Wno-prepositive-qualified-module
   - -Wno-safe
+  - -Wno-simplifiable-class-constraints
   - -Wno-unsafe
-  # - -Werror=incomplete-uni-patterns
-  # - -Werror=partial-fields
-  # - -Werror=redundant-constraints
 
 library:
   source-dirs: src

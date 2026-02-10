@@ -15,8 +15,7 @@ import           Control.Exception.Extra          (Partial)
 import           Data.ByteString.Builder          (toLazyByteString, lazyByteStringHex)
 import           Data.Int                         (Int64)
 import           Data.List.Split                  (chunksOf)
-import           Data.Persist                     (Persist, Put, HasEndianness, putByteString, runPut, runGet, putBE, getBE, BigEndian(..))
-import qualified Data.Persist                     as P
+import           Data.Persist                     (Put, HasEndianness, putByteString, runPut, runGet, putBE, getBE)
 import           Data.Word8                       (toUpper)
 import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Lazy             as BSL
@@ -49,12 +48,12 @@ repeatedlyBS f bs
 putTextUtf8 :: T.Text -> Put ()
 putTextUtf8 = putByteString . T.encodeUtf8
 
-decodeStrict :: forall a. (Persist (BigEndian a), HasEndianness a) => BS.ByteString -> a
+decodeStrict :: forall a. HasEndianness a => BS.ByteString -> a
 decodeStrict bs = case runGet (getBE @a) bs of
   Left e  -> error $ "decodeStrict: " ++ e
   Right v -> v
 
-encodeStrict :: (Persist (BigEndian a), HasEndianness a) => a -> BS.ByteString
+encodeStrict :: HasEndianness a => a -> BS.ByteString
 encodeStrict = runPut . putBE
 
 

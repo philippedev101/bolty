@@ -6,8 +6,10 @@ module Main where
 import           Test.Sandwich
 
 import           Control.Monad.IO.Class            (liftIO)
+import           Data.Bits                         (shiftL, (.|.))
 import           Data.Default                      (def)
 import           Data.Int                          (Int64)
+import           Data.Word                         (Word32)
 import qualified Data.HashMap.Lazy                 as H
 import qualified Data.Text                         as T
 import qualified Data.Vector                       as V
@@ -22,10 +24,12 @@ import           Database.Bolty.Value.Type        (Node(..), Relationship(..), U
                                                   , Path(..), Date(..), Time(..), LocalTime(..)
                                                   , DateTime(..), DateTimeZoneId(..), LocalDateTime(..)
                                                   , Duration(..), Point2D(..), Point3D(..))
-import           Database.Bolty.Message.Request    (Request(..), Hello(..), Route(..), RouteExtra(..))
+import           Database.Bolty.Message.Request    (Request(..), Hello(..), Route(..), RouteExtra(..)
+                                                  , Logon(..), TelemetryApi(..))
 import           Database.Bolty.Message.Response   (Response(..), RoutingTable(..), parseRoutingTable, extractBookmark)
 import           Database.Bolty.Routing            (parseAddress)
 import           Database.Bolty.Session            (newBookmarkManager, getBookmarks, updateBookmark)
+import           Database.Bolty.Value.Helpers      (supportsLogonLogoff, supportsTelemetry)
 
 
 -- = Config validation tests
@@ -737,16 +741,161 @@ validationStrategyTests = describe "Validation strategy" $ do
     show (PingIfIdle 30) `shouldBe` "PingIfIdle 30"
 
 
+-- = Version 5.x validation tests
+
+version5xTests :: TopSpec
+version5xTests = describe "Version 5.x validation" $ do
+
+  it "accepts version 5.1" $ do
+    let cfg = (def :: Config) { versions = [Version 1 5] }
+    case validateConfig cfg of
+      Val.Failure errs -> expectationFailure $ "Version 5.1 should validate: " <> show errs
+      Val.Success _    -> pure ()
+
+  it "accepts version 5.2" $ do
+    let cfg = (def :: Config) { versions = [Version 2 5] }
+    case validateConfig cfg of
+      Val.Failure errs -> expectationFailure $ "Version 5.2 should validate: " <> show errs
+      Val.Success _    -> pure ()
+
+  it "accepts version 5.3" $ do
+    let cfg = (def :: Config) { versions = [Version 3 5] }
+    case validateConfig cfg of
+      Val.Failure errs -> expectationFailure $ "Version 5.3 should validate: " <> show errs
+      Val.Success _    -> pure ()
+
+  it "accepts version 5.4" $ do
+    let cfg = (def :: Config) { versions = [Version 4 5] }
+    case validateConfig cfg of
+      Val.Failure errs -> expectationFailure $ "Version 5.4 should validate: " <> show errs
+      Val.Success _    -> pure ()
+
+  it "rejects version 5.5" $ do
+    let cfg = (def :: Config) { versions = [Version 5 5] }
+    case validateConfig cfg of
+      Val.Failure _ -> pure ()
+      Val.Success _ -> expectationFailure "Version 5.5 should be rejected"
+
+  it "default config offers 5.4 and 4.4" $ do
+    let cfg = def :: Config
+    case validateConfig cfg of
+      Val.Failure errs -> expectationFailure $ "Default config should validate: " <> show errs
+      Val.Success _    -> do
+        let vs = versions cfg
+        -- Should contain 5.4 as highest and 4.4 as fallback
+        any (\(Version m mj) -> mj == 5 && m == 4) vs `shouldBe` True
+        any (\(Version m mj) -> mj == 4 && m == 4) vs `shouldBe` True
+
+
+-- = LOGON/LOGOFF/TELEMETRY message tests
+
+logonLogoffTests :: TopSpec
+logonLogoffTests = describe "LOGON/LOGOFF/TELEMETRY message serialization" $ do
+
+  it "LOGON serializes to structure with tag 0x6A and auth dictionary" $ do
+    let logonReq = RLogon (Logon (Basic "neo4j" "password"))
+    let ps = toPs logonReq
+    case ps of
+      PsStructure 0x6A fields -> do
+        V.length fields `shouldBe` 1
+        case V.head fields of
+          PsDictionary m -> do
+            H.lookup "scheme" m `shouldBe` Just (PsString "basic")
+            H.lookup "principal" m `shouldBe` Just (PsString "neo4j")
+            H.lookup "credentials" m `shouldBe` Just (PsString "password")
+          _ -> expectationFailure "expected dictionary as LOGON field"
+      _ -> expectationFailure $ "expected structure with tag 0x6A, got: " <> show ps
+
+  it "LOGON round-trips through PackStream" $ do
+    let logonReq = RLogon (Logon (Basic "neo4j" "pass"))
+    let ps = toPs logonReq
+    let encoded = pack ps
+    case unpack encoded of
+      Left e   -> expectationFailure $ "decode failed: " <> T.unpack e
+      Right ps' -> ps' `shouldBe` ps
+
+  it "LOGOFF serializes to empty structure with tag 0x6B" $ do
+    let ps = toPs RLogoff
+    case ps of
+      PsStructure 0x6B fields -> V.null fields `shouldBe` True
+      _ -> expectationFailure $ "expected structure with tag 0x6B, got: " <> show ps
+
+  it "TELEMETRY serializes to structure with tag 0x54 and integer field" $ do
+    let ps = toPs (RTelemetry ManagedTransactions)
+    case ps of
+      PsStructure 0x54 fields -> do
+        V.length fields `shouldBe` 1
+        case V.head fields of
+          PsInteger _ -> pure ()
+          _ -> expectationFailure "expected integer field for TELEMETRY"
+      _ -> expectationFailure $ "expected structure with tag 0x54, got: " <> show ps
+
+  it "TELEMETRY round-trips through PackStream" $ do
+    let telReq = RTelemetry ExplicitTransactions
+    let ps = toPs telReq
+    let encoded = pack ps
+    case unpack encoded of
+      Left e   -> expectationFailure $ "decode failed: " <> T.unpack e
+      Right ps' -> ps' `shouldBe` ps
+
+  it "TelemetryApi values encode to correct integers" $ do
+    let check api expected = case toPs (RTelemetry api) of
+          PsStructure 0x54 fields -> case V.head fields of
+            PsInteger n -> case fromPs (PsInteger n) :: R.Result Int64 of
+              R.Success v -> v `shouldBe` expected
+              R.Error e   -> expectationFailure $ "fromPs failed: " <> T.unpack e
+            _ -> expectationFailure "expected integer"
+          _ -> expectationFailure "expected structure"
+    check ManagedTransactions 0
+    check ExplicitTransactions 1
+    check ImplicitTransactions 2
+    check ExecuteQuery 3
+
+
+-- = Version helper tests
+
+versionHelperTests :: TopSpec
+versionHelperTests = describe "Version helpers" $ do
+  let mkVersion :: Word32 -> Word32 -> Word32
+      mkVersion major minor = major .|. (minor `shiftL` 8)
+
+  it "supportsLogonLogoff returns True for 5.1" $ do
+    supportsLogonLogoff (mkVersion 5 1) `shouldBe` True
+
+  it "supportsLogonLogoff returns True for 5.4" $ do
+    supportsLogonLogoff (mkVersion 5 4) `shouldBe` True
+
+  it "supportsLogonLogoff returns False for 5.0" $ do
+    supportsLogonLogoff (mkVersion 5 0) `shouldBe` False
+
+  it "supportsLogonLogoff returns False for 4.4" $ do
+    supportsLogonLogoff (mkVersion 4 4) `shouldBe` False
+
+  it "supportsTelemetry returns True for 5.4" $ do
+    supportsTelemetry (mkVersion 5 4) `shouldBe` True
+
+  it "supportsTelemetry returns False for 5.3" $ do
+    supportsTelemetry (mkVersion 5 3) `shouldBe` False
+
+  it "supportsTelemetry returns False for 5.0" $ do
+    supportsTelemetry (mkVersion 5 0) `shouldBe` False
+
+  it "supportsTelemetry returns False for 4.4" $ do
+    supportsTelemetry (mkVersion 4 4) `shouldBe` False
+
+
 -- = Main
 
 main :: IO ()
 main = runSandwichWithCommandLineArgs defaultOptions $ do
   configTests
   versionTests
+  version5xTests
   extractorTests
   recordTests
   packstreamRoundTripTests
   messageTests
+  logonLogoffTests
   structureRoundTripTests
   poolConfigTests
   retryTests
@@ -758,3 +907,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   bookmarkTests
   sessionConfigTests
   validationStrategyTests
+  versionHelperTests

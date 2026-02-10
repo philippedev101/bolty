@@ -10,6 +10,8 @@
 module Database.Bolty.Message.Request
   ( Request(..)
   , Hello(..)
+  , Logon(..)
+  , TelemetryApi(..)
   , RunExplicitTransaction(..)
   , RunAutoCommitTransaction(..), defaultRunAutoCommitTransaction
   , Discard(..)
@@ -29,6 +31,7 @@ import qualified Data.Vector                   as V
 
 import           Data.PackStream
 import           Data.PackStream.Ps
+import           Data.PackStream.Integer       (toPSInteger, fromPSInteger)
 import           Database.Bolty.Connection.Instances ()
 import           Database.Bolty.Connection.Type (UserAgent(..), Scheme(..), Routing(..))
 
@@ -46,6 +49,9 @@ data Request
   | RCommit
   | RRollback
   | RRoute Route
+  | RLogon Logon
+  | RLogoff
+  | RTelemetry TelemetryApi
   deriving (Generic)
 
 
@@ -61,6 +67,9 @@ instance PackStream Request where
   toPs (RCommit) = PsStructure 0x12 V.empty
   toPs (RRollback) = PsStructure 0x13 V.empty
   toPs (RRoute route) = routeToPs route
+  toPs (RLogon logon) = structureSingleton 0x6A $ logonToPs logon
+  toPs (RLogoff) = PsStructure 0x6B V.empty
+  toPs (RTelemetry api) = PsStructure 0x54 $ V.singleton $ PsInteger $ toPSInteger $ telemetryApiToInt api
   fromPs (PsStructure 0x01 fields) = fromOneField fields RHello "expected exactly one field for Hello"
   fromPs (PsStructure 0x02 fields) = if V.null fields then Success RGoodbye else Error "additional data on RGoodbye request is not allowed"
   fromPs (PsStructure 0x0F fields) = if V.null fields then Success RReset else Error "additional data on RReset request is not allowed"
@@ -71,6 +80,9 @@ instance PackStream Request where
   fromPs (PsStructure 0x12 fields) = if V.null fields then Success RCommit else Error "additional data on RCommit request is not allowed"
   fromPs (PsStructure 0x13 fields) = if V.null fields then Success RRollback else Error "additional data on RRollback request is not allowed"
   fromPs (PsStructure 0x66 fields) = fromPsToRoute fields
+  fromPs (PsStructure 0x6A fields) = fromOneField fields RLogon "expected exactly one field for Logon"
+  fromPs (PsStructure 0x6B fields) = if V.null fields then Success RLogoff else Error "additional data on RLogoff request is not allowed"
+  fromPs (PsStructure 0x54 fields) = fromPsToTelemetry fields
   fromPs _                         = Error "Could not decode Request"
 
 
@@ -387,3 +399,88 @@ helloFromPs = withDictionary "Request:Hello" f
                 pure $ Hello {user_agent, scheme = Bearer c2, routing}
               Nothing -> Error "\"credentials\" required for scheme \"bearer\""
             _          -> Error $ "unknown scheme: " <> scheme
+
+
+-- | LOGON message carries authentication credentials (Bolt 5.1+).
+-- In 5.1+ HELLO no longer carries credentials; auth moves to LOGON.
+data Logon = Logon
+  { scheme :: Scheme
+  }
+  deriving (Generic)
+
+instance PackStream Logon where
+  toPs = logonToPs
+  fromPs = logonFromPs
+
+logonToPs :: Logon -> Ps
+logonToPs Logon{scheme} =
+    PsDictionary $ H.fromList $
+      [ ("scheme", toPs scheme')
+      ] <>
+        ( case scheme of
+            None                        -> []
+            Basic principal credentials -> [("principal", toPs principal), ("credentials", toPs credentials)]
+            Kerberos                    -> []
+            Bearer credentials          -> [("credentials", toPs credentials)]
+        )
+  where
+    scheme' :: T.Text
+    scheme' = case scheme of
+                None      -> "none"
+                Basic _ _ -> "basic"
+                Kerberos  -> "kerberos"
+                Bearer _  -> "bearer"
+
+logonFromPs :: Ps -> Result Logon
+logonFromPs = withDictionary "Request:Logon" f
+  where f :: H.HashMap T.Text Ps -> Result Logon
+        f map = do
+          schemeTxt :: T.Text <- lookupWithError "scheme" map "\"scheme\" not found in logon request"
+          let credentials = H.lookup "credentials" map
+          let principal   = H.lookup "principal" map
+          case schemeTxt of
+            "none"     -> pure $ Logon{scheme = None}
+            "basic"    -> case (principal, credentials) of
+              (Just p, Just c) -> do
+                p2 <- fromPs p
+                c2 <- fromPs c
+                pure $ Logon{scheme = Basic p2 c2}
+              _ -> Error "\"principal\" and \"credentials\" required for scheme \"basic\""
+            "kerberos" -> pure $ Logon{scheme = Kerberos}
+            "bearer"   -> case credentials of
+              Just c  -> do
+                c2 <- fromPs c
+                pure $ Logon{scheme = Bearer c2}
+              Nothing -> Error "\"credentials\" required for scheme \"bearer\""
+            _          -> Error $ "unknown scheme: " <> schemeTxt
+
+
+-- | Telemetry API type indicators (Bolt 5.4+).
+data TelemetryApi
+  = ManagedTransactions
+  | ExplicitTransactions
+  | ImplicitTransactions
+  | ExecuteQuery
+  deriving (Show, Eq)
+
+telemetryApiToInt :: TelemetryApi -> Int64
+telemetryApiToInt ManagedTransactions  = 0
+telemetryApiToInt ExplicitTransactions = 1
+telemetryApiToInt ImplicitTransactions = 2
+telemetryApiToInt ExecuteQuery         = 3
+
+telemetryApiFromInt :: Int64 -> Result TelemetryApi
+telemetryApiFromInt 0 = Success ManagedTransactions
+telemetryApiFromInt 1 = Success ExplicitTransactions
+telemetryApiFromInt 2 = Success ImplicitTransactions
+telemetryApiFromInt 3 = Success ExecuteQuery
+telemetryApiFromInt n = Error $ "unknown telemetry api value: " <> T.pack (show n)
+
+fromPsToTelemetry :: V.Vector Ps -> Result Request
+fromPsToTelemetry fields
+  | V.length fields /= 1 = Error "expected exactly one field for Telemetry"
+  | otherwise = case V.unsafeHead fields of
+      PsInteger n -> case fromPSInteger n of
+        Just i  -> fmap RTelemetry $ telemetryApiFromInt i
+        Nothing -> Error "telemetry api integer out of Int64 range"
+      _           -> Error "expected integer field for Telemetry"

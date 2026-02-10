@@ -38,7 +38,7 @@ import           GHC.Stack                      (HasCallStack)
 
 import           Database.Bolty.Connection.Type
 import qualified Database.Bolty.Connection.Pipe as P
-import           Database.Bolty.Message.Request (Request(..), Begin(Begin))
+import           Database.Bolty.Message.Request (Request(..), Begin(Begin), TelemetryApi(..))
 import           Database.Bolty.Message.Response (Response(..), Failure(..), extractBookmark)
 import           Database.Bolty.Pool
 import           Database.Bolty.Routing (AccessMode(..), RoutingPool(..), withRoutingConnection,
@@ -100,10 +100,11 @@ data SessionPool
 -- Sessions track bookmarks automatically across managed transactions
 -- ('readTransaction', 'writeTransaction') to ensure causal consistency.
 data Session = Session
-  { sPool      :: !SessionPool
-  , sBookmarks :: !BookmarkManager
-  , sConfig    :: !SessionConfig
-  , sRetry     :: !RetryConfig
+  { sPool            :: !SessionPool
+  , sBookmarks       :: !BookmarkManager
+  , sConfig          :: !SessionConfig
+  , sRetry           :: !RetryConfig
+  , sTelemetrySent   :: !(IORef Bool)
   }
 
 
@@ -111,11 +112,13 @@ data Session = Session
 createSession :: BoltPool -> SessionConfig -> IO Session
 createSession pool cfg = do
   bm <- newBookmarkManager (sessionBookmarks cfg)
+  ts <- newIORef False
   pure Session
-    { sPool      = DirectPool pool
-    , sBookmarks = bm
-    , sConfig    = cfg
-    , sRetry     = bpRetryConfig pool
+    { sPool            = DirectPool pool
+    , sBookmarks       = bm
+    , sConfig          = cfg
+    , sRetry           = bpRetryConfig pool
+    , sTelemetrySent   = ts
     }
 
 
@@ -123,11 +126,13 @@ createSession pool cfg = do
 createRoutingSession :: RoutingPool -> SessionConfig -> IO Session
 createRoutingSession rp cfg = do
   bm <- newBookmarkManager (sessionBookmarks cfg)
+  ts <- newIORef False
   pure Session
-    { sPool      = RoutedPool rp
-    , sBookmarks = bm
-    , sConfig    = cfg
-    , sRetry     = retryConfig (rpPoolConfig rp)
+    { sPool            = RoutedPool rp
+    , sBookmarks       = bm
+    , sConfig          = cfg
+    , sRetry           = retryConfig (rpPoolConfig rp)
+    , sTelemetrySent   = ts
     }
 
 
@@ -159,7 +164,7 @@ writeTransaction session action = managedTransaction session WriteAccess action
 -- Re-acquires a connection on each retry so that routing errors (NotALeader)
 -- result in fresh routing table lookups.
 managedTransaction :: HasCallStack => Session -> AccessMode -> BoltActionT IO a -> IO a
-managedTransaction Session{sPool, sBookmarks, sConfig, sRetry} mode action =
+managedTransaction Session{sPool, sBookmarks, sConfig, sRetry, sTelemetrySent} mode action =
   let maxR = maxRetries sRetry
       initD = initialDelay sRetry
       maxD = maxDelay sRetry
@@ -185,7 +190,13 @@ managedTransaction Session{sPool, sBookmarks, sConfig, sRetry} mode action =
       withSessionConnection sPool mode $ \pipe -> do
         result <- runExceptT $ runReaderT (runBoltActionT txBody) pipe
         case result of
-          Right x -> pure x
+          Right (x, p) -> do
+            -- Send telemetry after first successful managed transaction
+            sent <- readIORef sTelemetrySent
+            when (not sent) $ do
+              writeIORef sTelemetrySent True
+              P.sendTelemetry p ManagedTransactions
+            pure x
           Left  e -> throwIO e
 
     txBody = do
@@ -204,7 +215,8 @@ managedTransaction Session{sPool, sBookmarks, sConfig, sRetry} mode action =
       case mbBookmark of
         Just bm -> liftIO $ updateBookmark sBookmarks bm
         Nothing -> pure ()
-      pure result
+      pipe <- ask
+      pure (result, pipe)
 
     invalidatePool (RoutedPool rp) = invalidateRoutingTable rp
     invalidatePool (DirectPool _)  = pure ()

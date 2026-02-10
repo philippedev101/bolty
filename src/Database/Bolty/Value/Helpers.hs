@@ -3,6 +3,9 @@ module Database.Bolty.Value.Helpers
     isTinyInt, isTinyWord, isTinyText, isTinyList, isTinyDict, isTinyStruct
   , isNull, isBool, isInt, isDouble, isDict, isText, isList, isStruct
   , isNewVersion
+    -- * Version helpers
+  , versionMajor, versionMinor
+  , supportsLogonLogoff, supportsTelemetry
     -- * Constants
   , nullCode, falseCode, trueCode
   , int8Code, int16Code, int32Code, int64Code, doubleCode
@@ -20,7 +23,7 @@ module Database.Bolty.Value.Helpers
   ) where
 
 import           Control.Applicative (liftA3)
-import           Data.Bits           ((.&.))
+import           Data.Bits           ((.&.), shiftR)
 import           Data.Word           (Word8, Word32)
 
 -- = Checkers
@@ -78,6 +81,23 @@ isStruct = liftA3 (\x y z -> x || y || z) (== struct8Code) (== struct16Code) isT
 
 isNewVersion :: Word32 -> Bool
 isNewVersion v = (v .&. 255) >= 3
+
+-- | Extract the major version from a negotiated version Word32.
+-- The server responds with [0, 0, minor, major].
+versionMajor :: Word32 -> Word8
+versionMajor v = fromIntegral (v .&. 0xFF)
+
+-- | Extract the minor version from a negotiated version Word32.
+versionMinor :: Word32 -> Word8
+versionMinor v = fromIntegral ((v `shiftR` 8) .&. 0xFF)
+
+-- | Bolt 5.1+ uses LOGON/LOGOFF instead of credentials in HELLO.
+supportsLogonLogoff :: Word32 -> Bool
+supportsLogonLogoff v = versionMajor v == 5 && versionMinor v >= 1
+
+-- | Bolt 5.4+ supports the TELEMETRY message.
+supportsTelemetry :: Word32 -> Bool
+supportsTelemetry v = versionMajor v == 5 && versionMinor v >= 4
 
 -- = Constants
 

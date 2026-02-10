@@ -17,6 +17,11 @@ module Database.Bolty
   , close
   , reset
   , ping
+  , logon
+  , logoff
+    -- * Telemetry
+  , TelemetryApi(..)
+  , sendTelemetry
     -- * Running actions
   , BoltActionT
   , run
@@ -89,7 +94,8 @@ import           Database.Bolty.Connection.Config   (validateConfig)
 import qualified Database.Bolty.Connection.Pipe     as P
 import           Database.Bolty.Connection.Type
 import           Database.Bolty.Message.Request     (Request(..)
-                                                   , Begin(Begin))
+                                                   , Begin(Begin)
+                                                   , TelemetryApi(..))
 import           Database.Bolty.Message.Response
 import           Database.Bolty.Pool
 import           Database.Bolty.Record
@@ -138,6 +144,24 @@ reset = P.reset
 -- Returns True if healthy, False otherwise.
 ping :: MonadIO m => Pipe -> m Bool
 ping = P.ping
+
+
+-- | Send LOGON with credentials (Bolt 5.1+).
+-- Transitions from Authentication to Ready state.
+logon :: (MonadIO m, HasCallStack) => Pipe -> Scheme -> m ()
+logon = P.logon
+
+
+-- | Send LOGOFF (Bolt 5.1+).
+-- Transitions from Ready to Authentication state.
+logoff :: (MonadIO m, HasCallStack) => Pipe -> m ()
+logoff = P.logoff
+
+
+-- | Send a TELEMETRY message if the server supports it (Bolt 5.4+).
+-- No-op if the server does not support telemetry.
+sendTelemetry :: (MonadIO m, HasCallStack) => Pipe -> TelemetryApi -> m ()
+sendTelemetry = P.sendTelemetry
 
 
 -- | Run a 'BoltActionT' action, returning either an 'Error' or the result.

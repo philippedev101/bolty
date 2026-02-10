@@ -37,7 +37,7 @@ validateVersion Version{minor, major}
   | major < 4                = Just "Bolt protocol versions below 4.4 are not supported"
   | major == 4 && minor < 4  = Just "Bolt protocol version 4.4 is the minimum supported minor; 4.0-4.3 are not supported"
   | major == 4 && minor > 4  = Just "Bolt protocol version 4 does not have any minor versions higher than 4 (4.4 is the highest minor)"
-  | major == 5 && minor > 0  = Just "The driver is not forward compatible beyond Bolt 5.0, please open a github issue."
+  | major == 5 && minor > 4  = Just "The driver supports up to Bolt 5.4"
   | major > 5                = Just "The latest supported Bolt major version is 5, please open a github issue for support for later protocols"
   | otherwise                = Nothing
 

@@ -75,7 +75,11 @@ instance Default Config where
     , port       = 7687
     , scheme     = None
     , use_tls    = True
-    , versions   = [ Version{major = 5, minor = 0}
+    , versions   = [ Version{major = 5, minor = 4}
+                   , Version{major = 5, minor = 3}
+                   , Version{major = 5, minor = 2}
+                   , Version{major = 5, minor = 1}
+                   , Version{major = 5, minor = 0}
                    , Version{major = 4, minor = 4}
                    ]
     , timeout    = 10_000
@@ -101,6 +105,7 @@ data ServerState
   = Disconnected
   | Connected
   | Defunct
+  | Authentication
   | Ready
   | Streaming
   | TXready
@@ -111,15 +116,17 @@ data ServerState
 
 
 data Pipe = Pipe
-  { connection    :: ConnectionWithTimeout
-  , version       :: Word32
-  , server_state  :: IORef ServerState
-  , server_agent  :: Text
-  , connection_id :: Text
-  , lastActivity  :: IORef Word64
+  { connection          :: ConnectionWithTimeout
+  , version             :: Word32
+  , server_state        :: IORef ServerState
+  , server_agent        :: Text
+  , connection_id       :: Text
+  , lastActivity        :: IORef Word64
   -- ^ Monotonic nanosecond timestamp of last successful operation.
   -- Used by 'PingIfIdle' validation strategy to skip health checks
   -- on recently-used connections.
+  , telemetry_enabled   :: Bool
+  -- ^ Whether the server supports telemetry (from HELLO SUCCESS hints).
   }
 
 

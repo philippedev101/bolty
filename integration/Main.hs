@@ -19,7 +19,15 @@ import           System.Environment                (lookupEnv)
 import           Database.Bolty
 import           Database.Bolty.Value.Type         (Node(..), Relationship(..), Path(..)
                                                    , Date(..), Point2D(..))
+import           Database.Bolty.Value.Helpers      (supportsLogonLogoff, versionMajor, versionMinor)
 import           Data.PackStream.Ps                (Ps(..))
+import           Data.Word                         (Word32)
+import qualified Database.Bolty.Connection.Type    as CT
+
+-- | Extract the negotiated BOLT version from a Pipe.
+-- Uses a where clause to avoid DuplicateRecordFields ambiguity.
+pipeVersion :: Pipe -> Word32
+pipeVersion CT.Pipe{CT.version = v} = v
 
 
 -- ================================================================
@@ -925,6 +933,129 @@ routingEdgeCaseTests = do
 
 
 -- ================================================================
+-- LOGON/LOGOFF tests (Bolt 5.1+)
+-- ================================================================
+
+logonLogoffTestSuite :: TopSpec
+logonLogoffTestSuite = do
+  let getConf = mkGetConfig neo4j5Config
+  let wp = mkWithPipe neo4j5Config
+
+  describe "LOGON/LOGOFF (Bolt 5.1+)" $ do
+
+    it "connects with 5.1+ handshake (HELLO + LOGON)" $ do
+      cfg <- liftIO getConf
+      pipe <- liftIO $ connect cfg
+      -- Verify negotiated version is 5.1+
+      let ver = pipeVersion pipe
+      versionMajor ver `shouldBe` 5
+      (versionMinor ver >= 1) `shouldBe` True
+      liftIO $ close pipe
+
+    it "queries work after 5.1+ handshake" $ do
+      result <- liftIO $ wp $ \p -> run p $ query "RETURN 42 AS n"
+      V.length result `shouldBe` 1
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+
+    it "transactions work after 5.1+ handshake" $ do
+      liftIO $ wp $ \p -> run p $ do
+        withTransaction $ do
+          query "CREATE (n:TestLogonTx {value: 1})"
+          pure ()
+      result <- liftIO $ wp $ \p -> run p $
+        query "MATCH (n:TestLogonTx) RETURN n.value AS v"
+      V.length result `shouldBe` 1
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      liftIO $ wp $ \p -> run p $ query "MATCH (n:TestLogonTx) DELETE n" >> pure ()
+
+    it "logoff + logon re-authenticates on same connection" $ do
+      cfg <- liftIO getConf
+      pipe <- liftIO $ connect cfg
+      -- Verify version supports logon/logoff
+      let ver = pipeVersion pipe
+      if supportsLogonLogoff ver then do
+        -- Query before logoff
+        r1 <- liftIO $ run pipe $ query "RETURN 1 AS n"
+        case asInt (V.head $ V.head r1) of
+          Just n  -> n `shouldBe` 1
+          Nothing -> expectationFailure "Expected 1"
+        -- Logoff and logon again
+        liftIO $ logoff pipe
+        liftIO $ logon pipe (Basic "neo4j" "testpassword")
+        -- Query after re-auth
+        r2 <- liftIO $ run pipe $ query "RETURN 2 AS n"
+        case asInt (V.head $ V.head r2) of
+          Just n  -> n `shouldBe` 2
+          Nothing -> expectationFailure "Expected 2"
+      else
+        pure ()  -- skip on 5.0
+      liftIO $ close pipe
+
+    it "logoff + logon with None scheme on no-auth server" $ do
+      naCfg <- liftIO $ mkGetConfig noAuthConfig
+      pipe <- liftIO $ connect naCfg
+      let ver = pipeVersion pipe
+      if supportsLogonLogoff ver then do
+        r1 <- liftIO $ run pipe $ query "RETURN 1 AS n"
+        case asInt (V.head $ V.head r1) of
+          Just n  -> n `shouldBe` 1
+          Nothing -> expectationFailure "Expected 1"
+        liftIO $ logoff pipe
+        liftIO $ logon pipe None
+        r2 <- liftIO $ run pipe $ query "RETURN 2 AS n"
+        case asInt (V.head $ V.head r2) of
+          Just n  -> n `shouldBe` 2
+          Nothing -> expectationFailure "Expected 2"
+      else
+        pure ()
+      liftIO $ close pipe
+
+
+-- ================================================================
+-- Telemetry tests
+-- ================================================================
+
+telemetryTestSuite :: TopSpec
+telemetryTestSuite = do
+  let getConf = mkGetConfig neo4j5Config
+
+  describe "Telemetry" $ do
+
+    it "sendTelemetry does not break operations" $ do
+      cfg <- liftIO getConf
+      pipe <- liftIO $ connect cfg
+      -- Send telemetry (no-op if server doesn't support it)
+      liftIO $ sendTelemetry pipe ManagedTransactions
+      -- Verify connection still works
+      result <- liftIO $ run pipe $ query "RETURN 1 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      liftIO $ close pipe
+
+    it "session telemetry does not break managed transactions" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      session <- liftIO $ createSession pool defaultSessionConfig
+      result <- liftIO $ writeTransaction session $ do
+        query "RETURN 42 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+      -- Second transaction should also work (telemetry already sent)
+      result2 <- liftIO $ readTransaction session $ do
+        query "RETURN 99 AS n"
+      case asInt (V.head $ V.head result2) of
+        Just n  -> n `shouldBe` 99
+        Nothing -> expectationFailure "Expected 99"
+      liftIO $ destroyPool pool
+
+
+-- ================================================================
 -- Main
 -- ================================================================
 
@@ -953,3 +1084,7 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   authSchemeTests
   -- Routing edge cases
   routingEdgeCaseTests
+  -- LOGON/LOGOFF tests (Bolt 5.1+)
+  logonLogoffTestSuite
+  -- Telemetry tests
+  telemetryTestSuite

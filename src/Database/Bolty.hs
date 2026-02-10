@@ -24,6 +24,7 @@ module Database.Bolty
   , connectionAgent
   , connectionId
   , connectionTelemetryEnabled
+  , connectionServerIdleTimeout
     -- * Telemetry
   , TelemetryApi(..)
   , sendTelemetry
@@ -83,6 +84,14 @@ module Database.Bolty
   , readTransaction
   , writeTransaction
   , getLastBookmarks
+    -- * Query logging
+  , QueryLog(..)
+    -- * Notifications
+  , Notification(..)
+  , Severity(..)
+  , Position(..)
+    -- * Query statistics
+  , QueryStats(..)
     -- * Record decoding
   , DecodeError(..)
   , Decode(..)
@@ -107,11 +116,15 @@ module Database.Bolty
 
 import           Database.Bolty.Connection          (queryIO, queryPIO, queryIO', queryPIO',
                                                     queryWithFieldsIO, queryPWithFieldsIO)
+import           Database.Bolty.Logging            (QueryLog(..))
+import           Database.Bolty.Notification      (Notification(..), Severity(..), Position(..))
+import           Database.Bolty.Stats             (QueryStats(..))
 import           Database.Bolty.Decode
 import           Database.Bolty.Connection.Config   (validateConfig)
 import qualified Database.Bolty.Connection.Pipe     as P
 import           Database.Bolty.Connection.Pipe     (connectionVersion, connectionAgent,
-                                                    connectionId, connectionTelemetryEnabled)
+                                                    connectionId, connectionTelemetryEnabled,
+                                                    connectionServerIdleTimeout)
 import           Database.Bolty.Connection.Type
 import           Database.Bolty.Message.Request     (Begin(Begin), TelemetryApi(..))
 import           Database.Bolty.Message.Response

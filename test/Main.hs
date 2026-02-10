@@ -21,6 +21,9 @@ import           Data.PackStream.Integer           (toPSInteger)
 import qualified Data.PackStream.Result            as R
 import           Database.Bolty hiding             (Error)
 import           Database.Bolty.Decode            (DecodeError(..))
+import           Database.Bolty.Logging           (QueryLog(..))
+import           Database.Bolty.Notification     (Notification(..), Severity(..), Position(..), parseNotifications)
+import           Database.Bolty.Stats           (QueryStats(..), parseStats)
 import           Database.Bolty.Value.Type        (Node(..), Relationship(..), UnboundRelationship(..)
                                                   , Path(..), Date(..), Time(..), LocalTime(..)
                                                   , DateTime(..), DateTimeZoneId(..), LocalDateTime(..)
@@ -885,6 +888,186 @@ versionHelperTests = describe "Version helpers" $ do
     supportsTelemetry (mkVersion 4 4) `shouldBe` False
 
 
+-- = Query logging config tests
+
+loggingConfigTests :: TopSpec
+loggingConfigTests = describe "Query logging config" $ do
+  it "default config has queryLogger = Nothing" $ do
+    case queryLogger (def :: Config) of
+      Nothing -> pure ()
+      Just _  -> expectationFailure "Expected queryLogger to be Nothing"
+
+  it "config with logger validates" $ do
+    let cfg = (def :: Config) { queryLogger = Just (\_ -> pure ()) }
+    case validateConfig cfg of
+      Val.Failure errs -> expectationFailure $ "Config with logger should validate: " <> show errs
+      Val.Success _    -> pure ()
+
+  it "QueryLog can be constructed" $ do
+    let ql = QueryLog
+          { qlCypher      = "RETURN 1"
+          , qlParameters  = H.empty
+          , qlRowCount    = 1
+          , qlServerFirst = 5
+          , qlServerLast  = 10
+          , qlClientTime  = 15.0
+          }
+    qlCypher ql `shouldBe` "RETURN 1"
+    qlRowCount ql `shouldBe` 1
+    qlServerFirst ql `shouldBe` 5
+    qlServerLast ql `shouldBe` 10
+    qlClientTime ql `shouldBe` 15.0
+
+
+-- = Notification parsing tests
+
+notificationTests :: TopSpec
+notificationTests = describe "Notification parsing" $ do
+
+  it "parses Nothing to empty vector" $ do
+    V.length (parseNotifications Nothing) `shouldBe` 0
+
+  it "parses empty list to empty vector" $ do
+    V.length (parseNotifications (Just (PsList V.empty))) `shouldBe` 0
+
+  it "parses non-list to empty vector" $ do
+    V.length (parseNotifications (Just (PsString "bad"))) `shouldBe` 0
+
+  it "parses a valid notification" $ do
+    let notif = PsDictionary $ H.fromList
+          [ ("code", PsString "Neo.ClientNotification.Statement.CartesianProduct")
+          , ("title", PsString "Cartesian product warning")
+          , ("description", PsString "This query builds a cartesian product")
+          , ("severity", PsString "WARNING")
+          , ("category", PsString "PERFORMANCE")
+          , ("position", PsDictionary $ H.fromList
+              [ ("offset", PsInteger 0)
+              , ("line", PsInteger 1)
+              , ("column", PsInteger 1)
+              ])
+          ]
+    let result = parseNotifications (Just (PsList (V.singleton notif)))
+    V.length result `shouldBe` 1
+    let n = V.head result
+    nCode n `shouldBe` "Neo.ClientNotification.Statement.CartesianProduct"
+    nTitle n `shouldBe` "Cartesian product warning"
+    nDescription n `shouldBe` "This query builds a cartesian product"
+    nSeverity n `shouldBe` SevWarning
+    nCategory n `shouldBe` "PERFORMANCE"
+    nPosition n `shouldBe` Just (Position 0 1 1)
+
+  it "parses INFORMATION severity" $ do
+    let notif = PsDictionary $ H.fromList
+          [ ("code", PsString "Neo.ClientNotification.Statement.FeatureDeprecationWarning")
+          , ("title", PsString "Deprecated")
+          , ("description", PsString "Use newer syntax")
+          , ("severity", PsString "INFORMATION")
+          , ("category", PsString "DEPRECATION")
+          ]
+    let result = parseNotifications (Just (PsList (V.singleton notif)))
+    V.length result `shouldBe` 1
+    nSeverity (V.head result) `shouldBe` SevInformation
+    nPosition (V.head result) `shouldBe` Nothing
+
+  it "handles missing optional fields" $ do
+    let notif = PsDictionary $ H.fromList
+          [ ("code", PsString "Neo.Test.Code")
+          , ("title", PsString "Test")
+          , ("description", PsString "Test desc")
+          ]
+    let result = parseNotifications (Just (PsList (V.singleton notif)))
+    V.length result `shouldBe` 1
+    nCategory (V.head result) `shouldBe` ""
+    nPosition (V.head result) `shouldBe` Nothing
+
+  it "skips malformed entries in list" $ do
+    let good = PsDictionary $ H.fromList
+          [ ("code", PsString "Neo.Test.Code")
+          , ("title", PsString "Test")
+          , ("description", PsString "Test desc")
+          ]
+    let bad = PsString "not a notification"
+    let result = parseNotifications (Just (PsList (V.fromList [good, bad, good])))
+    V.length result `shouldBe` 2
+
+  it "default config has notificationHandler = Nothing" $ do
+    case notificationHandler (def :: Config) of
+      Nothing -> pure ()
+      Just _  -> expectationFailure "Expected notificationHandler to be Nothing"
+
+
+-- = Query stats parsing tests
+
+statsTests :: TopSpec
+statsTests = describe "Query stats parsing" $ do
+
+  it "parses Nothing to Nothing" $ do
+    parseStats Nothing `shouldBe` Nothing
+
+  it "parses non-dictionary to Nothing" $ do
+    parseStats (Just (PsString "bad")) `shouldBe` Nothing
+
+  it "parses full stats dictionary" $ do
+    let statsPs = PsDictionary $ H.fromList
+          [ ("nodes-created", PsInteger 2)
+          , ("nodes-deleted", PsInteger 1)
+          , ("relationships-created", PsInteger 3)
+          , ("relationships-deleted", PsInteger 0)
+          , ("properties-set", PsInteger 5)
+          , ("labels-added", PsInteger 2)
+          , ("labels-removed", PsInteger 0)
+          , ("indexes-added", PsInteger 0)
+          , ("indexes-removed", PsInteger 0)
+          , ("constraints-added", PsInteger 0)
+          , ("constraints-removed", PsInteger 0)
+          , ("contains-updates", PsBoolean True)
+          , ("contains-system-updates", PsBoolean False)
+          , ("system-updates", PsInteger 0)
+          ]
+    case parseStats (Just statsPs) of
+      Nothing -> expectationFailure "Expected Just QueryStats"
+      Just qs -> do
+        nodesCreated qs `shouldBe` 2
+        nodesDeleted qs `shouldBe` 1
+        relationshipsCreated qs `shouldBe` 3
+        propertiesSet qs `shouldBe` 5
+        labelsAdded qs `shouldBe` 2
+        containsUpdates qs `shouldBe` True
+        containsSystemUpdates qs `shouldBe` False
+
+  it "missing keys default to 0/False" $ do
+    let statsPs = PsDictionary $ H.fromList
+          [ ("nodes-created", PsInteger 1)
+          , ("contains-updates", PsBoolean True)
+          ]
+    case parseStats (Just statsPs) of
+      Nothing -> expectationFailure "Expected Just QueryStats"
+      Just qs -> do
+        nodesCreated qs `shouldBe` 1
+        nodesDeleted qs `shouldBe` 0
+        relationshipsCreated qs `shouldBe` 0
+        labelsAdded qs `shouldBe` 0
+        containsUpdates qs `shouldBe` True
+        containsSystemUpdates qs `shouldBe` False
+        systemUpdates qs `shouldBe` 0
+
+  it "parses empty dictionary" $ do
+    case parseStats (Just (PsDictionary H.empty)) of
+      Nothing -> expectationFailure "Expected Just QueryStats"
+      Just qs -> do
+        nodesCreated qs `shouldBe` 0
+        containsUpdates qs `shouldBe` False
+
+
+-- = Server hint tests
+
+serverHintTests :: TopSpec
+serverHintTests = describe "Server hint config" $ do
+
+  it "defaultPoolConfig idleTimeout is 60" $ do
+    idleTimeout defaultPoolConfig `shouldBe` 60
+
+
 -- = Decode tests
 
 decodeTests :: TopSpec
@@ -973,4 +1156,8 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   sessionConfigTests
   validationStrategyTests
   versionHelperTests
+  loggingConfigTests
+  notificationTests
+  statsTests
+  serverHintTests
   decodeTests

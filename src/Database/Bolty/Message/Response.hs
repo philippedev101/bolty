@@ -7,7 +7,7 @@ module Database.Bolty.Message.Response
   ( Response(..)
   , Failure(..)
   , SuccessHello(..)
-  , SuccessRun(..), successFields
+  , SuccessRun(..), successFields, successTFirst
   , SuccessRunAutoCommitTransaction(..)
   , SuccessRunExplicitTransaction(..)
   , makeResponseRunAutoCommitTransaction
@@ -28,6 +28,8 @@ import qualified Data.Vector                   as V
 import qualified Data.PackStream               as PS
 import           Data.PackStream.Ps            as PS
 import           Data.PackStream.Integer       (fromPSInteger)
+import           Database.Bolty.Notification   (Notification, parseNotifications)
+import           Database.Bolty.Stats          (QueryStats, parseStats)
 import           Database.Bolty.Record         (Record)
 
 -- the server always responds with one summary message if the connection is still open
@@ -71,10 +73,12 @@ makeSuccessPull records map = do
   type_ <- PS.lookupMaybeError "type" map
   db <- PS.lookupMaybeError "db" map
   let stats = H.lookup "stats" map
+  let parsedStats = parseStats stats
   let plan = H.lookup "plan" map
   let profile = H.lookup "profile" map
   let notifications = H.lookup "notifications" map
-  let infos = PullInfos{bookmark, t_last, type_, stats, plan, profile, notifications, db}
+  let parsedNotifications = parseNotifications notifications
+  let infos = PullInfos{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, db}
   pure $ SuccessPull{records, infos}
 
 
@@ -112,6 +116,10 @@ successFields :: SuccessRun -> V.Vector T.Text
 successFields (AutoCommitTransaction (SuccessRunAutoCommitTransaction fields _)) = fields
 successFields (ExplicitTransaction (SuccessRunExplicitTransaction fields _ _)) = fields
 
+successTFirst :: SuccessRun -> Int64
+successTFirst (AutoCommitTransaction (SuccessRunAutoCommitTransaction _ tf)) = tf
+successTFirst (ExplicitTransaction (SuccessRunExplicitTransaction _ tf _)) = tf
+
 data SuccessRunAutoCommitTransaction = SuccessRunAutoCommitTransaction
   { fields :: !(V.Vector T.Text)
   -- ^ the fields of the return result. e.g. [“name”, “age”, …]
@@ -146,10 +154,12 @@ mapToSuccessPull records map = do
   type_ :: T.Text    <- PS.lookupWithError "type" map "could not find \"type\" in Pull response"
   db :: T.Text       <- PS.lookupWithError "db" map "could not find \"db\" in Pull response"
   let stats         = H.lookup "stats" map
+  let parsedStats   = parseStats stats
   let plan          = H.lookup "plan" map
   let profile       = H.lookup "profile" map
   let notifications = H.lookup "notifications" map
-  let infos = PullInfos{bookmark, t_last, type_, stats, plan, profile, notifications, db}
+  let parsedNotifications = parseNotifications notifications
+  let infos = PullInfos{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, db}
   pure $ SuccessPull{records, infos}
 
 
@@ -169,12 +179,16 @@ data PullInfos = PullInfos
   -- ^ the type of the statement, e.g. "r" for read-only statement, "w" for write-only statement, "rw" for read-and-write, and "s" for schema only.
   , stats :: !(Maybe Ps)
   -- ^ counter information, such as db-hits etc. May be omitted.
+  , parsedStats :: !(Maybe QueryStats)
+  -- ^ parsed stats from the raw field above.
   , plan :: !(Maybe Ps)
   -- ^ plan result. May be omitted.
   , profile :: !(Maybe Ps)
   -- ^ profile result. May be omitted.
   , notifications :: !(Maybe Ps)
   -- ^ a list of all notifications generated during execution of this statement. May be omitted.
+  , parsedNotifications :: !(V.Vector Notification)
+  -- ^ parsed notifications from the raw field above.
   , db :: !T.Text
   -- ^ the database name where the query was executed (v4.0+).
   }

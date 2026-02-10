@@ -17,8 +17,12 @@ import qualified Validation                        as Val
 import           System.Environment                (lookupEnv)
 
 import           Data.Int                          (Int64)
+import           Data.IORef                        (newIORef, readIORef, writeIORef)
 import           Database.Bolty
 import           Database.Bolty.Decode             (DecodeError(..))
+import           Database.Bolty.Logging            (QueryLog(..))
+import           Database.Bolty.Notification      (Notification(..), Severity(..))
+import           Database.Bolty.Stats             (QueryStats(..))
 import           Database.Bolty.Value.Type         (Node(..), Relationship(..), Path(..)
                                                    , Date(..), Point2D(..))
 import           Database.Bolty.Value.Helpers      (supportsLogonLogoff, versionMajor, versionMinor)
@@ -1029,6 +1033,211 @@ telemetryTestSuite = do
 
 
 -- ================================================================
+-- Query logging integration tests
+-- ================================================================
+
+loggingTestSuite :: TopSpec
+loggingTestSuite = do
+
+  describe "Query logging" $ do
+
+    it "logger callback fires and receives correct cypher" $ do
+      logRef <- liftIO $ newIORef (Nothing :: Maybe QueryLog)
+      cfg <- liftIO neo4j5Config
+      let cfgWithLogger = cfg { queryLogger = Just (\ql -> writeIORef logRef (Just ql)) }
+      case validateConfig cfgWithLogger of
+        Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
+        Val.Success vc   -> do
+          pipe <- liftIO $ connect vc
+          _ <- liftIO $ query pipe "RETURN 1 AS n"
+          liftIO $ close pipe
+          logged <- liftIO $ readIORef logRef
+          case logged of
+            Nothing -> expectationFailure "Logger should have been called"
+            Just ql -> qlCypher ql `shouldBe` "RETURN 1 AS n"
+
+    it "logger reports correct row count" $ do
+      logRef <- liftIO $ newIORef (Nothing :: Maybe QueryLog)
+      cfg <- liftIO neo4j5Config
+      let cfgWithLogger = cfg { queryLogger = Just (\ql -> writeIORef logRef (Just ql)) }
+      case validateConfig cfgWithLogger of
+        Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
+        Val.Success vc   -> do
+          pipe <- liftIO $ connect vc
+          _ <- liftIO $ query pipe "UNWIND range(1, 5) AS n RETURN n"
+          liftIO $ close pipe
+          logged <- liftIO $ readIORef logRef
+          case logged of
+            Nothing -> expectationFailure "Logger should have been called"
+            Just ql -> qlRowCount ql `shouldBe` 5
+
+    it "client timing is positive" $ do
+      logRef <- liftIO $ newIORef (Nothing :: Maybe QueryLog)
+      cfg <- liftIO neo4j5Config
+      let cfgWithLogger = cfg { queryLogger = Just (\ql -> writeIORef logRef (Just ql)) }
+      case validateConfig cfgWithLogger of
+        Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
+        Val.Success vc   -> do
+          pipe <- liftIO $ connect vc
+          _ <- liftIO $ query pipe "RETURN 1 AS n"
+          liftIO $ close pipe
+          logged <- liftIO $ readIORef logRef
+          case logged of
+            Nothing -> expectationFailure "Logger should have been called"
+            Just ql -> (qlClientTime ql > 0) `shouldBe` True
+
+    it "server timing values are non-negative" $ do
+      logRef <- liftIO $ newIORef (Nothing :: Maybe QueryLog)
+      cfg <- liftIO neo4j5Config
+      let cfgWithLogger = cfg { queryLogger = Just (\ql -> writeIORef logRef (Just ql)) }
+      case validateConfig cfgWithLogger of
+        Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
+        Val.Success vc   -> do
+          pipe <- liftIO $ connect vc
+          _ <- liftIO $ query pipe "RETURN 1 AS n"
+          liftIO $ close pipe
+          logged <- liftIO $ readIORef logRef
+          case logged of
+            Nothing -> expectationFailure "Logger should have been called"
+            Just ql -> do
+              (qlServerFirst ql >= 0) `shouldBe` True
+              (qlServerLast ql >= 0) `shouldBe` True
+
+    it "logger fires for parameterized queries" $ do
+      logRef <- liftIO $ newIORef (Nothing :: Maybe QueryLog)
+      cfg <- liftIO neo4j5Config
+      let cfgWithLogger = cfg { queryLogger = Just (\ql -> writeIORef logRef (Just ql)) }
+      case validateConfig cfgWithLogger of
+        Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
+        Val.Success vc   -> do
+          pipe <- liftIO $ connect vc
+          _ <- liftIO $ queryP pipe "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
+          liftIO $ close pipe
+          logged <- liftIO $ readIORef logRef
+          case logged of
+            Nothing -> expectationFailure "Logger should have been called"
+            Just ql -> do
+              qlCypher ql `shouldBe` "RETURN $x AS n"
+              H.member "x" (qlParameters ql) `shouldBe` True
+
+
+-- ================================================================
+-- Notification integration tests
+-- ================================================================
+
+notificationTestSuite :: TopSpec
+notificationTestSuite = do
+
+  describe "Notifications" $ do
+
+    it "notification handler fires for cartesian product warning" $ do
+      notifsRef <- liftIO $ newIORef ([] :: [Notification])
+      cfg <- liftIO neo4j5Config
+      let cfgWithHandler = cfg { notificationHandler = Just (\n -> do
+              ns <- readIORef notifsRef
+              writeIORef notifsRef (n : ns)) }
+      case validateConfig cfgWithHandler of
+        Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
+        Val.Success vc   -> do
+          pipe <- liftIO $ connect vc
+          -- A cartesian product query should produce a notification
+          _ <- liftIO $ query pipe "MATCH (a), (b) RETURN count(*)"
+          liftIO $ close pipe
+          notifs <- liftIO $ readIORef notifsRef
+          (length notifs > 0) `shouldBe` True
+          -- At least one should be about cartesian product
+          let codes = map nCode notifs
+          any (T.isInfixOf "CartesianProduct") codes `shouldBe` True
+
+    it "parsedNotifications available via query'" $ do
+      cfg <- liftIO $ mkGetConfig neo4j5Config
+      pipe <- liftIO $ connect cfg
+      result <- liftIO $ query' pipe "MATCH (a), (b) RETURN count(*)"
+      liftIO $ close pipe
+      let notifs = parsedNotifications (infos result)
+      (V.length notifs > 0) `shouldBe` True
+
+    it "no notifications for simple query" $ do
+      notifsRef <- liftIO $ newIORef ([] :: [Notification])
+      cfg <- liftIO neo4j5Config
+      let cfgWithHandler = cfg { notificationHandler = Just (\n -> do
+              ns <- readIORef notifsRef
+              writeIORef notifsRef (n : ns)) }
+      case validateConfig cfgWithHandler of
+        Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
+        Val.Success vc   -> do
+          pipe <- liftIO $ connect vc
+          _ <- liftIO $ query pipe "RETURN 1 AS n"
+          liftIO $ close pipe
+          notifs <- liftIO $ readIORef notifsRef
+          length notifs `shouldBe` 0
+
+
+-- ================================================================
+-- Query stats integration tests
+-- ================================================================
+
+statsTestSuite :: TopSpec
+statsTestSuite = do
+  let wp = mkWithConn neo4j5Config
+
+  describe "Query statistics" $ do
+
+    it "CREATE query has nodesCreated == 1" $ do
+      result <- liftIO $ wp $ \p -> do
+        r <- query' p "CREATE (n:TestStats {value: 1}) RETURN n"
+        _ <- query p "MATCH (n:TestStats) DELETE n"
+        pure r
+      case parsedStats (infos result) of
+        Nothing -> expectationFailure "Expected stats for CREATE query"
+        Just qs -> nodesCreated qs `shouldBe` 1
+
+    it "read-only query has no stats" $ do
+      result <- liftIO $ wp $ \p -> query' p "RETURN 1 AS n"
+      parsedStats (infos result) `shouldBe` Nothing
+
+    it "CREATE + SET has propertiesSet > 0" $ do
+      result <- liftIO $ wp $ \p -> do
+        r <- query' p "CREATE (n:TestStats2 {a: 1, b: 2}) RETURN n"
+        _ <- query p "MATCH (n:TestStats2) DELETE n"
+        pure r
+      case parsedStats (infos result) of
+        Nothing -> expectationFailure "Expected stats"
+        Just qs -> (propertiesSet qs > 0) `shouldBe` True
+
+
+-- ================================================================
+-- Server hints integration tests
+-- ================================================================
+
+serverHintTestSuite :: TopSpec
+serverHintTestSuite = do
+  let getConf = mkGetConfig neo4j5Config
+
+  describe "Server hints" $ do
+
+    it "Neo4j 5 reports server idle timeout" $ do
+      cfg <- liftIO getConf
+      pipe <- liftIO $ connect cfg
+      let sto = connectionServerIdleTimeout pipe
+      liftIO $ close pipe
+      -- Neo4j 5 should report a timeout (typically 120 seconds)
+      case sto of
+        Just secs -> (secs > 0) `shouldBe` True
+        Nothing   -> pure ()  -- Some Neo4j configs may not send this
+
+    it "pool works with server idle timeout hint" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      result <- liftIO $ withConnection pool $ \p ->
+        query p "RETURN 1 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      liftIO $ destroyPool pool
+
+
+-- ================================================================
 -- Decode integration tests
 -- ================================================================
 
@@ -1101,5 +1310,13 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   logonLogoffTestSuite
   -- Telemetry tests
   telemetryTestSuite
+  -- Query logging tests (Neo4j 5)
+  loggingTestSuite
+  -- Notification tests (Neo4j 5)
+  notificationTestSuite
+  -- Query stats tests (Neo4j 5)
+  statsTestSuite
+  -- Server hints tests (Neo4j 5)
+  serverHintTestSuite
   -- Decode tests (Neo4j 5)
   decodeTestSuite

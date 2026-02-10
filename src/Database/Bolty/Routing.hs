@@ -339,14 +339,14 @@ parseAddress addr =
 
 -- | Set the routing field on a ValidatedConfig (avoids ambiguous record update).
 setRouting :: ValidatedConfig -> Routing -> ValidatedConfig
-setRouting ValidatedConfig{host, port, scheme, use_tls, versions, timeout, user_agent} r =
-  ValidatedConfig{host, port, scheme, use_tls, versions, timeout, routing = r, user_agent}
+setRouting ValidatedConfig{host, port, scheme, use_tls, versions, timeout, user_agent, queryLogger, notificationHandler} r =
+  ValidatedConfig{host, port, scheme, use_tls, versions, timeout, routing = r, user_agent, queryLogger, notificationHandler}
 
 
 -- | Set host and port on a ValidatedConfig (avoids ambiguous record update).
 setHostPort :: ValidatedConfig -> Text -> Word16 -> ValidatedConfig
-setHostPort ValidatedConfig{scheme, use_tls, versions, timeout, routing, user_agent} h p =
-  ValidatedConfig{host = h, port = p, scheme, use_tls, versions, timeout, routing, user_agent}
+setHostPort ValidatedConfig{scheme, use_tls, versions, timeout, routing, user_agent, queryLogger, notificationHandler} h p =
+  ValidatedConfig{host = h, port = p, scheme, use_tls, versions, timeout, routing, user_agent, queryLogger, notificationHandler}
 
 
 -- | Extract "host:port" from a ValidatedConfig (avoids ambiguous record field access).

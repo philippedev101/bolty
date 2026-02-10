@@ -16,12 +16,12 @@ import           Database.Bolty.Util               (whenInvalid)
 
 
 validateConfig :: Config -> V.Validation [T.Text] ValidatedConfig
-validateConfig Config{host, port, scheme, use_tls, versions, timeout, user_agent, routing} = do
+validateConfig Config{host, port, scheme, use_tls, versions, timeout, user_agent, routing, queryLogger, notificationHandler} = do
   h <- whenInvalid host (T.null host) "Host can not be empty"
   s <- validateScheme scheme
   validated_versions <- boltVersionsToSpec versions
   ua <- validateUserAgent user_agent
-  pure $ ValidatedConfig {host = h, port, scheme = s, use_tls, versions = validated_versions, timeout, user_agent = ua, routing}
+  pure $ ValidatedConfig {host = h, port, scheme = s, use_tls, versions = validated_versions, timeout, user_agent = ua, routing, queryLogger, notificationHandler}
 
 validateScheme :: Scheme -> V.Validation [T.Text] Scheme
 validateScheme s@(Basic principal credentials) = do

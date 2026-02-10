@@ -22,7 +22,8 @@ import           GHC.Stack                        (HasCallStack)
 
 import           Database.Bolty.Connection.Type   (Connection, ValidatedConfig, Error(..))
 import qualified Database.Bolty.Connection.Pipe   as P
-import           Database.Bolty.Connection.Pipe   (touchConnection, connectionLastActivity)
+import           Database.Bolty.Connection.Pipe   (touchConnection, connectionLastActivity,
+                                                   connectionServerIdleTimeout)
 
 
 -- | Configuration for retry logic on transient failures.
@@ -92,13 +93,23 @@ data BoltPool = BoltPool
 
 
 -- | Create a new connection pool.
+-- If the server advertises @connection.recv_timeout_seconds@, the pool's
+-- idle timeout is capped to @min(configured, hint - 5)@ so connections
+-- are recycled before the server closes them.
 createPool :: HasCallStack => ValidatedConfig -> PoolConfig -> IO BoltPool
 createPool cfg PoolConfig{..} = do
+  -- Probe a connection to discover the server's idle timeout hint.
+  probe <- P.connect cfg
+  let effectiveIdle = case connectionServerIdleTimeout probe of
+        Just serverSecs | serverSecs > 5 ->
+          min idleTimeout (fromIntegral (serverSecs - 5))
+        _ -> idleTimeout
+  P.close probe
   let poolCfg = Pool.setNumStripes (Just 1)
               $ Pool.defaultPoolConfig
                   (P.connect cfg)           -- create
                   P.close                   -- destroy
-                  idleTimeout               -- idle timeout (seconds)
+                  effectiveIdle             -- idle timeout (seconds)
                   maxConnections            -- max resources
   pool <- Pool.newPool poolCfg
   pure BoltPool { bpPool = pool, bpMaxRetries = maxPingRetries

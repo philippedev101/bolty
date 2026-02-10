@@ -66,4 +66,4 @@ Track connection state to prevent invalid operations and enable proper error rec
 - [x] Test transaction edge cases (rollback on error, nested queries)
 - [ ] Haddock documentation on public API
 - [x] Routing support for Neo4j cluster deployments (ROUTE message, RoutingTable, RoutingPool, full 4.4+5 coverage)
-- [ ] Benchmark suite
+- [x] ~~Benchmark suite~~ — not useful; driver is network-bound, profiling already done during `persist` selection

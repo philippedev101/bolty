@@ -37,12 +37,15 @@ library
       Database.Bolty.Connection.Type
       Database.Bolty.Connection.Version
       Database.Bolty.Decode
+      Database.Bolty.Logging
       Database.Bolty.Message.Request
       Database.Bolty.Message.Response
+      Database.Bolty.Notification
       Database.Bolty.Pool
       Database.Bolty.Record
       Database.Bolty.Routing
       Database.Bolty.Session
+      Database.Bolty.Stats
       Database.Bolty.Util
       Database.Bolty.Value.Helpers
       Database.Bolty.Value.Type

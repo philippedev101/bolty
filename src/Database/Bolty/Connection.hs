@@ -18,10 +18,13 @@ import Prelude
 
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Connection.Type
+import           Database.Bolty.Logging
 import           Database.Bolty.Record
 
 import           Control.Exception             (throwIO)
 import           Data.Text                     (Text)
+import           Data.Word                     (Word64)
+import           GHC.Clock                     (getMonotonicTimeNSec)
 import           GHC.Stack                     (HasCallStack)
 
 import           Database.Bolty.Message.Response
@@ -48,8 +51,10 @@ queryIO' conn cypher = queryPIO' conn cypher H.empty
 -- | Run a parameterized query, return full response.
 queryPIO' :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO SuccessPull
 queryPIO' conn cypher params = do
-  _ <- requestResponseRunIO conn cypher params
-  requestResponsePullIO conn
+  (runResp, pullResp, clientNs) <- timedQuery conn cypher params
+  fireLogger conn cypher params runResp pullResp clientNs
+  fireNotifications conn pullResp
+  pure pullResp
 
 -- | Send RUN and receive the run response.
 requestResponseRunIO :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO SuccessRun
@@ -119,10 +124,46 @@ requestResponsePullIO conn = do
 -- | Run a parameterized query, returning column names alongside records.
 queryPWithFieldsIO :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record)
 queryPWithFieldsIO conn cypher params = do
-  runResp <- requestResponseRunIO conn cypher params
-  pullResp <- requestResponsePullIO conn
+  (runResp, pullResp, clientNs) <- timedQuery conn cypher params
+  fireLogger conn cypher params runResp pullResp clientNs
+  fireNotifications conn pullResp
   pure (successFields runResp, records pullResp)
 
 -- | Run a query, returning column names alongside records.
 queryWithFieldsIO :: HasCallStack => Connection -> T.Text -> IO (V.Vector T.Text, V.Vector Record)
 queryWithFieldsIO conn cypher = queryPWithFieldsIO conn cypher H.empty
+
+
+-- ---------------------------------------------------------------------------
+-- Internal: timing + logging
+-- ---------------------------------------------------------------------------
+
+-- | Run a query with monotonic clock timing, returning the responses and elapsed nanoseconds.
+timedQuery :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (SuccessRun, SuccessPull, Word64)
+timedQuery conn cypher params = do
+  t0 <- getMonotonicTimeNSec
+  runResp <- requestResponseRunIO conn cypher params
+  pullResp <- requestResponsePullIO conn
+  t1 <- getMonotonicTimeNSec
+  pure (runResp, pullResp, t1 - t0)
+
+-- | Fire the query logger callback if configured.
+fireLogger :: Connection -> T.Text -> H.HashMap T.Text Ps -> SuccessRun -> SuccessPull -> Word64 -> IO ()
+fireLogger Connection{queryLogger} cypher params runResp SuccessPull{records, infos = PullInfos{t_last}} clientNs =
+  case queryLogger of
+    Nothing -> pure ()
+    Just logger -> logger QueryLog
+      { qlCypher      = cypher
+      , qlParameters  = params
+      , qlRowCount    = V.length records
+      , qlServerFirst = successTFirst runResp
+      , qlServerLast  = t_last
+      , qlClientTime  = fromIntegral clientNs / 1_000_000
+      }
+
+-- | Fire the notification handler for each parsed notification, if configured.
+fireNotifications :: Connection -> SuccessPull -> IO ()
+fireNotifications Connection{notificationHandler} SuccessPull{infos = PullInfos{parsedNotifications}} =
+  case notificationHandler of
+    Nothing      -> pure ()
+    Just handler -> V.mapM_ handler parsedNotifications

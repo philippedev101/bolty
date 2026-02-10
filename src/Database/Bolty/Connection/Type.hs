@@ -28,50 +28,58 @@ import qualified Data.HashMap.Lazy               as H
 import qualified Data.Text                       as T
 
 import           Database.Bolty.Connection.Version (Version(..))
+import           Database.Bolty.Logging          (QueryLog(..))
+import           Database.Bolty.Notification     (Notification)
 
 
 data Config = Config
-  { host       :: T.Text
-  , port       :: Word16
-  , scheme     :: Scheme
-  , use_tls    :: Bool
-  , versions   :: [Version]
-  , timeout    :: Int
+  { host         :: T.Text
+  , port         :: Word16
+  , scheme       :: Scheme
+  , use_tls      :: Bool
+  , versions     :: [Version]
+  , timeout      :: Int
   -- ^ in milliseconds (ms)
-  , routing    :: Routing
-  , user_agent :: UserAgent
+  , routing      :: Routing
+  , user_agent   :: UserAgent
+  , queryLogger          :: Maybe (QueryLog -> IO ())
+  -- ^ Optional callback fired after each query completes.
+  , notificationHandler  :: Maybe (Notification -> IO ())
+  -- ^ Optional callback fired for each server notification (warnings, hints, deprecations).
   }
-  deriving (Eq)
 
 instance Default Config where
   def = Config
-    { host       = "127.0.0.1"
-    , port       = 7687
-    , scheme     = None
-    , use_tls    = True
-    , versions   = [ Version{major = 5, minor = 4}
-                   , Version{major = 5, minor = 3}
-                   , Version{major = 5, minor = 2}
-                   , Version{major = 5, minor = 1}
-                   , Version{major = 5, minor = 0}
-                   , Version{major = 4, minor = 4}
-                   ]
-    , timeout    = 10_000
-    , routing    = NoRouting
-    , user_agent = UserAgent{name = "bolty", version = "2.0"}
+    { host        = "127.0.0.1"
+    , port        = 7687
+    , scheme      = None
+    , use_tls     = True
+    , versions    = [ Version{major = 5, minor = 4}
+                    , Version{major = 5, minor = 3}
+                    , Version{major = 5, minor = 2}
+                    , Version{major = 5, minor = 1}
+                    , Version{major = 5, minor = 0}
+                    , Version{major = 4, minor = 4}
+                    ]
+    , timeout     = 10_000
+    , routing     = NoRouting
+    , user_agent  = UserAgent{name = "bolty", version = "2.0"}
+    , queryLogger         = Nothing
+    , notificationHandler = Nothing
     }
 
 data ValidatedConfig = ValidatedConfig
-  { host       :: T.Text
-  , port       :: Word16
-  , scheme     :: Scheme
-  , use_tls    :: Bool
-  , versions   :: [Word32]
-  , timeout    :: Int
-  , routing    :: Routing
-  , user_agent :: UserAgent
+  { host                 :: T.Text
+  , port                 :: Word16
+  , scheme               :: Scheme
+  , use_tls              :: Bool
+  , versions             :: [Word32]
+  , timeout              :: Int
+  , routing              :: Routing
+  , user_agent           :: UserAgent
+  , queryLogger          :: Maybe (QueryLog -> IO ())
+  , notificationHandler  :: Maybe (Notification -> IO ())
   }
-  deriving (Eq)
 
 
 -- | https://neo4j.com/docs/bolt/current/bolt/server-state/#server-states
@@ -102,6 +110,13 @@ data Connection = Connection
   -- on recently-used connections.
   , telemetry_enabled    :: Bool
   -- ^ Whether the server supports telemetry (from HELLO SUCCESS hints).
+  , serverIdleTimeout    :: Maybe Int
+  -- ^ Server-advertised idle timeout in seconds (from @connection.recv_timeout_seconds@ hint).
+  -- 'Nothing' if the server didn't send this hint (Bolt < 5.x or hint not present).
+  , queryLogger          :: Maybe (QueryLog -> IO ())
+  -- ^ Optional callback fired after each query completes.
+  , notificationHandler  :: Maybe (Notification -> IO ())
+  -- ^ Optional callback fired for each server notification.
   }
 
 

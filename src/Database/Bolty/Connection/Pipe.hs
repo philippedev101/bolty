@@ -23,6 +23,7 @@ module Database.Bolty.Connection.Pipe
   , connectionAgent
   , connectionId
   , connectionTelemetryEnabled
+  , connectionServerIdleTimeout
   , touchConnection
   , connectionLastActivity
   -- * Transaction primitives (plain IO)
@@ -46,7 +47,9 @@ import qualified Data.Persist            as P
 import           Data.IORef             (newIORef, readIORef, writeIORef)
 import           GHC.Clock             (getMonotonicTimeNSec)
 import           Data.Bits                      (shiftR, (.&.))
+import           Data.Int                       (Int64)
 import           Data.Word
+import           Data.PackStream.Integer        (fromPSInteger)
 import           GHC.Stack              (HasCallStack)
 import           Prelude
 import qualified Data.ByteString        as BS
@@ -78,14 +81,16 @@ exceptToThrow f = runExceptT f >>= \case
 connect :: (MonadIO m, HasCallStack) => ValidatedConfig -> m Connection
 connect ValidatedConfig{..} = do
   (rawConn, tout) <- C.connect use_tls host port timeout
-  (server_version, agent, conn_id, telem) <- exceptToThrow $ handshake rawConn tout ValidatedConfig{..}
+  (server_version, agent, conn_id, telem, idleTimeout) <- exceptToThrow $ handshake rawConn tout ValidatedConfig{..}
   stateRef <- liftIO $ newIORef Ready
   now <- liftIO getMonotonicTimeNSec
   actRef <- liftIO $ newIORef now
   pure $ Connection { rawConnection = rawConn, timeout_milliseconds = tout
                     , version = server_version, server_state = stateRef
                     , server_agent = agent, connection_id = conn_id, lastActivity = actRef
-                    , telemetry_enabled = telem }
+                    , telemetry_enabled = telem, serverIdleTimeout = idleTimeout
+                    , queryLogger = queryLogger
+                    , notificationHandler = notificationHandler }
 
 
 close :: (MonadIO m, HasCallStack) => Connection -> m ()
@@ -137,7 +142,7 @@ getState :: MonadIO m => Connection -> m ServerState
 getState Connection{server_state} = liftIO $ readIORef server_state
 
 
-handshake :: MonadPipe m => NC.Connection -> Int -> ValidatedConfig -> m (Word32, T.Text, T.Text, Bool)
+handshake :: MonadPipe m => NC.Connection -> Int -> ValidatedConfig -> m (Word32, T.Text, T.Text, Bool, Maybe Int)
 handshake rawConn tout ValidatedConfig{versions, user_agent, scheme = authScheme, routing} = do
     -- https://neo4j.com/docs/bolt/current/bolt/handshake/#_bolt_identification
     C.send rawConn tout (encodeStrict (0x6060B017 :: Word32))
@@ -169,11 +174,12 @@ handshake rawConn tout ValidatedConfig{versions, user_agent, scheme = authScheme
           let agent   = psToText $ H.lookupDefault (PsString "") "server" meta
           let conn_id = psToText $ H.lookupDefault (PsString "") "connection_id" meta
           let telem   = parseTelemetryHint meta
+          let idleTO  = parseIdleTimeoutHint meta
           -- Now send LOGON with credentials
           sendRequest rawConn tout $ RLogon $ Logon authScheme
           logonResponse <- receiveResponse rawConn tout
           case logonResponse of
-            RSuccess _ -> pure (server_version, agent, conn_id, telem)
+            RSuccess _ -> pure (server_version, agent, conn_id, telem, idleTO)
             _          -> throwError AuthentificationFailed
         _ -> throwError AuthentificationFailed
     else do
@@ -184,7 +190,8 @@ handshake rawConn tout ValidatedConfig{versions, user_agent, scheme = authScheme
         RSuccess meta -> do
           let agent   = psToText $ H.lookupDefault (PsString "") "server" meta
           let conn_id = psToText $ H.lookupDefault (PsString "") "connection_id" meta
-          pure (server_version, agent, conn_id, False)
+          let idleTO  = parseIdleTimeoutHint meta
+          pure (server_version, agent, conn_id, False, idleTO)
         _ -> throwError AuthentificationFailed
   where
     psToText (PsString t) = t
@@ -199,6 +206,16 @@ handshake rawConn tout ValidatedConfig{versions, user_agent, scheme = authScheme
             Just (PsBoolean b) -> b
             _                  -> False
         _ -> False
+
+    -- Parse hints.connection.recv_timeout_seconds from HELLO SUCCESS metadata
+    parseIdleTimeoutHint :: H.HashMap T.Text Ps -> Maybe Int
+    parseIdleTimeoutHint meta =
+      case H.lookup "hints" meta of
+        Just (PsDictionary hints) ->
+          case H.lookup "connection.recv_timeout_seconds" hints of
+            Just (PsInteger n) -> fmap fromIntegral (fromPSInteger n :: Maybe Int64)
+            _                  -> Nothing
+        _ -> Nothing
 
 
 -- | Check if a server version response matches any of the client's version specs.
@@ -304,6 +321,9 @@ connectionAgent Connection{server_agent} = server_agent
 
 connectionId :: Connection -> T.Text
 connectionId Connection{connection_id} = connection_id
+
+connectionServerIdleTimeout :: Connection -> Maybe Int
+connectionServerIdleTimeout Connection{serverIdleTimeout} = serverIdleTimeout
 
 connectionTelemetryEnabled :: Connection -> Bool
 connectionTelemetryEnabled Connection{telemetry_enabled} = telemetry_enabled

@@ -41,6 +41,7 @@ library
       Database.Bolty.Pool
       Database.Bolty.Record
       Database.Bolty.Routing
+      Database.Bolty.Session
       Database.Bolty.Util
       Database.Bolty.Value.Helpers
       Database.Bolty.Value.Type

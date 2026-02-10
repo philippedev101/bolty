@@ -5,6 +5,7 @@ module Main where
 
 import           Test.Sandwich
 
+import           Control.Monad.IO.Class            (liftIO)
 import           Data.Default                      (def)
 import           Data.Int                          (Int64)
 import qualified Data.HashMap.Lazy                 as H
@@ -22,8 +23,9 @@ import           Database.Bolty.Value.Type        (Node(..), Relationship(..), U
                                                   , DateTime(..), DateTimeZoneId(..), LocalDateTime(..)
                                                   , Duration(..), Point2D(..), Point3D(..))
 import           Database.Bolty.Message.Request    (Request(..), Hello(..), Route(..), RouteExtra(..))
-import           Database.Bolty.Message.Response   (Response(..), RoutingTable(..), parseRoutingTable)
+import           Database.Bolty.Message.Response   (Response(..), RoutingTable(..), parseRoutingTable, extractBookmark)
 import           Database.Bolty.Routing            (parseAddress)
+import           Database.Bolty.Session            (newBookmarkManager, getBookmarks, updateBookmark)
 
 
 -- = Config validation tests
@@ -624,6 +626,68 @@ routingPoolConfigTests = describe "RoutingPool config" $ do
     maxConnections (poolConfig defaultRoutingPoolConfig) `shouldBe` 10
 
 
+-- = Bookmark management tests
+
+bookmarkTests :: TopSpec
+bookmarkTests = describe "Bookmark management" $ do
+
+  it "new BookmarkManager starts empty" $ do
+    bm <- liftIO $ newBookmarkManager []
+    bms <- liftIO $ getBookmarks bm
+    bms `shouldBe` []
+
+  it "new BookmarkManager with initial bookmarks" $ do
+    bm <- liftIO $ newBookmarkManager ["bm1", "bm2"]
+    bms <- liftIO $ getBookmarks bm
+    bms `shouldBe` ["bm1", "bm2"]
+
+  it "updateBookmark replaces bookmarks with single new one" $ do
+    bm <- liftIO $ newBookmarkManager ["old1", "old2"]
+    liftIO $ updateBookmark bm "new1"
+    bms <- liftIO $ getBookmarks bm
+    bms `shouldBe` ["new1"]
+
+  it "updateBookmark on empty manager adds bookmark" $ do
+    bm <- liftIO $ newBookmarkManager []
+    liftIO $ updateBookmark bm "bm1"
+    bms <- liftIO $ getBookmarks bm
+    bms `shouldBe` ["bm1"]
+
+  it "successive updateBookmark calls keep only the latest" $ do
+    bm <- liftIO $ newBookmarkManager []
+    liftIO $ updateBookmark bm "bm1"
+    liftIO $ updateBookmark bm "bm2"
+    bms <- liftIO $ getBookmarks bm
+    bms `shouldBe` ["bm2"]
+
+  it "extractBookmark extracts bookmark from metadata" $ do
+    let meta = H.fromList [("bookmark", PsString "FB:kcwQ123")]
+    extractBookmark meta `shouldBe` Just "FB:kcwQ123"
+
+  it "extractBookmark returns Nothing when no bookmark" $ do
+    let meta = H.fromList [("server", PsString "Neo4j/5.0")]
+    extractBookmark meta `shouldBe` Nothing
+
+  it "extractBookmark returns Nothing for non-string bookmark" $ do
+    let meta = H.fromList [("bookmark", PsInteger 42)]
+    extractBookmark meta `shouldBe` Nothing
+
+
+-- = Session config tests
+
+sessionConfigTests :: TopSpec
+sessionConfigTests = describe "Session config" $ do
+
+  it "defaultSessionConfig has default database" $ do
+    database defaultSessionConfig `shouldBe` Nothing
+
+  it "defaultSessionConfig has WriteAccess mode" $ do
+    accessMode defaultSessionConfig `shouldBe` WriteAccess
+
+  it "defaultSessionConfig has no initial bookmarks" $ do
+    sessionBookmarks defaultSessionConfig `shouldBe` []
+
+
 -- = Main
 
 main :: IO ()
@@ -641,3 +705,5 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   routingTableTests
   parseAddressTests
   routingPoolConfigTests
+  bookmarkTests
+  sessionConfigTests

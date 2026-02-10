@@ -17,6 +17,7 @@ module Database.Bolty.Message.Response
   , SuccessCommit(..)
   , RoutingTable(..)
   , parseRoutingTable
+  , extractBookmark
   ) where
 
 import           Data.Int                      (Int64)
@@ -247,3 +248,11 @@ classifyServer acc _ = acc
 extractText :: Ps -> Maybe T.Text
 extractText (PsString t) = Just t
 extractText _            = Nothing
+
+
+-- | Extract the bookmark from a SUCCESS response metadata (e.g. from COMMIT).
+-- Returns 'Nothing' if the @bookmark@ key is absent or not a text value.
+extractBookmark :: H.HashMap T.Text Ps -> Maybe T.Text
+extractBookmark meta = case H.lookup "bookmark" meta of
+  Just (PsString t) -> Just t
+  _                 -> Nothing

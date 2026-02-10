@@ -67,6 +67,16 @@ module Database.Bolty
   , withRoutingConnection
   , withRoutingTransaction
   , getRoutingTable
+    -- * Sessions
+  , Session
+  , SessionConfig(..)
+  , defaultSessionConfig
+  , BookmarkManager
+  , createSession
+  , createRoutingSession
+  , readTransaction
+  , writeTransaction
+  , getLastBookmarks
     -- * PackStream re-exports
   , Ps(..)
   ) where
@@ -84,6 +94,9 @@ import           Database.Bolty.Routing (AccessMode(..), RoutingPool, RoutingPoo
                                         defaultRoutingPoolConfig, createRoutingPool,
                                         destroyRoutingPool, withRoutingConnection,
                                         withRoutingTransaction, getRoutingTable)
+import           Database.Bolty.Session (Session, SessionConfig(..), defaultSessionConfig,
+                                        BookmarkManager, createSession, createRoutingSession,
+                                        readTransaction, writeTransaction, getLastBookmarks)
 import           Database.Bolty.Value.Type          (Bolt(..), asNull, asBool, asInt, asFloat
                                                     , asBytes, asText, asList, asDict
                                                     , asNode, asRelationship, asPath)

@@ -11,7 +11,7 @@ module Database.Bolty.Routing
     -- * Access mode
   , AccessMode(..)
     -- * Routing pool
-  , RoutingPool
+  , RoutingPool(..)
   , RoutingPoolConfig(..)
   , defaultRoutingPoolConfig
   , createRoutingPool

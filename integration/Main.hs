@@ -544,6 +544,171 @@ authSchemeTests = do
 
 
 -- ================================================================
+-- Session test suite — managed transactions with bookmarks
+-- ================================================================
+
+sessionTestSuite :: String -> IO Config -> TopSpec
+sessionTestSuite label mkConfig = do
+  let getConf = mkGetConfig mkConfig
+
+  describe (label ++ " - Sessions") $ do
+
+    it "writeTransaction commits and returns result" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      session <- liftIO $ createSession pool defaultSessionConfig
+      result <- liftIO $ writeTransaction session $ do
+        query "CREATE (n:TestSessionWrite {value: 1}) RETURN n.value AS v"
+      V.length result `shouldBe` 1
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      -- cleanup
+      liftIO $ withConnection pool $ \p -> run p $
+        query "MATCH (n:TestSessionWrite) DELETE n" >> pure ()
+      liftIO $ destroyPool pool
+
+    it "readTransaction executes read query" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      session <- liftIO $ createSession pool defaultSessionConfig
+      result <- liftIO $ readTransaction session $ do
+        query "RETURN 42 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+      liftIO $ destroyPool pool
+
+    it "writeTransaction rolls back on error" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      session <- liftIO $ createSession pool defaultSessionConfig
+      -- First create a node to verify rollback later
+      liftIO $ withConnection pool $ \p -> run p $
+        query "CREATE (n:TestSessionRB {value: 1})" >> pure ()
+      -- Transaction that should fail and rollback
+      result :: Either SomeException () <- liftIO $ try $
+        writeTransaction session $ do
+          query "MATCH (n:TestSessionRB) DELETE n"
+          query "THIS IS NOT VALID CYPHER"
+          pure ()
+      case result of
+        Left _  -> pure ()
+        Right _ -> expectationFailure "Expected transaction to fail"
+      -- Node should still exist (rollback)
+      count <- liftIO $ withConnection pool $ \p -> run p $
+        query "MATCH (n:TestSessionRB) RETURN count(n) AS c"
+      case asInt (V.head $ V.head count) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected count 1"
+      liftIO $ withConnection pool $ \p -> run p $
+        query "MATCH (n:TestSessionRB) DELETE n" >> pure ()
+      liftIO $ destroyPool pool
+
+    it "writeTransaction produces a bookmark" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      session <- liftIO $ createSession pool defaultSessionConfig
+      -- Before any transaction, bookmarks should be empty
+      bms0 <- liftIO $ getLastBookmarks session
+      bms0 `shouldBe` []
+      -- After a write transaction, there should be a bookmark
+      liftIO $ writeTransaction session $ do
+        query "CREATE (n:TestSessionBM {value: 1})" >> pure ()
+      bms1 <- liftIO $ getLastBookmarks session
+      length bms1 `shouldBe` 1
+      -- Cleanup
+      liftIO $ withConnection pool $ \p -> run p $
+        query "MATCH (n:TestSessionBM) DELETE n" >> pure ()
+      liftIO $ destroyPool pool
+
+    it "bookmarks update after each transaction" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      session <- liftIO $ createSession pool defaultSessionConfig
+      -- First transaction
+      liftIO $ writeTransaction session $ do
+        query "CREATE (n:TestSessionBM2 {value: 1})" >> pure ()
+      bms1 <- liftIO $ getLastBookmarks session
+      length bms1 `shouldBe` 1
+      -- Second transaction
+      liftIO $ writeTransaction session $ do
+        query "CREATE (n:TestSessionBM2 {value: 2})" >> pure ()
+      bms2 <- liftIO $ getLastBookmarks session
+      length bms2 `shouldBe` 1
+      -- Bookmark should have changed
+      (bms1 /= bms2) `shouldBe` True
+      -- Cleanup
+      liftIO $ withConnection pool $ \p -> run p $
+        query "MATCH (n:TestSessionBM2) DELETE n" >> pure ()
+      liftIO $ destroyPool pool
+
+    it "initial bookmarks are passed to first transaction" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      -- First session: create data and get bookmark
+      session1 <- liftIO $ createSession pool defaultSessionConfig
+      liftIO $ writeTransaction session1 $ do
+        query "CREATE (n:TestSessionCross {value: 99})" >> pure ()
+      bms <- liftIO $ getLastBookmarks session1
+      -- Second session: use bookmark from first session
+      let cfg2 = defaultSessionConfig { sessionBookmarks = bms }
+      session2 <- liftIO $ createSession pool cfg2
+      result <- liftIO $ readTransaction session2 $ do
+        query "MATCH (n:TestSessionCross) RETURN n.value AS v"
+      V.length result `shouldBe` 1
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 99
+        Nothing -> expectationFailure "Expected 99"
+      -- Cleanup
+      liftIO $ withConnection pool $ \p -> run p $
+        query "MATCH (n:TestSessionCross) DELETE n" >> pure ()
+      liftIO $ destroyPool pool
+
+
+-- ================================================================
+-- Routing session tests
+-- ================================================================
+
+routingSessionTests :: TopSpec
+routingSessionTests = do
+  let getRoutingConf = mkGetConfig (do cfg <- neo4j5Config; pure cfg { routing = Routing })
+
+  describe "Routing sessions" $ do
+
+    it "createRoutingSession + writeTransaction works" $ do
+      cfg <- liftIO getRoutingConf
+      rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
+      session <- liftIO $ createRoutingSession rp defaultSessionConfig
+      liftIO $ writeTransaction session $ do
+        query "CREATE (n:TestRoutingSession {value: 1})" >> pure ()
+      result <- liftIO $ readTransaction session $ do
+        query "MATCH (n:TestRoutingSession) RETURN n.value AS v"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      -- Cleanup
+      liftIO $ withRoutingConnection rp WriteAccess $ \p -> run p $
+        query "MATCH (n:TestRoutingSession) DELETE n" >> pure ()
+      liftIO $ destroyRoutingPool rp
+
+    it "routing session produces bookmarks" $ do
+      cfg <- liftIO getRoutingConf
+      rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
+      session <- liftIO $ createRoutingSession rp defaultSessionConfig
+      bms0 <- liftIO $ getLastBookmarks session
+      bms0 `shouldBe` []
+      liftIO $ writeTransaction session $ do
+        query "CREATE (n:TestRoutingSessBM {value: 1})" >> pure ()
+      bms1 <- liftIO $ getLastBookmarks session
+      length bms1 `shouldBe` 1
+      -- Cleanup
+      liftIO $ withRoutingConnection rp WriteAccess $ \p -> run p $
+        query "MATCH (n:TestRoutingSessBM) DELETE n" >> pure ()
+      liftIO $ destroyRoutingPool rp
+
+
+-- ================================================================
 -- Routing edge case tests (shared, uses Neo4j 5 config)
 -- ================================================================
 
@@ -609,6 +774,12 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   routingTestSuite "Neo4j 5" neo4j5Config
   -- Routing tests against Neo4j 4.4
   routingTestSuite "Neo4j 4.4" neo4j44Config
+  -- Session tests against Neo4j 5
+  sessionTestSuite "Neo4j 5" neo4j5Config
+  -- Session tests against Neo4j 4.4
+  sessionTestSuite "Neo4j 4.4" neo4j44Config
+  -- Routing session tests (Neo4j 5 only - requires routing pool)
+  routingSessionTests
   -- Auth scheme tests (Neo4j 5 + no-auth server)
   authSchemeTests
   -- Routing edge cases

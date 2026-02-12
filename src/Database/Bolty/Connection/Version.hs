@@ -9,7 +9,7 @@ module Database.Bolty.Connection.Version
   ) where
 
 import           Data.Bits           (shiftL, (.|.))
-import           Data.List           (sort)
+import           Data.List           (foldl', sort)
 import           Data.Maybe          (catMaybes)
 import           Data.Word           (Word8, Word32)
 import qualified Data.ByteString     as BS

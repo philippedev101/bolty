@@ -50,6 +50,8 @@ module Database.Bolty
   , queryP
   , query'
   , queryP'
+  , queryWithFields
+  , queryPWithFields
     -- * Transactions
   , withTransaction
   , withRetryTransaction
@@ -228,6 +230,16 @@ query' = queryIO'
 -- | Run a Cypher query with parameters and return the full response (records + metadata).
 queryP' :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO SuccessPull
 queryP' = queryPIO'
+
+
+-- | Run a Cypher query and return field names along with records.
+queryWithFields :: HasCallStack => Connection -> Text -> IO (V.Vector Text, V.Vector Record)
+queryWithFields = queryWithFieldsIO
+
+
+-- | Run a parameterized Cypher query and return field names along with records.
+queryPWithFields :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO (V.Vector Text, V.Vector Record)
+queryPWithFields = queryPWithFieldsIO
 
 
 -- | Run an action inside an explicit transaction. Automatically commits on success

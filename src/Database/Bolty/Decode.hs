@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Type-safe decoding of query result records.
@@ -21,6 +22,16 @@ module Database.Bolty.Decode
   , RowDecoder(..)
     -- * Primitive decoders
   , bool, int, int64, float, text, bytes, nullable, list, dict
+    -- * UUID decoder
+  , uuid
+    -- * Time decoders
+  , utcTime, day, timeOfDay
+    -- * Aeson decoder
+  , aesonValue
+    -- * Node property decoders
+  , nodeProperty, nodePropertyOptional, nodeLabels, nodeProperties
+    -- * PackStream interop
+  , psDecode
     -- * Graph type decoders
   , node, relationship, path
     -- * Record-level decoders
@@ -31,12 +42,25 @@ module Database.Bolty.Decode
 
 import           Control.Exception       (Exception)
 import           Data.Int                (Int64)
+import qualified Data.Aeson              as Aeson
+import qualified Data.Aeson.Key          as Key
+import qualified Data.Aeson.KeyMap       as Aeson
 import qualified Data.ByteString         as BS
 import qualified Data.HashMap.Lazy       as H
 import qualified Data.Text               as T
+import qualified Data.UUID.Types         as UUID
 import qualified Data.Vector             as V
+import           Data.Scientific         (fromFloatDigits)
+import           Data.Time.Calendar.OrdinalDate (Day)
+import           Data.Time.Clock         (UTCTime)
+import           Data.Time.Clock.POSIX   (posixSecondsToUTCTime)
+import           Data.Time.Format.ISO8601 (iso8601ParseM)
+import           Data.Time.LocalTime     (TimeOfDay)
+import           GHC.Float               (int2Double)
 
 import           Data.PackStream.Integer (PSInteger, fromPSInteger)
+import           Data.PackStream.Ps      (Ps(..), PackStream(..))
+import           Data.PackStream.Result  (Result(..))
 import           Database.Bolty.Value.Type
 import           Database.Bolty.Record   (Record)
 
@@ -148,6 +172,112 @@ dict :: Decode (H.HashMap T.Text Bolt)
 dict = fromExtractor "Dictionary" asDict
 
 
+-- * UUID decoder
+
+-- | Decode a UUID from a 'BoltString'.
+uuid :: Decode UUID.UUID
+uuid = Decode $ \b -> case b of
+  BoltString t -> case UUID.fromText t of
+    Just u  -> Right u
+    Nothing -> Left $ TypeMismatch "UUID" ("String (invalid UUID: " <> t <> ")")
+  _ -> Left $ TypeMismatch "UUID (String)" (boltTypeName b)
+
+
+-- * Time decoders
+
+-- | Decode a 'UTCTime' from a 'BoltString' (ISO 8601) or 'BoltDateTime'.
+utcTime :: Decode UTCTime
+utcTime = Decode $ \b -> case b of
+  BoltString t -> case iso8601ParseM (T.unpack t) of
+    Just u  -> Right u
+    Nothing -> Left $ TypeMismatch "UTCTime" ("String (invalid ISO8601: " <> t <> ")")
+  BoltDateTime dt ->
+    Right $ posixSecondsToUTCTime $ fromIntegral dt.seconds
+  BoltDateTimeZoneId dt ->
+    Right $ posixSecondsToUTCTime $ fromIntegral dt.seconds
+  BoltLocalDateTime dt ->
+    Right $ posixSecondsToUTCTime $ fromIntegral dt.seconds
+  _ -> Left $ TypeMismatch "UTCTime (String/DateTime)" (boltTypeName b)
+
+-- | Decode a 'Day' from a 'BoltString' (ISO 8601).
+day :: Decode Day
+day = Decode $ \b -> case b of
+  BoltString t -> case iso8601ParseM (T.unpack t) of
+    Just d  -> Right d
+    Nothing -> Left $ TypeMismatch "Day" ("String (invalid ISO8601: " <> t <> ")")
+  _ -> Left $ TypeMismatch "Day (String)" (boltTypeName b)
+
+-- | Decode a 'TimeOfDay' from a 'BoltString' (ISO 8601).
+timeOfDay :: Decode TimeOfDay
+timeOfDay = Decode $ \b -> case b of
+  BoltString t -> case iso8601ParseM (T.unpack t) of
+    Just v  -> Right v
+    Nothing -> Left $ TypeMismatch "TimeOfDay" ("String (invalid ISO8601: " <> t <> ")")
+  _ -> Left $ TypeMismatch "TimeOfDay (String)" (boltTypeName b)
+
+
+-- * Aeson decoder
+
+-- | Decode any Bolt value to an 'Aeson.Value'.
+aesonValue :: Decode Aeson.Value
+aesonValue = Decode boltToAeson
+  where
+    boltToAeson :: Bolt -> Either DecodeError Aeson.Value
+    boltToAeson BoltNull = Right Aeson.Null
+    boltToAeson (BoltBoolean b) = Right $ Aeson.Bool b
+    boltToAeson (BoltInteger n) = case fromPSInteger n :: Maybe Int of
+      Just i  -> Right $ Aeson.Number $ fromFloatDigits $ int2Double i
+      Nothing -> Left $ TypeMismatch "Aeson.Value" "Integer (out of range)"
+    boltToAeson (BoltFloat d) = Right $ Aeson.Number $ fromFloatDigits d
+    boltToAeson (BoltString t) = Right $ Aeson.String t
+    boltToAeson (BoltList v) = Aeson.Array <$> traverse boltToAeson v
+    boltToAeson (BoltDictionary m) = do
+      pairs <- traverse boltToAeson m
+      Right $ Aeson.Object $ Aeson.fromList $ map (\(k, v) -> (Key.fromText k, v)) $ H.toList pairs
+    boltToAeson other = Left $ TypeMismatch "Aeson.Value" (boltTypeName other)
+
+
+-- * Node property decoders
+
+-- | Extract a property from a 'BoltNode' by key and decode it.
+nodeProperty :: T.Text -> Decode a -> Decode a
+nodeProperty key (Decode f) = Decode $ \b -> case b of
+  BoltNode n -> case H.lookup key n.properties of
+    Just ps -> f (psToBolt ps)
+    Nothing -> Left $ MissingField key
+  _ -> Left $ TypeMismatch "Node" (boltTypeName b)
+
+-- | Extract a property from a 'BoltNode' by key, returning 'Nothing' if the key is missing.
+nodePropertyOptional :: T.Text -> Decode a -> Decode (Maybe a)
+nodePropertyOptional key (Decode f) = Decode $ \b -> case b of
+  BoltNode n -> case H.lookup key n.properties of
+    Just ps -> Just <$> f (psToBolt ps)
+    Nothing -> Right Nothing
+  _ -> Left $ TypeMismatch "Node" (boltTypeName b)
+
+-- | Extract labels from a 'BoltNode'.
+nodeLabels :: Decode (V.Vector T.Text)
+nodeLabels = Decode $ \b -> case b of
+  BoltNode n -> Right n.labels
+  _ -> Left $ TypeMismatch "Node" (boltTypeName b)
+
+-- | Extract the raw properties HashMap from a 'BoltNode'.
+nodeProperties :: Decode (H.HashMap T.Text Ps)
+nodeProperties = Decode $ \b -> case b of
+  BoltNode n -> Right n.properties
+  _ -> Left $ TypeMismatch "Node" (boltTypeName b)
+
+
+-- * PackStream interop
+
+-- | Decode via the PackStream 'fromPs' roundtrip through a node property's Ps value.
+-- Useful for types that already have PackStream instances.
+psDecode :: PackStream a => Decode a
+psDecode = Decode $ \b -> case fromPs (boltToPs b) of
+  Success v -> Right v
+  Error e   -> Left $ TypeMismatch "PackStream" e
+
+
 -- * Graph type decoders
 
 -- | Decode a 'BoltNode'.
@@ -203,3 +333,31 @@ decodeRow (RowDecoder f) = f
 -- | Decode all records in a result set. Fails on the first 'DecodeError'.
 decodeRows :: RowDecoder a -> V.Vector T.Text -> V.Vector Record -> Either DecodeError (V.Vector a)
 decodeRows decoder cols = traverse (decodeRow decoder cols)
+
+
+-- * Internal helpers
+
+-- | Convert a Ps value to a Bolt value.
+psToBolt :: Ps -> Bolt
+psToBolt PsNull           = BoltNull
+psToBolt (PsBoolean b)    = BoltBoolean b
+psToBolt (PsInteger n)    = BoltInteger n
+psToBolt (PsFloat d)      = BoltFloat d
+psToBolt (PsString t)     = BoltString t
+psToBolt (PsBytes b)      = BoltBytes b
+psToBolt (PsList v)       = BoltList $ V.map psToBolt v
+psToBolt (PsDictionary m) = BoltDictionary $ H.map psToBolt m
+psToBolt (PsStructure _ _) = BoltNull  -- structures can't be generically converted
+
+-- | Convert a Bolt value to a Ps value.
+boltToPs :: Bolt -> Ps
+boltToPs BoltNull           = PsNull
+boltToPs (BoltBoolean b)    = PsBoolean b
+boltToPs (BoltInteger n)    = PsInteger n
+boltToPs (BoltFloat d)      = PsFloat d
+boltToPs (BoltString t)     = PsString t
+boltToPs (BoltBytes b)      = PsBytes b
+boltToPs (BoltList v)       = PsList $ V.map boltToPs v
+boltToPs (BoltDictionary m) = PsDictionary $ H.map boltToPs m
+boltToPs (BoltNode n)       = PsDictionary $ H.map boltToPs $ H.map psToBolt n.properties
+boltToPs _                  = PsNull

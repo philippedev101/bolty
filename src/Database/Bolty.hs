@@ -122,6 +122,11 @@ module Database.Bolty
   , Database.Bolty.Decode.text
   , Database.Bolty.Decode.bytes
   , nullable, list, dict
+  , Database.Bolty.Decode.uuid
+  , utcTime, day, timeOfDay
+  , aesonValue
+  , nodeProperty, nodePropertyOptional, Database.Bolty.Decode.nodeLabels, Database.Bolty.Decode.nodeProperties
+  , psDecode
   , Database.Bolty.Decode.node
   , Database.Bolty.Decode.relationship
   , Database.Bolty.Decode.path

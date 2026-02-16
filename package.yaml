@@ -57,8 +57,12 @@ ghc-options:
 library:
   source-dirs: src
   dependencies:
+    - aeson
     - packstream
     - resource-pool
+    - scientific
+    - time
+    - uuid-types
     - vector
     - unordered-containers
 

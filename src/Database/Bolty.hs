@@ -16,8 +16,8 @@
 -- main = do
 --   cfg  <- Bolt.'validateConfig' def{ Bolt.'scheme' = Bolt.'Basic' \"neo4j\" \"password\" }
 --   conn <- Bolt.'connect' cfg
---   rows <- Bolt.'queryAs' (Bolt.'field' \"n\" Bolt.'node') conn \"MATCH (n) RETURN n LIMIT 10\"
---   print rows
+--   rows <- Bolt.'queryDecode' (Bolt.'field' \"n\" Bolt.'node') conn \"MATCH (n) RETURN n LIMIT 10\" mempty
+--   print rows  -- Either DecodeError (Vector Node)
 --   Bolt.'close' conn
 -- @
 module Database.Bolty
@@ -124,23 +124,19 @@ module Database.Bolty
   , Database.Bolty.Decode.path
   , column, field
   , decodeRow, decodeRows
-  , queryAs, queryPAs
-  , queryDecode, queryPDecode
+  , queryDecode
     -- * Result sets
   , ResultSet(..)
   , QueryResult(..)
   , queryResult
-  , queryPResult
   , queryMeta
-  , queryPMeta
   , decodeResultSet
   , groupByField
     -- * PackStream re-exports
   , Ps(..)
   ) where
 
-import           Database.Bolty.Connection          (queryWithFieldsIO, queryPWithFieldsIO,
-                                                    queryPMetaIO)
+import           Database.Bolty.Connection          (queryPWithFieldsIO, queryPMetaIO)
 import           Database.Bolty.Logging            (QueryLog(..))
 import           Database.Bolty.Notification      (Notification(..), Severity(..), Position(..))
 import           Database.Bolty.Stats             (QueryStats(..))
@@ -221,27 +217,17 @@ sendTelemetry = P.sendTelemetry
 
 -- | Run a Cypher query and return a 'ResultSet' (field names + records).
 -- Use 'decodeResultSet' or 'groupByField' for multi-pass decoding.
-queryResult :: HasCallStack => Connection -> Text -> IO ResultSet
-queryResult conn cypher = do
-  (fs, rs) <- queryWithFieldsIO conn cypher
-  pure $ ResultSet fs rs
-
-
--- | Run a parameterized Cypher query and return a 'ResultSet'.
-queryPResult :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO ResultSet
-queryPResult conn cypher params = do
+-- Pass 'mempty' for no parameters.
+queryResult :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO ResultSet
+queryResult conn cypher params = do
   (fs, rs) <- queryPWithFieldsIO conn cypher params
   pure $ ResultSet fs rs
 
 
 -- | Run a Cypher query and return a 'QueryResult' (field names, records, and metadata).
-queryMeta :: HasCallStack => Connection -> Text -> IO QueryResult
-queryMeta conn cypher = queryPMeta conn cypher H.empty
-
-
--- | Run a parameterized Cypher query and return a 'QueryResult'.
-queryPMeta :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO QueryResult
-queryPMeta conn cypher params = do
+-- Pass 'mempty' for no parameters.
+queryMeta :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO QueryResult
+queryMeta conn cypher params = do
   (fs, rs, pi) <- queryPMetaIO conn cypher params
   pure $ QueryResult (ResultSet fs rs) pi
 
@@ -284,35 +270,9 @@ withTransaction' pool@BoltPool{bpRetryConfig} action =
     withRetryTransaction bpRetryConfig conn action
 
 
--- | Run a Cypher query and decode each record using a 'RowDecoder'.
--- Throws 'DecodeError' on decode failure.
-queryAs :: HasCallStack => RowDecoder a -> Connection -> Text -> IO (V.Vector a)
-queryAs decoder conn cypher = do
-  (cols, recs) <- queryWithFieldsIO conn cypher
-  case decodeRows decoder cols recs of
-    Right v  -> pure v
-    Left err -> throwIO err
-
-
--- | Run a parameterized Cypher query and decode each record using a 'RowDecoder'.
--- Throws 'DecodeError' on decode failure.
-queryPAs :: HasCallStack => RowDecoder a -> Connection -> Text -> H.HashMap Text Ps -> IO (V.Vector a)
-queryPAs decoder conn cypher params = do
-  (cols, recs) <- queryPWithFieldsIO conn cypher params
-  case decodeRows decoder cols recs of
-    Right v  -> pure v
-    Left err -> throwIO err
-
-
--- | Run a Cypher query and decode, returning 'Either' for local error handling.
-queryDecode :: HasCallStack => RowDecoder a -> Connection -> Text -> IO (Either DecodeError (V.Vector a))
-queryDecode decoder conn cypher = do
-  (cols, recs) <- queryWithFieldsIO conn cypher
-  pure $ decodeRows decoder cols recs
-
-
--- | Run a parameterized Cypher query and decode, returning 'Either' for local error handling.
-queryPDecode :: HasCallStack => RowDecoder a -> Connection -> Text -> H.HashMap Text Ps -> IO (Either DecodeError (V.Vector a))
-queryPDecode decoder conn cypher params = do
+-- | Run a Cypher query, decode each record using a 'RowDecoder', and return
+-- the decoded rows or a 'DecodeError'. Pass 'mempty' for no parameters.
+queryDecode :: HasCallStack => RowDecoder a -> Connection -> Text -> H.HashMap Text Ps -> IO (Either DecodeError (V.Vector a))
+queryDecode decoder conn cypher params = do
   (cols, recs) <- queryPWithFieldsIO conn cypher params
   pure $ decodeRows decoder cols recs

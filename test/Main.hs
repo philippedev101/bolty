@@ -21,6 +21,8 @@ import           Data.PackStream.Integer           (toPSInteger)
 import qualified Data.PackStream.Result            as R
 import           Database.Bolty hiding             (Error)
 import           Database.Bolty.Decode            (DecodeError(..))
+import           Database.Bolty.Record            (lookupField)
+import qualified Database.Bolty.ResultSet        as RS
 import           Database.Bolty.Logging           (QueryLog(..))
 import           Database.Bolty.Notification     (Notification(..), Severity(..), Position(..), parseNotifications)
 import           Database.Bolty.Stats           (QueryStats(..), parseStats)
@@ -1295,6 +1297,153 @@ patchBoltTests = describe "patch_bolt in HELLO" $ do
       _ -> expectationFailure "expected structure"
 
 
+-- = ResultSet tests
+
+resultSetTests :: TopSpec
+resultSetTests = describe "ResultSet" $ do
+  let cols = V.fromList ["name", "age"]
+  let mkRecord n a = V.fromList [BoltString n, BoltInteger a]
+  let rs = ResultSet cols $ V.fromList
+        [ mkRecord "Alice" 30
+        , mkRecord "Bob" 25
+        , mkRecord "Carol" 35
+        ]
+
+  describe "decodeResultSet" $ do
+    it "decodes 2-column, 3-row result" $ do
+      let decoder = (,) <$> field "name" Database.Bolty.text <*> field "age" int64
+      decodeResultSet decoder rs `shouldBe`
+        Right (V.fromList [("Alice", 30), ("Bob", 25), ("Carol", 35)])
+
+    it "returns empty vector for empty result set" $ do
+      let emptyRs = ResultSet cols V.empty
+      decodeResultSet (field "name" Database.Bolty.text) emptyRs `shouldBe` Right V.empty
+
+    it "returns MissingField for absent column" $ do
+      decodeResultSet (field "email" Database.Bolty.text) rs `shouldBe` Left (MissingField "email")
+
+    it "returns TypeMismatch for wrong type" $ do
+      case decodeResultSet (field "name" int64) rs of
+        Left (TypeMismatch _ _) -> pure ()
+        other -> expectationFailure $ "Expected TypeMismatch, got: " <> show other
+
+  describe "groupByField" $ do
+    let groupCols = V.fromList ["parent", "child"]
+    let mkGroupRec p c = V.fromList [p, c]
+
+    it "groups 4 rows into 2 groups of 2" $ do
+      let groupRs = ResultSet groupCols $ V.fromList
+            [ mkGroupRec (BoltString "A") (BoltString "c1")
+            , mkGroupRec (BoltString "A") (BoltString "c2")
+            , mkGroupRec (BoltString "B") (BoltString "c3")
+            , mkGroupRec (BoltString "B") (BoltString "c4")
+            ]
+      case groupByField (field "parent" (nullable Database.Bolty.text)) groupRs of
+        Right groups -> do
+          V.length groups `shouldBe` 2
+          fst (groups V.! 0) `shouldBe` "A"
+          V.length (RS.records (snd (groups V.! 0))) `shouldBe` 2
+          fst (groups V.! 1) `shouldBe` "B"
+          V.length (RS.records (snd (groups V.! 1))) `shouldBe` 2
+        Left e -> expectationFailure $ "Expected success, got: " <> show e
+
+    it "skips NULL keys (does not break consecutive run)" $ do
+      let groupRs = ResultSet groupCols $ V.fromList
+            [ mkGroupRec (BoltString "A") (BoltString "c1")
+            , mkGroupRec BoltNull (BoltString "c2")
+            , mkGroupRec (BoltString "A") (BoltString "c3")
+            ]
+      case groupByField (field "parent" (nullable Database.Bolty.text)) groupRs of
+        Right groups -> do
+          -- NULL rows are simply dropped; "A" remains current group
+          V.length groups `shouldBe` 1
+          fst (groups V.! 0) `shouldBe` "A"
+          V.length (RS.records (snd (groups V.! 0))) `shouldBe` 2
+        Left e -> expectationFailure $ "Expected success, got: " <> show e
+
+    it "NULL between different keys does not merge them" $ do
+      let groupRs = ResultSet groupCols $ V.fromList
+            [ mkGroupRec (BoltString "A") (BoltString "c1")
+            , mkGroupRec BoltNull (BoltString "c2")
+            , mkGroupRec (BoltString "B") (BoltString "c3")
+            ]
+      case groupByField (field "parent" (nullable Database.Bolty.text)) groupRs of
+        Right groups -> do
+          V.length groups `shouldBe` 2
+          fst (groups V.! 0) `shouldBe` "A"
+          fst (groups V.! 1) `shouldBe` "B"
+        Left e -> expectationFailure $ "Expected success, got: " <> show e
+
+    it "consecutive grouping: [A, A, B, A] produces 3 groups" $ do
+      let groupRs = ResultSet groupCols $ V.fromList
+            [ mkGroupRec (BoltString "A") (BoltString "c1")
+            , mkGroupRec (BoltString "A") (BoltString "c2")
+            , mkGroupRec (BoltString "B") (BoltString "c3")
+            , mkGroupRec (BoltString "A") (BoltString "c4")
+            ]
+      case groupByField (field "parent" (nullable Database.Bolty.text)) groupRs of
+        Right groups -> do
+          V.length groups `shouldBe` 3
+          fst (groups V.! 0) `shouldBe` "A"
+          fst (groups V.! 1) `shouldBe` "B"
+          fst (groups V.! 2) `shouldBe` "A"
+        Left e -> expectationFailure $ "Expected success, got: " <> show e
+
+    it "returns empty vector for empty result set" $ do
+      let emptyRs = ResultSet groupCols V.empty
+      groupByField (field "parent" (nullable Database.Bolty.text)) emptyRs `shouldBe` Right V.empty
+
+    it "returns empty vector when all keys are NULL" $ do
+      let groupRs = ResultSet groupCols $ V.fromList
+            [ mkGroupRec BoltNull (BoltString "c1")
+            , mkGroupRec BoltNull (BoltString "c2")
+            ]
+      groupByField (field "parent" (nullable Database.Bolty.text)) groupRs `shouldBe` Right V.empty
+
+    it "single record produces one group" $ do
+      let groupRs = ResultSet groupCols $ V.fromList
+            [ mkGroupRec (BoltString "A") (BoltString "c1") ]
+      case groupByField (field "parent" (nullable Database.Bolty.text)) groupRs of
+        Right groups -> do
+          V.length groups `shouldBe` 1
+          fst (groups V.! 0) `shouldBe` "A"
+        Left e -> expectationFailure $ "Expected success, got: " <> show e
+
+    it "propagates decode error" $ do
+      case groupByField (field "missing" (nullable Database.Bolty.text)) rs of
+        Left (MissingField "missing") -> pure ()
+        other -> expectationFailure $ "Expected MissingField, got: " <> show other
+
+    it "preserves field names in sub-ResultSets" $ do
+      let groupRs = ResultSet groupCols $ V.fromList
+            [ mkGroupRec (BoltString "A") (BoltString "c1")
+            , mkGroupRec (BoltString "A") (BoltString "c2")
+            ]
+      case groupByField (field "parent" (nullable Database.Bolty.text)) groupRs of
+        Right groups -> do
+          V.length groups `shouldBe` 1
+          RS.fields (snd (groups V.! 0)) `shouldBe` groupCols
+        Left e -> expectationFailure $ "Expected success, got: " <> show e
+
+    it "full pipeline: group then decode within groups" $ do
+      let groupRs = ResultSet groupCols $ V.fromList
+            [ mkGroupRec (BoltString "A") (BoltString "c1")
+            , mkGroupRec (BoltString "A") (BoltString "c2")
+            , mkGroupRec (BoltString "B") (BoltString "c3")
+            ]
+      case groupByField (field "parent" (nullable Database.Bolty.text)) groupRs of
+        Right groups -> do
+          V.length groups `shouldBe` 2
+          let childDecoder = field "child" Database.Bolty.text
+          case decodeResultSet childDecoder (snd (groups V.! 0)) of
+            Right children -> children `shouldBe` V.fromList ["c1", "c2"]
+            Left e -> expectationFailure $ "Decode failed: " <> show e
+          case decodeResultSet childDecoder (snd (groups V.! 1)) of
+            Right children -> children `shouldBe` V.fromList ["c3"]
+            Left e -> expectationFailure $ "Decode failed: " <> show e
+        Left e -> expectationFailure $ "Expected success, got: " <> show e
+
+
 -- = Main
 
 main :: IO ()
@@ -1328,3 +1477,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   psToBoltTests
   boltToPsRoundTripTests
   patchBoltTests
+  resultSetTests

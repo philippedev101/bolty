@@ -43,6 +43,7 @@ library
       Database.Bolty.Notification
       Database.Bolty.Pool
       Database.Bolty.Record
+      Database.Bolty.ResultSet
       Database.Bolty.Routing
       Database.Bolty.Session
       Database.Bolty.Stats

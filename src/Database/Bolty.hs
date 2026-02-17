@@ -16,7 +16,7 @@
 -- main = do
 --   cfg  <- Bolt.'validateConfig' def{ Bolt.'scheme' = Bolt.'Basic' \"neo4j\" \"password\" }
 --   conn <- Bolt.'connect' cfg
---   rows <- Bolt.'query' conn \"MATCH (n) RETURN n LIMIT 10\"
+--   rows <- Bolt.'queryAs' (Bolt.'field' \"n\" Bolt.'node') conn \"MATCH (n) RETURN n LIMIT 10\"
 --   print rows
 --   Bolt.'close' conn
 -- @
@@ -46,12 +46,8 @@ module Database.Bolty
   , TelemetryApi(..)
   , sendTelemetry
     -- * Queries
-  , query
-  , queryP
   , query'
   , queryP'
-  , queryWithFields
-  , queryPWithFields
     -- * Transactions
   , withTransaction
   , withRetryTransaction
@@ -65,7 +61,6 @@ module Database.Bolty
     -- * Types
   , Bolt(..)
   , Record
-  , lookupField
   , Error(..)
     -- * Bolt value extractors
   , asNull, asBool, asInt, asFloat, asBytes, asText
@@ -134,11 +129,17 @@ module Database.Bolty
   , decodeRow, decodeRows
   , queryAs, queryPAs
   , queryDecode, queryPDecode
+    -- * Result sets
+  , ResultSet(..)
+  , queryResult
+  , queryPResult
+  , decodeResultSet
+  , groupByField
     -- * PackStream re-exports
   , Ps(..)
   ) where
 
-import           Database.Bolty.Connection          (queryIO, queryPIO, queryIO', queryPIO',
+import           Database.Bolty.Connection          (queryIO', queryPIO',
                                                     queryWithFieldsIO, queryPWithFieldsIO)
 import           Database.Bolty.Logging            (QueryLog(..))
 import           Database.Bolty.Notification      (Notification(..), Severity(..), Position(..))
@@ -154,6 +155,7 @@ import           Database.Bolty.Message.Request     (Begin(Begin), TelemetryApi(
 import           Database.Bolty.Message.Response
 import           Database.Bolty.Pool
 import           Database.Bolty.Record
+import           Database.Bolty.ResultSet
 import           Database.Bolty.Routing (AccessMode(..), RoutingPool, RoutingPoolConfig(..),
                                         defaultRoutingPoolConfig, createRoutingPool,
                                         destroyRoutingPool, withRoutingConnection,
@@ -217,16 +219,6 @@ sendTelemetry :: (MonadIO m, HasCallStack) => Connection -> TelemetryApi -> m ()
 sendTelemetry = P.sendTelemetry
 
 
--- | Run a Cypher query and return the result records.
-query :: HasCallStack => Connection -> Text -> IO (V.Vector Record)
-query = queryIO
-
-
--- | Run a Cypher query with parameters and return the result records.
-queryP :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO (V.Vector Record)
-queryP = queryPIO
-
-
 -- | Run a Cypher query and return the full response (records + metadata).
 query' :: HasCallStack => Connection -> Text -> IO SuccessPull
 query' = queryIO'
@@ -237,14 +229,19 @@ queryP' :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO Success
 queryP' = queryPIO'
 
 
--- | Run a Cypher query and return field names along with records.
-queryWithFields :: HasCallStack => Connection -> Text -> IO (V.Vector Text, V.Vector Record)
-queryWithFields = queryWithFieldsIO
+-- | Run a Cypher query and return a 'ResultSet' (field names + records).
+-- Use 'decodeResultSet' or 'groupByField' for multi-pass decoding.
+queryResult :: HasCallStack => Connection -> Text -> IO ResultSet
+queryResult conn cypher = do
+  (fs, rs) <- queryWithFieldsIO conn cypher
+  pure $ ResultSet fs rs
 
 
--- | Run a parameterized Cypher query and return field names along with records.
-queryPWithFields :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO (V.Vector Text, V.Vector Record)
-queryPWithFields = queryPWithFieldsIO
+-- | Run a parameterized Cypher query and return a 'ResultSet'.
+queryPResult :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO ResultSet
+queryPResult conn cypher params = do
+  (fs, rs) <- queryPWithFieldsIO conn cypher params
+  pure $ ResultSet fs rs
 
 
 -- | Run an action inside an explicit transaction. Automatically commits on success

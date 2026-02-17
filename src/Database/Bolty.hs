@@ -16,7 +16,7 @@
 -- main = do
 --   cfg  <- Bolt.'validateConfig' def{ Bolt.'scheme' = Bolt.'Basic' \"neo4j\" \"password\" }
 --   conn <- Bolt.'connect' cfg
---   rows <- Bolt.'queryDecode' (Bolt.'field' \"n\" Bolt.'node') conn \"MATCH (n) RETURN n LIMIT 10\" mempty
+--   rows <- Bolt.'query' (Bolt.'field' \"n\" Bolt.'node') conn \"MATCH (n) RETURN n LIMIT 10\" mempty
 --   print rows  -- Either DecodeError (Vector Node)
 --   Bolt.'close' conn
 -- @
@@ -123,8 +123,7 @@ module Database.Bolty
   , Database.Bolty.Decode.relationship
   , Database.Bolty.Decode.path
   , column, field
-  , decodeRow, decodeRows
-  , queryDecode
+  , query
     -- * Result sets
   , ResultSet(..)
   , QueryResult(..)
@@ -272,7 +271,7 @@ withTransaction' pool@BoltPool{bpRetryConfig} action =
 
 -- | Run a Cypher query, decode each record using a 'RowDecoder', and return
 -- the decoded rows or a 'DecodeError'. Pass 'mempty' for no parameters.
-queryDecode :: HasCallStack => RowDecoder a -> Connection -> Text -> H.HashMap Text Ps -> IO (Either DecodeError (V.Vector a))
-queryDecode decoder conn cypher params = do
+query :: HasCallStack => RowDecoder a -> Connection -> Text -> H.HashMap Text Ps -> IO (Either DecodeError (V.Vector a))
+query decoder conn cypher params = do
   (cols, recs) <- queryPWithFieldsIO conn cypher params
   pure $ decodeRows decoder cols recs

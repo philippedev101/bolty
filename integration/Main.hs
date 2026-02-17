@@ -1253,39 +1253,39 @@ decodeTestSuite = do
 
   describe "Record decoding (integration)" $ do
 
-    it "queryDecode decodes RETURN 1 with column 0 int64" $ do
+    it "query decodes RETURN 1 with column 0 int64" $ do
       result <- liftIO $ wp $ \p ->
-        queryDecode (column 0 int64) p "RETURN 1 AS n" mempty
+        query (column 0 int64) p "RETURN 1 AS n" mempty
       case result of
         Right v -> do
           V.length v `shouldBe` 1
           V.head v `shouldBe` (1 :: Int64)
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
-    it "queryDecode with parameters decodes correctly" $ do
+    it "query with parameters decodes correctly" $ do
       result <- liftIO $ wp $ \p ->
-        queryDecode (column 0 int64) p "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
+        query (column 0 int64) p "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
       case result of
         Right v -> V.head v `shouldBe` (42 :: Int64)
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
-    it "queryDecode with field 'name' text" $ do
+    it "query with field 'name' text" $ do
       result <- liftIO $ wp $ \p ->
-        queryDecode (field "name" Database.Bolty.text) p "RETURN 'hello' AS name" mempty
+        query (field "name" Database.Bolty.text) p "RETURN 'hello' AS name" mempty
       case result of
         Right v -> V.head v `shouldBe` "hello"
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
-    it "queryDecode returns Left on type mismatch" $ do
+    it "query returns Left on type mismatch" $ do
       result <- liftIO $ wp $ \p ->
-        queryDecode (field "n" Database.Bolty.text) p "RETURN 1 AS n" mempty
+        query (field "n" Database.Bolty.text) p "RETURN 1 AS n" mempty
       case result of
         Left (TypeMismatch _ _) -> pure ()
         other -> expectationFailure $ "Expected Left TypeMismatch, got: " <> show other
 
-    it "queryDecode with multi-column Applicative decoder" $ do
+    it "query with multi-column Applicative decoder" $ do
       result <- liftIO $ wp $ \p ->
-        queryDecode ((,) <$> field "name" Database.Bolty.text <*> field "age" int64) p
+        query ((,) <$> field "name" Database.Bolty.text <*> field "age" int64) p
           "RETURN 'Alice' AS name, 30 AS age" mempty
       case result of
         Right v -> V.head v `shouldBe` ("Alice" :: T.Text, 30 :: Int64)

@@ -20,7 +20,7 @@ import           Data.PackStream                   (pack, unpack)
 import           Data.PackStream.Integer           (toPSInteger)
 import qualified Data.PackStream.Result            as R
 import           Database.Bolty hiding             (Error)
-import           Database.Bolty.Decode            (DecodeError(..))
+import           Database.Bolty.Decode            (DecodeError(..), decodeRow, decodeRows)
 import           Database.Bolty.Record            (lookupField)
 import qualified Database.Bolty.ResultSet        as RS
 import           Database.Bolty.Logging           (QueryLog(..))

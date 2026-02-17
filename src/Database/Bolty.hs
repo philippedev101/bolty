@@ -46,8 +46,6 @@ module Database.Bolty
   , TelemetryApi(..)
   , sendTelemetry
     -- * Queries
-  , query'
-  , queryP'
     -- * Transactions
   , withTransaction
   , withRetryTransaction
@@ -65,8 +63,7 @@ module Database.Bolty
     -- * Bolt value extractors
   , asNull, asBool, asInt, asFloat, asBytes, asText
   , asList, asDict, asNode, asRelationship, asPath
-    -- * Response types
-  , SuccessPull(..)
+    -- * Query metadata
   , PullInfos(..)
     -- * Connection pooling
   , BoltPool
@@ -131,16 +128,19 @@ module Database.Bolty
   , queryDecode, queryPDecode
     -- * Result sets
   , ResultSet(..)
+  , QueryResult(..)
   , queryResult
   , queryPResult
+  , queryMeta
+  , queryPMeta
   , decodeResultSet
   , groupByField
     -- * PackStream re-exports
   , Ps(..)
   ) where
 
-import           Database.Bolty.Connection          (queryIO', queryPIO',
-                                                    queryWithFieldsIO, queryPWithFieldsIO)
+import           Database.Bolty.Connection          (queryWithFieldsIO, queryPWithFieldsIO,
+                                                    queryPMetaIO)
 import           Database.Bolty.Logging            (QueryLog(..))
 import           Database.Bolty.Notification      (Notification(..), Severity(..), Position(..))
 import           Database.Bolty.Stats             (QueryStats(..))
@@ -219,16 +219,6 @@ sendTelemetry :: (MonadIO m, HasCallStack) => Connection -> TelemetryApi -> m ()
 sendTelemetry = P.sendTelemetry
 
 
--- | Run a Cypher query and return the full response (records + metadata).
-query' :: HasCallStack => Connection -> Text -> IO SuccessPull
-query' = queryIO'
-
-
--- | Run a Cypher query with parameters and return the full response (records + metadata).
-queryP' :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO SuccessPull
-queryP' = queryPIO'
-
-
 -- | Run a Cypher query and return a 'ResultSet' (field names + records).
 -- Use 'decodeResultSet' or 'groupByField' for multi-pass decoding.
 queryResult :: HasCallStack => Connection -> Text -> IO ResultSet
@@ -242,6 +232,18 @@ queryPResult :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO Re
 queryPResult conn cypher params = do
   (fs, rs) <- queryPWithFieldsIO conn cypher params
   pure $ ResultSet fs rs
+
+
+-- | Run a Cypher query and return a 'QueryResult' (field names, records, and metadata).
+queryMeta :: HasCallStack => Connection -> Text -> IO QueryResult
+queryMeta conn cypher = queryPMeta conn cypher H.empty
+
+
+-- | Run a parameterized Cypher query and return a 'QueryResult'.
+queryPMeta :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO QueryResult
+queryPMeta conn cypher params = do
+  (fs, rs, pi) <- queryPMetaIO conn cypher params
+  pure $ QueryResult (ResultSet fs rs) pi
 
 
 -- | Run an action inside an explicit transaction. Automatically commits on success

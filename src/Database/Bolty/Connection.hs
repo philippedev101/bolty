@@ -11,6 +11,7 @@ module Database.Bolty.Connection
   , queryPIO'
   , queryWithFieldsIO
   , queryPWithFieldsIO
+  , queryPMetaIO
   , requestResponseRunIO
   , requestResponsePullIO
   ) where
@@ -133,6 +134,15 @@ queryPWithFieldsIO conn cypher params = do
 -- | Run a query, returning column names alongside records.
 queryWithFieldsIO :: HasCallStack => Connection -> T.Text -> IO (V.Vector T.Text, V.Vector Record)
 queryWithFieldsIO conn cypher = queryPWithFieldsIO conn cypher H.empty
+
+
+-- | Run a parameterized query, returning field names, records, and metadata.
+queryPMetaIO :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record, PullInfos)
+queryPMetaIO conn cypher params = do
+  (runResp, pullResp, clientNs) <- timedQuery conn cypher params
+  fireLogger conn cypher params runResp pullResp clientNs
+  fireNotifications conn pullResp
+  pure (successFields runResp, records pullResp, infos pullResp)
 
 
 -- ---------------------------------------------------------------------------

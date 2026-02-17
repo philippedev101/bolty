@@ -27,6 +27,7 @@
 -- @
 module Database.Bolty.ResultSet
   ( ResultSet(..)
+  , QueryResult(..)
   , decodeResultSet
   , groupByField
   ) where
@@ -34,8 +35,9 @@ module Database.Bolty.ResultSet
 import qualified Data.Text   as T
 import qualified Data.Vector as V
 
-import           Database.Bolty.Decode  (DecodeError, RowDecoder, decodeRow, decodeRows)
-import           Database.Bolty.Record  (Record)
+import           Database.Bolty.Decode           (DecodeError, RowDecoder, decodeRow, decodeRows)
+import           Database.Bolty.Message.Response  (PullInfos)
+import           Database.Bolty.Record           (Record)
 
 
 -- | A query result: field (column) names paired with the result records.
@@ -45,6 +47,16 @@ data ResultSet = ResultSet
   { fields  :: !(V.Vector T.Text)
   , records :: !(V.Vector Record)
   } deriving (Show, Eq)
+
+
+-- | A query result bundling a decodable 'ResultSet' with server metadata
+-- (timing, statistics, notifications, plan/profile).
+--
+-- Returned by 'Database.Bolty.queryMeta' / 'Database.Bolty.queryPMeta'.
+data QueryResult = QueryResult
+  { resultSet :: !ResultSet
+  , pullInfos :: !PullInfos
+  }
 
 
 -- | Decode every record in a 'ResultSet' using a 'RowDecoder'.

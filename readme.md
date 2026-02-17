@@ -1,5 +1,3 @@
 # Bolty
 
-Driver for BOLT protocol version 5 used by neo4j.
-
-Code is not finished, might not even compile.
+Haskell driver for the BOLT protocol (versions 4.4–5.4) used by Neo4j.

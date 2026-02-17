@@ -132,31 +132,3 @@ test-suite bolty-test
     , vector
     , word8
   default-language: GHC2021
-
-benchmark bolty-bench
-  type: exitcode-stdio-1.0
-  main-is: Main.hs
-  other-modules:
-      Paths_bolty
-  hs-source-dirs:
-      bench
-  ghc-options: -Weverything -Werror=identities -Werror=incomplete-record-updates -Wno-all-missed-specialisations -Wno-ambiguous-fields -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-deriving-strategies -Wno-missing-import-lists -Wno-missing-kind-signatures -Wno-missing-local-signatures -Wno-missing-role-annotations -Wno-missing-safe-haskell-mode -Wno-monomorphism-restriction -Wno-name-shadowing -Wno-operator-whitespace -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-safe -Wno-simplifiable-class-constraints -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -O2
-  build-depends:
-      base
-    , base64-bytestring
-    , binary
-    , bolty
-    , bytestring
-    , criterion
-    , crypton-connection
-    , data-default
-    , extra
-    , hspec
-    , mtl
-    , persist
-    , split
-    , text
-    , text-show
-    , validation-selective
-    , word8
-  default-language: GHC2021

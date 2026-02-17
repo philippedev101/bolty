@@ -33,7 +33,8 @@ import           Database.Bolty.Message.Request    (Request(..), Hello(..), Rout
 import           Database.Bolty.Message.Response   (Response(..), RoutingTable(..), parseRoutingTable, extractBookmark)
 import           Database.Bolty.Routing            (parseAddress)
 import           Database.Bolty.Session            (newBookmarkManager, getBookmarks, updateBookmark)
-import           Database.Bolty.Value.Helpers      (supportsLogonLogoff, supportsTelemetry)
+import           Database.Bolty.Decode            (psToBolt, boltToPs)
+import           Database.Bolty.Value.Helpers      (sigLocalDateTime, supportsLogonLogoff, supportsTelemetry)
 
 
 -- = Config validation tests
@@ -282,7 +283,7 @@ packstreamRoundTripTests = describe "PackStream round-trips" $ do
 messageTests :: TopSpec
 messageTests = describe "Message serialization" $ do
   it "HELLO with None scheme produces correct structure" $ do
-    let hello = Hello (UserAgent "bolty" "2.0") None NoRouting
+    let hello = Hello (UserAgent "bolty" "2.0") None NoRouting False
     let ps = toPs (RHello hello)
     case ps of
       PsStructure 0x01 fields -> do
@@ -300,7 +301,7 @@ messageTests = describe "Message serialization" $ do
       _ -> expectationFailure "expected structure with tag 0x01"
 
   it "HELLO with Basic scheme includes principal and credentials" $ do
-    let hello = Hello (UserAgent "bolty" "2.0") (Basic "neo4j" "password") NoRouting
+    let hello = Hello (UserAgent "bolty" "2.0") (Basic "neo4j" "password") NoRouting False
     let ps = toPs (RHello hello)
     case ps of
       PsStructure 0x01 fields -> case V.head fields of
@@ -312,7 +313,7 @@ messageTests = describe "Message serialization" $ do
       _ -> expectationFailure "expected structure"
 
   it "HELLO with Routing includes routing dict" $ do
-    let hello = Hello (UserAgent "bolty" "2.0") None Routing
+    let hello = Hello (UserAgent "bolty" "2.0") None Routing False
     let ps = toPs (RHello hello)
     case ps of
       PsStructure 0x01 fields -> case V.head fields of
@@ -335,7 +336,7 @@ messageTests = describe "Message serialization" $ do
       _ -> expectationFailure "expected structure with tag 0x0F"
 
   it "HELLO round-trips through PackStream" $ do
-    let hello = Hello (UserAgent "bolty" "2.0") (Basic "neo4j" "pass") NoRouting
+    let hello = Hello (UserAgent "bolty" "2.0") (Basic "neo4j" "pass") NoRouting False
     let request = RHello hello
     let ps = toPs request
     let encoded = pack ps
@@ -1132,6 +1133,168 @@ decodeTests = describe "Record decoding" $ do
     decodeRow decoder columns record `shouldBe` Right ("Alice", 30)
 
 
+-- = sigLocalDateTime regression test
+
+sigLocalDateTimeTest :: TopSpec
+sigLocalDateTimeTest = describe "sigLocalDateTime tag" $ do
+  it "sigLocalDateTime is 0x64 (not 0x66)" $ do
+    sigLocalDateTime `shouldBe` 0x64
+
+
+-- = psToBolt / boltToPs tests
+
+psToBoltTests :: TopSpec
+psToBoltTests = describe "psToBolt" $ do
+
+  it "converts Node PsStructure to BoltNode" $ do
+    let n = Node 1 (V.singleton "Person") (H.singleton "name" (PsString "Alice")) "4:abc:1"
+    case psToBolt (toPs n) of
+      BoltNode n' -> n' `shouldBe` n
+      other       -> expectationFailure $ "Expected BoltNode, got: " <> show other
+
+  it "converts Relationship PsStructure to BoltRelationship" $ do
+    let r = Relationship 1 10 20 "KNOWS" H.empty "4:abc:1" "4:abc:10" "4:abc:20"
+    case psToBolt (toPs r) of
+      BoltRelationship r' -> r' `shouldBe` r
+      other               -> expectationFailure $ "Expected BoltRelationship, got: " <> show other
+
+  it "converts UnboundRelationship PsStructure to BoltUnboundRelationship" $ do
+    let ur = UnboundRelationship 5 "LIKES" H.empty "4:abc:5"
+    case psToBolt (toPs ur) of
+      BoltUnboundRelationship ur' -> ur' `shouldBe` ur
+      other                       -> expectationFailure $ "Expected BoltUnboundRelationship, got: " <> show other
+
+  it "converts Path PsStructure to BoltPath" $ do
+    let n1 = Node 1 (V.singleton "A") H.empty "4:abc:1"
+    let n2 = Node 2 (V.singleton "B") H.empty "4:abc:2"
+    let r1 = UnboundRelationship 10 "TO" H.empty "4:abc:10"
+    let p = Path (V.fromList [n1, n2]) (V.singleton r1) (V.fromList [1, 1])
+    case psToBolt (toPs p) of
+      BoltPath p' -> p' `shouldBe` p
+      other       -> expectationFailure $ "Expected BoltPath, got: " <> show other
+
+  it "converts Date PsStructure to BoltDate" $ do
+    let d = Date 19738
+    case psToBolt (toPs d) of
+      BoltDate d' -> d' `shouldBe` d
+      other       -> expectationFailure $ "Expected BoltDate, got: " <> show other
+
+  it "converts Time PsStructure to BoltTime" $ do
+    let t = Time 43200000000000 3600
+    case psToBolt (toPs t) of
+      BoltTime t' -> t' `shouldBe` t
+      other       -> expectationFailure $ "Expected BoltTime, got: " <> show other
+
+  it "converts LocalTime PsStructure to BoltLocalTime" $ do
+    let lt = LocalTime 43200000000000
+    case psToBolt (toPs lt) of
+      BoltLocalTime lt' -> lt' `shouldBe` lt
+      other             -> expectationFailure $ "Expected BoltLocalTime, got: " <> show other
+
+  it "converts DateTime PsStructure to BoltDateTime" $ do
+    let dt = DateTime 1705312800 0 3600
+    case psToBolt (toPs dt) of
+      BoltDateTime dt' -> dt' `shouldBe` dt
+      other            -> expectationFailure $ "Expected BoltDateTime, got: " <> show other
+
+  it "converts DateTimeZoneId PsStructure to BoltDateTimeZoneId" $ do
+    let dtz = DateTimeZoneId 1705312800 0 "Europe/Paris"
+    case psToBolt (toPs dtz) of
+      BoltDateTimeZoneId dtz' -> dtz' `shouldBe` dtz
+      other                   -> expectationFailure $ "Expected BoltDateTimeZoneId, got: " <> show other
+
+  it "converts LocalDateTime PsStructure to BoltLocalDateTime" $ do
+    let ldt = LocalDateTime 1705312800 500000000
+    case psToBolt (toPs ldt) of
+      BoltLocalDateTime ldt' -> ldt' `shouldBe` ldt
+      other                  -> expectationFailure $ "Expected BoltLocalDateTime, got: " <> show other
+
+  it "converts Duration PsStructure to BoltDuration" $ do
+    let dur = Duration 14 10 3600 0
+    case psToBolt (toPs dur) of
+      BoltDuration dur' -> dur' `shouldBe` dur
+      other             -> expectationFailure $ "Expected BoltDuration, got: " <> show other
+
+  it "converts Point2D PsStructure to BoltPoint2D" $ do
+    let p = Point2D 7203 1.5 2.5
+    case psToBolt (toPs p) of
+      BoltPoint2D p' -> p' `shouldBe` p
+      other          -> expectationFailure $ "Expected BoltPoint2D, got: " <> show other
+
+  it "converts Point3D PsStructure to BoltPoint3D" $ do
+    let p = Point3D 9157 1.0 2.0 3.0
+    case psToBolt (toPs p) of
+      BoltPoint3D p' -> p' `shouldBe` p
+      other          -> expectationFailure $ "Expected BoltPoint3D, got: " <> show other
+
+  it "unknown structure tag returns BoltNull" $ do
+    psToBolt (PsStructure 0xFF V.empty) `shouldBe` BoltNull
+
+
+boltToPsRoundTripTests :: TopSpec
+boltToPsRoundTripTests = describe "boltToPs round-trips" $ do
+
+  it "round-trips BoltNode" $ do
+    let n = Node 1 (V.singleton "Person") (H.singleton "name" (PsString "Alice")) "4:abc:1"
+    let bolt = BoltNode n
+    psToBolt (boltToPs bolt) `shouldBe` bolt
+
+  it "round-trips BoltRelationship" $ do
+    let r = Relationship 1 10 20 "KNOWS" H.empty "4:abc:1" "4:abc:10" "4:abc:20"
+    let bolt = BoltRelationship r
+    psToBolt (boltToPs bolt) `shouldBe` bolt
+
+  it "round-trips BoltDate" $ do
+    let bolt = BoltDate (Date 19738)
+    psToBolt (boltToPs bolt) `shouldBe` bolt
+
+  it "round-trips BoltDateTime" $ do
+    let bolt = BoltDateTime (DateTime 1705312800 0 3600)
+    psToBolt (boltToPs bolt) `shouldBe` bolt
+
+  it "round-trips BoltLocalDateTime" $ do
+    let bolt = BoltLocalDateTime (LocalDateTime 1705312800 500000000)
+    psToBolt (boltToPs bolt) `shouldBe` bolt
+
+  it "round-trips BoltDuration" $ do
+    let bolt = BoltDuration (Duration 14 10 3600 0)
+    psToBolt (boltToPs bolt) `shouldBe` bolt
+
+  it "round-trips BoltPoint2D" $ do
+    let bolt = BoltPoint2D (Point2D 7203 1.5 2.5)
+    psToBolt (boltToPs bolt) `shouldBe` bolt
+
+  it "round-trips BoltPoint3D" $ do
+    let bolt = BoltPoint3D (Point3D 9157 1.0 2.0 3.0)
+    psToBolt (boltToPs bolt) `shouldBe` bolt
+
+
+-- = patch_bolt tests
+
+patchBoltTests :: TopSpec
+patchBoltTests = describe "patch_bolt in HELLO" $ do
+
+  it "HELLO with patchBolt=True includes patch_bolt key" $ do
+    let hello = Hello (UserAgent "bolty" "2.0") (Basic "neo4j" "pass") NoRouting True
+    let ps = toPs (RHello hello)
+    case ps of
+      PsStructure 0x01 fields -> case V.head fields of
+        PsDictionary m -> case H.lookup "patch_bolt" m of
+          Just (PsList v) -> V.toList v `shouldBe` [PsString "utc"]
+          _               -> expectationFailure "expected patch_bolt list"
+        _ -> expectationFailure "expected dictionary"
+      _ -> expectationFailure "expected structure"
+
+  it "HELLO with patchBolt=False omits patch_bolt key" $ do
+    let hello = Hello (UserAgent "bolty" "2.0") (Basic "neo4j" "pass") NoRouting False
+    let ps = toPs (RHello hello)
+    case ps of
+      PsStructure 0x01 fields -> case V.head fields of
+        PsDictionary m -> H.member "patch_bolt" m `shouldBe` False
+        _ -> expectationFailure "expected dictionary"
+      _ -> expectationFailure "expected structure"
+
+
 -- = Main
 
 main :: IO ()
@@ -1161,3 +1324,7 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   statsTests
   serverHintTests
   decodeTests
+  sigLocalDateTimeTest
+  psToBoltTests
+  boltToPsRoundTripTests
+  patchBoltTests

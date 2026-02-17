@@ -38,6 +38,8 @@ module Database.Bolty.Decode
   , column, field
     -- * Running decoders
   , decodeRow, decodeRows
+    -- * Internal converters (exported for testing)
+  , psToBolt, boltToPs
   ) where
 
 import           Control.Exception       (Exception)
@@ -62,6 +64,10 @@ import           Data.PackStream.Integer (PSInteger, fromPSInteger)
 import           Data.PackStream.Ps      (Ps(..), PackStream(..))
 import           Data.PackStream.Result  (Result(..))
 import           Database.Bolty.Value.Type
+import           Database.Bolty.Value.Helpers (sigNode, sigRel, sigURel, sigPath
+                                              , sigDate, sigTime, sigLocalTime, sigDateTime
+                                              , sigDateTimeZoneId, sigLocalDateTime, sigDuration
+                                              , sigPoint2D, sigPoint3D)
 import           Database.Bolty.Record   (Record)
 
 
@@ -347,7 +353,25 @@ psToBolt (PsString t)     = BoltString t
 psToBolt (PsBytes b)      = BoltBytes b
 psToBolt (PsList v)       = BoltList $ V.map psToBolt v
 psToBolt (PsDictionary m) = BoltDictionary $ H.map psToBolt m
-psToBolt (PsStructure _ _) = BoltNull  -- structures can't be generically converted
+psToBolt ps@(PsStructure t _)
+  | t == sigNode           = tryFromPs BoltNode ps
+  | t == sigRel            = tryFromPs BoltRelationship ps
+  | t == sigURel           = tryFromPs BoltUnboundRelationship ps
+  | t == sigPath           = tryFromPs BoltPath ps
+  | t == sigDate           = tryFromPs BoltDate ps
+  | t == sigTime           = tryFromPs BoltTime ps
+  | t == sigLocalTime      = tryFromPs BoltLocalTime ps
+  | t == sigDateTime       = tryFromPs BoltDateTime ps
+  | t == sigDateTimeZoneId = tryFromPs BoltDateTimeZoneId ps
+  | t == sigLocalDateTime  = tryFromPs BoltLocalDateTime ps
+  | t == sigDuration       = tryFromPs BoltDuration ps
+  | t == sigPoint2D        = tryFromPs BoltPoint2D ps
+  | t == sigPoint3D        = tryFromPs BoltPoint3D ps
+  | otherwise              = BoltNull
+  where
+    tryFromPs wrap p = case fromPs p of
+      Success v -> wrap v
+      _         -> BoltNull
 
 -- | Convert a Bolt value to a Ps value.
 boltToPs :: Bolt -> Ps
@@ -359,5 +383,16 @@ boltToPs (BoltString t)     = PsString t
 boltToPs (BoltBytes b)      = PsBytes b
 boltToPs (BoltList v)       = PsList $ V.map boltToPs v
 boltToPs (BoltDictionary m) = PsDictionary $ H.map boltToPs m
-boltToPs (BoltNode n)       = PsDictionary $ H.map boltToPs $ H.map psToBolt n.properties
-boltToPs _                  = PsNull
+boltToPs (BoltNode n)                = toPs n
+boltToPs (BoltRelationship r)        = toPs r
+boltToPs (BoltUnboundRelationship r) = toPs r
+boltToPs (BoltPath p)                = toPs p
+boltToPs (BoltDate d)                = toPs d
+boltToPs (BoltTime t)                = toPs t
+boltToPs (BoltLocalTime t)           = toPs t
+boltToPs (BoltDateTime dt)           = toPs dt
+boltToPs (BoltDateTimeZoneId dt)     = toPs dt
+boltToPs (BoltLocalDateTime dt)      = toPs dt
+boltToPs (BoltDuration d)            = toPs d
+boltToPs (BoltPoint2D p)             = toPs p
+boltToPs (BoltPoint3D p)             = toPs p

@@ -24,7 +24,10 @@ import           Database.Bolty.Logging            (QueryLog(..))
 import           Database.Bolty.Notification      (Notification(..), Severity(..))
 import           Database.Bolty.Stats             (QueryStats(..))
 import           Database.Bolty.Value.Type         (Node(..), Relationship(..), Path(..)
-                                                   , Date(..), Point2D(..))
+                                                   , Date(..), Time(..), LocalTime(..)
+                                                   , DateTime(..), DateTimeZoneId(..)
+                                                   , LocalDateTime(..)
+                                                   , Point2D(..))
 import           Database.Bolty.Value.Helpers      (supportsLogonLogoff, versionMajor, versionMinor)
 import           Data.PackStream.Ps                (Ps(..))
 
@@ -1278,6 +1281,73 @@ decodeTestSuite = do
 
 
 -- ================================================================
+-- Temporal type tests — runs against any Neo4j version
+-- ================================================================
+
+temporalTestSuite :: String -> IO Config -> TopSpec
+temporalTestSuite label mkConfig = do
+  let wp = mkWithConn mkConfig
+
+  describe (label ++ " - Temporal types") $ do
+
+    it "returns a DateTime" $ do
+      result <- liftIO $ wp $ \p ->
+        query p "RETURN datetime('2024-01-15T12:30:00Z') AS dt"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltDateTime DateTime{seconds, nanoseconds} -> do
+          (seconds > 0) `shouldBe` True
+          nanoseconds `shouldBe` 0
+        other -> expectationFailure $ "Expected BoltDateTime, got: " <> show other
+
+    it "returns a LocalDateTime" $ do
+      result <- liftIO $ wp $ \p ->
+        query p "RETURN localdatetime('2024-01-15T12:30:00') AS ldt"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltLocalDateTime LocalDateTime{seconds, nanoseconds} -> do
+          (seconds > 0) `shouldBe` True
+          nanoseconds `shouldBe` 0
+        other -> expectationFailure $ "Expected BoltLocalDateTime, got: " <> show other
+
+    it "returns a Time" $ do
+      result <- liftIO $ wp $ \p ->
+        query p "RETURN time('12:30:00+01:00') AS t"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltTime Time{nanoseconds, tz_offset_seconds} -> do
+          (nanoseconds > 0) `shouldBe` True
+          tz_offset_seconds `shouldBe` 3600
+        other -> expectationFailure $ "Expected BoltTime, got: " <> show other
+
+    it "returns a LocalTime" $ do
+      result <- liftIO $ wp $ \p ->
+        query p "RETURN localtime('12:30:00') AS lt"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltLocalTime LocalTime{nanoseconds} ->
+          (nanoseconds > 0) `shouldBe` True
+        other -> expectationFailure $ "Expected BoltLocalTime, got: " <> show other
+
+    it "returns a Duration" $ do
+      result <- liftIO $ wp $ \p ->
+        query p "RETURN duration('P1Y2M3DT4H') AS d"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltDuration _ -> pure ()
+        other -> expectationFailure $ "Expected BoltDuration, got: " <> show other
+
+    it "returns a DateTimeZoneId" $ do
+      result <- liftIO $ wp $ \p ->
+        query p "RETURN datetime({year: 2024, month: 1, day: 15, hour: 12, timezone: 'Europe/Paris'}) AS dtz"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltDateTimeZoneId DateTimeZoneId{tz_id} ->
+          tz_id `shouldBe` "Europe/Paris"
+        other -> expectationFailure $ "Expected BoltDateTimeZoneId, got: " <> show other
+
+
+-- ================================================================
 -- Main
 -- ================================================================
 
@@ -1320,3 +1390,6 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   serverHintTestSuite
   -- Decode tests (Neo4j 5)
   decodeTestSuite
+  -- Temporal type tests
+  temporalTestSuite "Neo4j 5" neo4j5Config
+  temporalTestSuite "Neo4j 4.4" neo4j44Config

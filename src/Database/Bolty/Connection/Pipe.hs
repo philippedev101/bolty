@@ -66,7 +66,7 @@ import           Database.Bolty.Connection.Type
 import qualified Database.Bolty.Connection.Connection as C
 import           Database.Bolty.Message.Response
 import           Database.Bolty.Message.Request
-import           Database.Bolty.Value.Helpers (isNewVersion, supportsLogonLogoff, supportsTelemetry)
+import           Database.Bolty.Value.Helpers (isNewVersion, versionMajor, supportsLogonLogoff, supportsTelemetry)
 import           Database.Bolty.Util
 
 
@@ -185,7 +185,9 @@ handshake rawConn tout ValidatedConfig{versions, user_agent, scheme = authScheme
         _ -> throwError AuthentificationFailed
     else do
       -- Bolt 5.0 and below: HELLO with credentials
-      sendRequest rawConn tout $ RHello $ Hello user_agent authScheme routing
+      -- BOLT 4.x: include patch_bolt to get UTC-based DateTime (0x49/0x69) instead of legacy format
+      let needsPatch = versionMajor server_version == 4
+      sendRequest rawConn tout $ RHello $ Hello user_agent authScheme routing needsPatch
       response <- receiveResponse rawConn tout
       case response of
         RSuccess meta -> do

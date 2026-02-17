@@ -149,7 +149,7 @@ sigTime            = 0x54  -- 84
 sigLocalTime       = 0x74  -- 116
 sigDateTime        = 0x49  -- 73  (BOLT v5+)
 sigDateTimeZoneId  = 0x69  -- 105 (BOLT v5+)
-sigLocalDateTime   = 0x66  -- 102 (BOLT v5+)
+sigLocalDateTime   = 0x64  -- 100 (BOLT v5+)
 sigDuration        = 0x45  -- 69
 
 sigPoint2D, sigPoint3D :: Word8

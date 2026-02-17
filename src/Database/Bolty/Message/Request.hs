@@ -117,7 +117,9 @@ data Hello =  Hello
   { user_agent :: UserAgent
   , scheme     :: Scheme
   , routing    :: Routing
-  } -- "patch_bolt" is version 4.3-4.4 only --> leaving this field out because making driver for 5.0
+  , patchBolt  :: Bool
+  -- ^ When True, include @"patch_bolt": ["utc"]@ in HELLO (BOLT 4.3\/4.4 only).
+  }
   deriving (Generic)
 
 instance PackStream Hello where
@@ -339,7 +341,7 @@ fromPsMode map = do
 
 
 helloToPs :: Hello -> Ps
-helloToPs Hello{user_agent, scheme, routing} =
+helloToPs Hello{user_agent, scheme, routing, patchBolt} =
     PsDictionary $ H.fromList $
       [ ("user_agent", toPs user_agent)
       , ("scheme"    , toPs scheme')
@@ -355,7 +357,8 @@ helloToPs Hello{user_agent, scheme, routing} =
             Routing                            -> [("routing", PsDictionary H.empty)]
             RoutingSpec address urlQueryParams -> [("routing", PsDictionary $ H.fromList $
                 ("address", toPs address) : [(k, toPs v) | (k, v) <- H.toList urlQueryParams])]
-        )
+        ) <>
+        ( if patchBolt then [("patch_bolt", PsList $ V.singleton $ PsString "utc")] else [] )
   where
     scheme' :: T.Text
     scheme' = case scheme of
@@ -384,19 +387,22 @@ helloFromPs = withDictionary "Request:Hello" f
                        Just _ -> Error "\"routing\" field should be a dictionary"
           let credentials = H.lookup "credentials" map
           let principal   = H.lookup "principal" map
+          let pb = case H.lookup "patch_bolt" map of
+                     Just (PsList v) -> V.elem (PsString "utc") v
+                     _               -> False
           case scheme of
-            "none"     -> pure $ Hello {user_agent, scheme = None, routing}
+            "none"     -> pure $ Hello {user_agent, scheme = None, routing, patchBolt = pb}
             "basic"    -> case (principal, credentials) of
               (Just p, Just c) -> do
                 p2 <- fromPs p
                 c2 <- fromPs c
-                pure $ Hello {user_agent, scheme = Basic p2 c2, routing}
+                pure $ Hello {user_agent, scheme = Basic p2 c2, routing, patchBolt = pb}
               _ -> Error "\"principal\" and \"credentials\" required for scheme \"basic\""
-            "kerberos" -> pure $ Hello {user_agent, scheme = Kerberos, routing}
+            "kerberos" -> pure $ Hello {user_agent, scheme = Kerberos, routing, patchBolt = pb}
             "bearer"   -> case credentials of
               Just c  -> do
                 c2 <- fromPs c
-                pure $ Hello {user_agent, scheme = Bearer c2, routing}
+                pure $ Hello {user_agent, scheme = Bearer c2, routing, patchBolt = pb}
               Nothing -> Error "\"credentials\" required for scheme \"bearer\""
             _          -> Error $ "unknown scheme: " <> scheme
 

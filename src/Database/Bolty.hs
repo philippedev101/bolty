@@ -16,7 +16,7 @@
 -- main = do
 --   cfg  <- Bolt.'validateConfig' def{ Bolt.'scheme' = Bolt.'Basic' \"neo4j\" \"password\" }
 --   conn <- Bolt.'connect' cfg
---   rows <- Bolt.'query' (Bolt.'field' \"n\" Bolt.'node') conn \"MATCH (n) RETURN n LIMIT 10\" mempty
+--   rows <- Bolt.'queryWith' (Bolt.'field' \"n\" Bolt.'node') \"MATCH (n) RETURN n LIMIT 10\" mempty conn
 --   print rows  -- Either DecodeError (Vector Node)
 --   Bolt.'close' conn
 -- @
@@ -45,7 +45,6 @@ module Database.Bolty
     -- * Telemetry
   , TelemetryApi(..)
   , sendTelemetry
-    -- * Queries
     -- * Transactions
   , withTransaction
   , withRetryTransaction
@@ -103,10 +102,16 @@ module Database.Bolty
   , Position(..)
     -- * Query statistics
   , QueryStats(..)
+    -- * Queries
+  , query
+  , queryWith
+  , queryResult
+  , queryMeta
     -- * Record decoding
   , DecodeError(..)
   , Decode(..)
   , RowDecoder(..)
+  , FromRow(..)
   , Database.Bolty.Decode.bool
   , Database.Bolty.Decode.int
   , int64
@@ -118,17 +123,12 @@ module Database.Bolty
   , utcTime, day, timeOfDay
   , aesonValue
   , nodeProperty, nodePropertyOptional, Database.Bolty.Decode.nodeLabels, Database.Bolty.Decode.nodeProperties
-  , psDecode
   , Database.Bolty.Decode.node
   , Database.Bolty.Decode.relationship
   , Database.Bolty.Decode.path
   , column, field
-  , query
     -- * Result sets
   , ResultSet(..)
-  , QueryResult(..)
-  , queryResult
-  , queryMeta
   , decodeResultSet
   , groupByField
     -- * PackStream re-exports
@@ -217,18 +217,22 @@ sendTelemetry = P.sendTelemetry
 -- | Run a Cypher query and return a 'ResultSet' (field names + records).
 -- Use 'decodeResultSet' or 'groupByField' for multi-pass decoding.
 -- Pass 'mempty' for no parameters.
-queryResult :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO ResultSet
-queryResult conn cypher params = do
+--
+-- Connection is the last argument to support partial application with
+-- @ReaderT Connection IO@ or connection pools.
+queryResult :: HasCallStack => Text -> H.HashMap Text Ps -> Connection -> IO ResultSet
+queryResult cypher params conn = do
   (fs, rs) <- queryPWithFieldsIO conn cypher params
   pure $ ResultSet fs rs
 
 
--- | Run a Cypher query and return a 'QueryResult' (field names, records, and metadata).
+-- | Run a Cypher query and return a 'ResultSet' paired with server metadata
+-- ('PullInfos' — timing, statistics, notifications, plan/profile).
 -- Pass 'mempty' for no parameters.
-queryMeta :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO QueryResult
-queryMeta conn cypher params = do
+queryMeta :: HasCallStack => Text -> H.HashMap Text Ps -> Connection -> IO (ResultSet, PullInfos)
+queryMeta cypher params conn = do
   (fs, rs, pi) <- queryPMetaIO conn cypher params
-  pure $ QueryResult (ResultSet fs rs) pi
+  pure (ResultSet fs rs, pi)
 
 
 -- | Run an action inside an explicit transaction. Automatically commits on success
@@ -269,9 +273,17 @@ withTransaction' pool@BoltPool{bpRetryConfig} action =
     withRetryTransaction bpRetryConfig conn action
 
 
--- | Run a Cypher query, decode each record using a 'RowDecoder', and return
--- the decoded rows or a 'DecodeError'. Pass 'mempty' for no parameters.
-query :: HasCallStack => RowDecoder a -> Connection -> Text -> H.HashMap Text Ps -> IO (Either DecodeError (V.Vector a))
-query decoder conn cypher params = do
+-- | Run a Cypher query, decode each record using the 'FromRow' instance, and
+-- return the decoded rows or a 'DecodeError'. Pass 'mempty' for no parameters.
+--
+-- Connection is the last argument to support partial application with
+-- @ReaderT Connection IO@ or connection pools.
+query :: (FromRow a, HasCallStack) => Text -> H.HashMap Text Ps -> Connection -> IO (Either DecodeError (V.Vector a))
+query = queryWith rowDecoder
+
+
+-- | Like 'query', but with an explicit 'RowDecoder' instead of using 'FromRow'.
+queryWith :: HasCallStack => RowDecoder a -> Text -> H.HashMap Text Ps -> Connection -> IO (Either DecodeError (V.Vector a))
+queryWith decoder cypher params conn = do
   (cols, recs) <- queryPWithFieldsIO conn cypher params
   pure $ decodeRows decoder cols recs

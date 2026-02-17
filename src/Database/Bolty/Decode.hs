@@ -20,6 +20,7 @@ module Database.Bolty.Decode
   ( DecodeError(..)
   , Decode(..)
   , RowDecoder(..)
+  , FromRow(..)
     -- * Primitive decoders
   , bool, int, int64, float, text, bytes, nullable, list, dict
     -- * UUID decoder
@@ -312,6 +313,21 @@ instance Applicative RowDecoder where
   pure a = RowDecoder $ \_ _ -> Right a
   RowDecoder f <*> RowDecoder a = RowDecoder $ \cols rec ->
     f cols rec <*> a cols rec
+
+
+-- | Types that can be decoded from a result row without an explicit decoder.
+--
+-- Implement this for your application types to use 'Database.Bolty.query'
+-- without passing a 'RowDecoder' explicitly:
+--
+-- @
+-- data Person = Person { name :: Text, age :: Int64 }
+--
+-- instance FromRow Person where
+--   rowDecoder = Person \<$\> field \"name\" text \<*\> field \"age\" int64
+-- @
+class FromRow a where
+  rowDecoder :: RowDecoder a
 
 
 -- | Decode a value at a positional column index.

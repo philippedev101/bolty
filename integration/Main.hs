@@ -36,6 +36,19 @@ import           Data.PackStream.Ps                (Ps(..))
 
 
 -- ================================================================
+-- Test types
+-- ================================================================
+
+-- | Example type used to test 'FromRow' decoding.
+data PersonResult = PersonResult T.Text Int64
+
+instance FromRow PersonResult where
+  rowDecoder = PersonResult
+    <$> field "name" Database.Bolty.text
+    <*> field "age" int64
+
+
+-- ================================================================
 -- Config helpers
 -- ================================================================
 
@@ -1253,43 +1266,74 @@ decodeTestSuite = do
 
   describe "Record decoding (integration)" $ do
 
-    it "query decodes RETURN 1 with column 0 int64" $ do
+    it "queryWith decodes RETURN 1 with column 0 int64" $ do
       result <- liftIO $ wp $ \p ->
-        query (column 0 int64) p "RETURN 1 AS n" mempty
+        queryWith (column 0 int64) "RETURN 1 AS n" mempty p
       case result of
         Right v -> do
           V.length v `shouldBe` 1
           V.head v `shouldBe` (1 :: Int64)
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
-    it "query with parameters decodes correctly" $ do
+    it "queryWith with parameters decodes correctly" $ do
       result <- liftIO $ wp $ \p ->
-        query (column 0 int64) p "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
+        queryWith (column 0 int64) "RETURN $x AS n" (H.singleton "x" (PsInteger 42)) p
       case result of
         Right v -> V.head v `shouldBe` (42 :: Int64)
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
-    it "query with field 'name' text" $ do
+    it "queryWith with field 'name' text" $ do
       result <- liftIO $ wp $ \p ->
-        query (field "name" Database.Bolty.text) p "RETURN 'hello' AS name" mempty
+        queryWith (field "name" Database.Bolty.text) "RETURN 'hello' AS name" mempty p
       case result of
         Right v -> V.head v `shouldBe` "hello"
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
-    it "query returns Left on type mismatch" $ do
+    it "queryWith returns Left on type mismatch" $ do
       result <- liftIO $ wp $ \p ->
-        query (field "n" Database.Bolty.text) p "RETURN 1 AS n" mempty
+        queryWith (field "n" Database.Bolty.text) "RETURN 1 AS n" mempty p
       case result of
         Left (TypeMismatch _ _) -> pure ()
         other -> expectationFailure $ "Expected Left TypeMismatch, got: " <> show other
 
-    it "query with multi-column Applicative decoder" $ do
+    it "queryWith with multi-column Applicative decoder" $ do
       result <- liftIO $ wp $ \p ->
-        query ((,) <$> field "name" Database.Bolty.text <*> field "age" int64) p
-          "RETURN 'Alice' AS name, 30 AS age" mempty
+        queryWith ((,) <$> field "name" Database.Bolty.text <*> field "age" int64)
+          "RETURN 'Alice' AS name, 30 AS age" mempty p
       case result of
         Right v -> V.head v `shouldBe` ("Alice" :: T.Text, 30 :: Int64)
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
+
+    it "query with FromRow instance" $ do
+      result <- liftIO $ wp $ \p ->
+        query "RETURN 'Alice' AS name, 30 AS age" mempty p
+      case result of
+        Right v -> do
+          let PersonResult n a = V.head v
+          n `shouldBe` "Alice"
+          a `shouldBe` (30 :: Int64)
+        Left e -> expectationFailure $ "Expected Right, got: " <> show e
+
+    it "queryResult + decodeResultSet for multi-pass decoding" $ do
+      rs <- liftIO $ wp $ \p ->
+        queryResult "RETURN 'Alice' AS name, 30 AS age" mempty p
+      case decodeResultSet (field "name" Database.Bolty.text) rs of
+        Right names -> V.head names `shouldBe` "Alice"
+        Left e -> expectationFailure $ "Expected Right, got: " <> show e
+      case decodeResultSet (field "age" int64) rs of
+        Right ages -> V.head ages `shouldBe` (30 :: Int64)
+        Left e -> expectationFailure $ "Expected Right, got: " <> show e
+
+    it "queryMeta returns metadata" $ do
+      (rs, infos) <- liftIO $ wp $ \p ->
+        queryMeta "RETURN 1 AS n" mempty p
+      case decodeResultSet (field "n" int64) rs of
+        Right v -> V.head v `shouldBe` (1 :: Int64)
+        Left e -> expectationFailure $ "Expected Right, got: " <> show e
+      -- PullInfos should have a bookmark
+      case bookmark infos of
+        Just _  -> pure ()
+        Nothing -> pure ()  -- not all servers return bookmarks for auto-commit
 
 
 -- ================================================================

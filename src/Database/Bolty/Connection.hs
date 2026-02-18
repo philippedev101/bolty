@@ -137,7 +137,7 @@ queryWithFieldsIO conn cypher = queryPWithFieldsIO conn cypher H.empty
 
 
 -- | Run a parameterized query, returning field names, records, and metadata.
-queryPMetaIO :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record, PullInfos)
+queryPMetaIO :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record, QueryMeta)
 queryPMetaIO conn cypher params = do
   (runResp, pullResp, clientNs) <- timedQuery conn cypher params
   fireLogger conn cypher params runResp pullResp clientNs
@@ -160,7 +160,7 @@ timedQuery conn cypher params = do
 
 -- | Fire the query logger callback if configured.
 fireLogger :: Connection -> T.Text -> H.HashMap T.Text Ps -> SuccessRun -> SuccessPull -> Word64 -> IO ()
-fireLogger Connection{queryLogger} cypher params runResp SuccessPull{records, infos = PullInfos{t_last}} clientNs =
+fireLogger Connection{queryLogger} cypher params runResp SuccessPull{records, infos = QueryMeta{t_last}} clientNs =
   case queryLogger of
     Nothing -> pure ()
     Just logger -> logger QueryLog
@@ -174,7 +174,7 @@ fireLogger Connection{queryLogger} cypher params runResp SuccessPull{records, in
 
 -- | Fire the notification handler for each parsed notification, if configured.
 fireNotifications :: Connection -> SuccessPull -> IO ()
-fireNotifications Connection{notificationHandler} SuccessPull{infos = PullInfos{parsedNotifications}} =
+fireNotifications Connection{notificationHandler} SuccessPull{infos = QueryMeta{parsedNotifications}} =
   case notificationHandler of
     Nothing      -> pure ()
     Just handler -> V.mapM_ handler parsedNotifications

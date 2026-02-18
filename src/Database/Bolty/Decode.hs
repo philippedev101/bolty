@@ -1,5 +1,7 @@
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE UndecidableInstances #-}
 
 -- | Type-safe decoding of query result records.
 --
@@ -20,7 +22,8 @@ module Database.Bolty.Decode
   ( DecodeError(..)
   , Decode(..)
   , RowDecoder(..)
-  , FromRow(..)
+  , FromBolt(..)
+  , ToBolt(..)
     -- * Primitive decoders
   , bool, int, int64, float, text, bytes, nullable, list, dict
     -- * UUID decoder
@@ -44,6 +47,7 @@ module Database.Bolty.Decode
   ) where
 
 import           Control.Exception       (Exception)
+import           TextShow                (TextShow(..), fromText)
 import           Data.Int                (Int64)
 import qualified Data.Aeson              as Aeson
 import qualified Data.Aeson.Key          as Key
@@ -80,9 +84,17 @@ data DecodeError
   -- ^ A named field was not present in the column list.
   | IndexOutOfBounds Int Int
   -- ^ Column index was out of range (requested index, actual length).
+  | EmptyResultSet
+  -- ^ The result set contained no records.
   deriving (Show, Eq)
 
 instance Exception DecodeError
+
+instance TextShow DecodeError where
+  showb (TypeMismatch e g) = "TypeMismatch {expected = \"" <> fromText e <> "\", got = \"" <> fromText g <> "\"}"
+  showb (MissingField f)   = "MissingField \"" <> fromText f <> "\""
+  showb (IndexOutOfBounds i l) = "IndexOutOfBounds " <> showb i <> " " <> showb l
+  showb EmptyResultSet     = "EmptyResultSet"
 
 
 -- | A decoder for a single 'Bolt' value.
@@ -323,11 +335,20 @@ instance Applicative RowDecoder where
 -- @
 -- data Person = Person { name :: Text, age :: Int64 }
 --
--- instance FromRow Person where
+-- instance FromBolt Person where
 --   rowDecoder = Person \<$\> field \"name\" text \<*\> field \"age\" int64
 -- @
-class FromRow a where
+class FromBolt a where
   rowDecoder :: RowDecoder a
+
+
+-- | Types that can be encoded to a 'Ps' value for use as query parameters.
+-- All 'PackStream' instances are automatically 'ToBolt' instances.
+class ToBolt a where
+  toBolt :: a -> Ps
+
+instance PackStream a => ToBolt a where
+  toBolt = toPs
 
 
 -- | Decode a value at a positional column index.

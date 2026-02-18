@@ -39,10 +39,11 @@ import           Data.PackStream.Ps                (Ps(..))
 -- Test types
 -- ================================================================
 
--- | Example type used to test 'FromRow' decoding.
+-- | Example type used to test 'FromBolt' decoding.
 data PersonResult = PersonResult T.Text Int64
+  deriving (Show, Eq)
 
-instance FromRow PersonResult where
+instance FromBolt PersonResult where
   rowDecoder = PersonResult
     <$> field "name" Database.Bolty.text
     <*> field "age" int64
@@ -1267,8 +1268,8 @@ decodeTestSuite = do
   describe "Record decoding (integration)" $ do
 
     it "queryWith decodes RETURN 1 with column 0 int64" $ do
-      result <- liftIO $ wp $ \p ->
-        queryWith (column 0 int64) "RETURN 1 AS n" mempty p
+      result <- liftIO $ wp $ \p -> runBolt p $
+        queryWith (column 0 int64) "RETURN 1 AS n" mempty
       case result of
         Right v -> do
           V.length v `shouldBe` 1
@@ -1276,37 +1277,37 @@ decodeTestSuite = do
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
     it "queryWith with parameters decodes correctly" $ do
-      result <- liftIO $ wp $ \p ->
-        queryWith (column 0 int64) "RETURN $x AS n" (H.singleton "x" (PsInteger 42)) p
+      result <- liftIO $ wp $ \p -> runBolt p $
+        queryWith (column 0 int64) "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
       case result of
         Right v -> V.head v `shouldBe` (42 :: Int64)
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
     it "queryWith with field 'name' text" $ do
-      result <- liftIO $ wp $ \p ->
-        queryWith (field "name" Database.Bolty.text) "RETURN 'hello' AS name" mempty p
+      result <- liftIO $ wp $ \p -> runBolt p $
+        queryWith (field "name" Database.Bolty.text) "RETURN 'hello' AS name" mempty
       case result of
         Right v -> V.head v `shouldBe` "hello"
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
     it "queryWith returns Left on type mismatch" $ do
-      result <- liftIO $ wp $ \p ->
-        queryWith (field "n" Database.Bolty.text) "RETURN 1 AS n" mempty p
+      result <- liftIO $ wp $ \p -> runBolt p $
+        queryWith (field "n" Database.Bolty.text) "RETURN 1 AS n" mempty
       case result of
         Left (TypeMismatch _ _) -> pure ()
         other -> expectationFailure $ "Expected Left TypeMismatch, got: " <> show other
 
     it "queryWith with multi-column Applicative decoder" $ do
-      result <- liftIO $ wp $ \p ->
+      result <- liftIO $ wp $ \p -> runBolt p $
         queryWith ((,) <$> field "name" Database.Bolty.text <*> field "age" int64)
-          "RETURN 'Alice' AS name, 30 AS age" mempty p
+          "RETURN 'Alice' AS name, 30 AS age" mempty
       case result of
         Right v -> V.head v `shouldBe` ("Alice" :: T.Text, 30 :: Int64)
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
-    it "query with FromRow instance" $ do
-      result <- liftIO $ wp $ \p ->
-        query "RETURN 'Alice' AS name, 30 AS age" mempty p
+    it "query with FromBolt instance" $ do
+      result <- liftIO $ wp $ \p -> runBolt p $
+        query "RETURN 'Alice' AS name, 30 AS age" mempty
       case result of
         Right v -> do
           let PersonResult n a = V.head v
@@ -1315,8 +1316,8 @@ decodeTestSuite = do
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
     it "queryResult + decodeResultSet for multi-pass decoding" $ do
-      rs <- liftIO $ wp $ \p ->
-        queryResult "RETURN 'Alice' AS name, 30 AS age" mempty p
+      rs <- liftIO $ wp $ \p -> runBolt p $
+        queryResult "RETURN 'Alice' AS name, 30 AS age" mempty
       case decodeResultSet (field "name" Database.Bolty.text) rs of
         Right names -> V.head names `shouldBe` "Alice"
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
@@ -1325,15 +1326,22 @@ decodeTestSuite = do
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
 
     it "queryMeta returns metadata" $ do
-      (rs, infos) <- liftIO $ wp $ \p ->
-        queryMeta "RETURN 1 AS n" mempty p
+      (rs, meta) <- liftIO $ wp $ \p -> runBolt p $
+        queryResultMeta "RETURN 1 AS n" mempty
       case decodeResultSet (field "n" int64) rs of
         Right v -> V.head v `shouldBe` (1 :: Int64)
         Left e -> expectationFailure $ "Expected Right, got: " <> show e
-      -- PullInfos should have a bookmark
-      case bookmark infos of
+      -- QueryMeta should have a bookmark
+      case bookmark meta of
         Just _  -> pure ()
         Nothing -> pure ()  -- not all servers return bookmarks for auto-commit
+
+    it "BoltM monadic pattern" $ do
+      liftIO $ wp $ \conn -> runBolt conn $ do
+        result <- query "RETURN 'hello' AS name, 42 AS age" mempty
+        case result of
+          Right v -> liftIO $ V.head v `shouldBe` PersonResult "hello" 42
+          Left e  -> liftIO $ expectationFailure $ show e
 
 
 -- ================================================================

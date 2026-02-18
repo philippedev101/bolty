@@ -13,7 +13,7 @@ module Database.Bolty.Message.Response
   , SuccessRunExplicitTransaction(..)
   , makeResponseRunAutoCommitTransaction
   , SuccessDiscard(..), SuccessDiscardLast(..)
-  , SuccessPull(..), PullInfos(..)
+  , SuccessPull(..), QueryMeta(..)
   , makeSuccessPull, mapToSuccessPull
   , SuccessCommit(..)
   , RoutingTable(..)
@@ -79,7 +79,7 @@ makeSuccessPull records map = do
   let profile = H.lookup "profile" map
   let notifications = H.lookup "notifications" map
   let parsedNotifications = parseNotifications notifications
-  let infos = PullInfos{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, db}
+  let infos = QueryMeta{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, db}
   pure $ SuccessPull{records, infos}
 
 
@@ -161,7 +161,7 @@ mapToSuccessPull records map = do
   let profile       = H.lookup "profile" map
   let notifications = H.lookup "notifications" map
   let parsedNotifications = parseNotifications notifications
-  let infos = PullInfos{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, db}
+  let infos = QueryMeta{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, db}
   pure $ SuccessPull{records, infos}
 
 
@@ -170,11 +170,11 @@ mapToSuccessPull records map = do
 -- | Full query result: records plus server metadata.
 data SuccessPull = SuccessPull
   { records :: !(V.Vector Record)
-  , infos   :: !PullInfos
+  , infos   :: !QueryMeta
   }
 
 -- | Server metadata from a PULL SUCCESS response.
-data PullInfos = PullInfos
+data QueryMeta = QueryMeta
   { bookmark :: !(Maybe T.Text)
   -- ^ the bookmark after committing this transaction (Autocommit Transaction only, absent in explicit transactions).
   , t_last :: !Int64

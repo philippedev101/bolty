@@ -28,13 +28,14 @@
 module Database.Bolty.ResultSet
   ( ResultSet(..)
   , decodeResultSet
+  , decodeHead
   , groupByField
   ) where
 
 import qualified Data.Text   as T
 import qualified Data.Vector as V
 
-import           Database.Bolty.Decode           (DecodeError, RowDecoder, decodeRow, decodeRows)
+import           Database.Bolty.Decode           (DecodeError(..), RowDecoder, decodeRow, decodeRows)
 import           Database.Bolty.Record           (Record)
 
 
@@ -51,6 +52,13 @@ data ResultSet = ResultSet
 -- Fails on the first 'DecodeError'.
 decodeResultSet :: RowDecoder a -> ResultSet -> Either DecodeError (V.Vector a)
 decodeResultSet decoder (ResultSet fs rs) = decodeRows decoder fs rs
+
+
+-- | Decode the first record of a 'ResultSet', or fail with 'EmptyResultSet'.
+decodeHead :: RowDecoder a -> ResultSet -> Either DecodeError a
+decodeHead decoder (ResultSet fs rs) = case V.uncons rs of
+  Nothing       -> Left EmptyResultSet
+  Just (rec, _) -> decodeRow decoder fs rec
 
 
 -- | Group consecutive records by a decoded key field.

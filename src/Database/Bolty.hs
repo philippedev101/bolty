@@ -1,4 +1,5 @@
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -16,7 +17,8 @@
 -- main = do
 --   cfg  <- Bolt.'validateConfig' def{ Bolt.'scheme' = Bolt.'Basic' \"neo4j\" \"password\" }
 --   conn <- Bolt.'connect' cfg
---   rows <- Bolt.'queryWith' (Bolt.'field' \"n\" Bolt.'node') \"MATCH (n) RETURN n LIMIT 10\" mempty conn
+--   rows <- Bolt.'runBolt' conn $
+--     Bolt.'queryWith' (Bolt.'field' \"n\" Bolt.'node') \"MATCH (n) RETURN n LIMIT 10\" mempty
 --   print rows  -- Either DecodeError (Vector Node)
 --   Bolt.'close' conn
 -- @
@@ -63,7 +65,7 @@ module Database.Bolty
   , asNull, asBool, asInt, asFloat, asBytes, asText
   , asList, asDict, asNode, asRelationship, asPath
     -- * Query metadata
-  , PullInfos(..)
+  , QueryMeta(..)
     -- * Connection pooling
   , BoltPool
   , PoolConfig(..)
@@ -102,16 +104,23 @@ module Database.Bolty
   , Position(..)
     -- * Query statistics
   , QueryStats(..)
+    -- * BoltM monad
+  , BoltM
+  , runBolt
     -- * Queries
   , query
   , queryWith
   , queryResult
   , queryMeta
+  , queryMetaWith
+  , queryResultMeta
+  , execute
     -- * Record decoding
   , DecodeError(..)
   , Decode(..)
   , RowDecoder(..)
-  , FromRow(..)
+  , FromBolt(..)
+  , ToBolt(..)
   , Database.Bolty.Decode.bool
   , Database.Bolty.Decode.int
   , int64
@@ -130,6 +139,7 @@ module Database.Bolty
     -- * Result sets
   , ResultSet(..)
   , decodeResultSet
+  , decodeHead
   , groupByField
     -- * PackStream re-exports
   , Ps(..)
@@ -167,6 +177,8 @@ import           Database.Bolty.Connection.Version  (Version(..))
 import           Control.Concurrent                  (threadDelay)
 import           Control.Exception                  (SomeException, fromException, onException,
                                                      throwIO, try)
+import           Control.Monad                      (void)
+import           Control.Monad.Reader               (ReaderT(..))
 import           Control.Monad.Trans                (MonadIO(..))
 import           Data.Text                          (Text)
 import           GHC.Stack                          (HasCallStack)
@@ -214,25 +226,68 @@ sendTelemetry :: (MonadIO m, HasCallStack) => Connection -> TelemetryApi -> m ()
 sendTelemetry = P.sendTelemetry
 
 
+-- ---------------------------------------------------------------------------
+-- BoltM monad
+-- ---------------------------------------------------------------------------
+
+-- | A monad for running queries against a Neo4j connection.
+-- Use 'runBolt' to execute a 'BoltM' action with a 'Connection'.
+newtype BoltM a = BoltM (ReaderT Connection IO a)
+  deriving (Functor, Applicative, Monad, MonadIO)
+
+-- | Run a 'BoltM' action with a 'Connection'.
+runBolt :: Connection -> BoltM a -> IO a
+runBolt conn (BoltM m) = runReaderT m conn
+
+
+-- ---------------------------------------------------------------------------
+-- Queries (BoltM)
+-- ---------------------------------------------------------------------------
+
+-- | Run a Cypher query, decode each record using the 'FromBolt' instance, and
+-- return the decoded rows or a 'DecodeError'. Pass 'mempty' for no parameters.
+query :: (FromBolt a, HasCallStack) => Text -> H.HashMap Text Ps -> BoltM (Either DecodeError (V.Vector a))
+query = queryWith rowDecoder
+
+-- | Like 'query', but with an explicit 'RowDecoder' instead of using 'FromBolt'.
+queryWith :: HasCallStack => RowDecoder a -> Text -> H.HashMap Text Ps -> BoltM (Either DecodeError (V.Vector a))
+queryWith decoder cypher params = BoltM $ ReaderT $ \conn -> do
+  (cols, recs) <- queryPWithFieldsIO conn cypher params
+  pure $ decodeRows decoder cols recs
+
 -- | Run a Cypher query and return a 'ResultSet' (field names + records).
 -- Use 'decodeResultSet' or 'groupByField' for multi-pass decoding.
 -- Pass 'mempty' for no parameters.
---
--- Connection is the last argument to support partial application with
--- @ReaderT Connection IO@ or connection pools.
-queryResult :: HasCallStack => Text -> H.HashMap Text Ps -> Connection -> IO ResultSet
-queryResult cypher params conn = do
+queryResult :: HasCallStack => Text -> H.HashMap Text Ps -> BoltM ResultSet
+queryResult cypher params = BoltM $ ReaderT $ \conn -> do
   (fs, rs) <- queryPWithFieldsIO conn cypher params
   pure $ ResultSet fs rs
 
+-- | Run a Cypher query, decode each record using the 'FromBolt' instance, and
+-- return the decoded rows paired with server metadata ('QueryMeta').
+-- Pass 'mempty' for no parameters.
+queryMeta :: (FromBolt a, HasCallStack) => Text -> H.HashMap Text Ps -> BoltM (Either DecodeError (V.Vector a), QueryMeta)
+queryMeta = queryMetaWith rowDecoder
+
+-- | Like 'queryMeta', but with an explicit 'RowDecoder' instead of using 'FromBolt'.
+queryMetaWith :: HasCallStack => RowDecoder a -> Text -> H.HashMap Text Ps -> BoltM (Either DecodeError (V.Vector a), QueryMeta)
+queryMetaWith decoder cypher params = BoltM $ ReaderT $ \conn -> do
+  (fs, rs, qi) <- queryPMetaIO conn cypher params
+  pure (decodeRows decoder fs rs, qi)
 
 -- | Run a Cypher query and return a 'ResultSet' paired with server metadata
--- ('PullInfos' — timing, statistics, notifications, plan/profile).
+-- ('QueryMeta' — timing, statistics, notifications, plan/profile).
 -- Pass 'mempty' for no parameters.
-queryMeta :: HasCallStack => Text -> H.HashMap Text Ps -> Connection -> IO (ResultSet, PullInfos)
-queryMeta cypher params conn = do
-  (fs, rs, pi) <- queryPMetaIO conn cypher params
-  pure (ResultSet fs rs, pi)
+queryResultMeta :: HasCallStack => Text -> H.HashMap Text Ps -> BoltM (ResultSet, QueryMeta)
+queryResultMeta cypher params = BoltM $ ReaderT $ \conn -> do
+  (fs, rs, qi) <- queryPMetaIO conn cypher params
+  pure (ResultSet fs rs, qi)
+
+
+-- | Run a Cypher query for side effects only, discarding the result.
+-- Pass 'mempty' for no parameters.
+execute :: HasCallStack => Text -> H.HashMap Text Ps -> BoltM ()
+execute cypher params = void $ queryResult cypher params
 
 
 -- | Run an action inside an explicit transaction. Automatically commits on success
@@ -273,17 +328,3 @@ withTransaction' pool@BoltPool{bpRetryConfig} action =
     withRetryTransaction bpRetryConfig conn action
 
 
--- | Run a Cypher query, decode each record using the 'FromRow' instance, and
--- return the decoded rows or a 'DecodeError'. Pass 'mempty' for no parameters.
---
--- Connection is the last argument to support partial application with
--- @ReaderT Connection IO@ or connection pools.
-query :: (FromRow a, HasCallStack) => Text -> H.HashMap Text Ps -> Connection -> IO (Either DecodeError (V.Vector a))
-query = queryWith rowDecoder
-
-
--- | Like 'query', but with an explicit 'RowDecoder' instead of using 'FromRow'.
-queryWith :: HasCallStack => RowDecoder a -> Text -> H.HashMap Text Ps -> Connection -> IO (Either DecodeError (V.Vector a))
-queryWith decoder cypher params conn = do
-  (cols, recs) <- queryPWithFieldsIO conn cypher params
-  pure $ decodeRows decoder cols recs

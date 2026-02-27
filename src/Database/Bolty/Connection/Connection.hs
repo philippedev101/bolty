@@ -16,11 +16,12 @@ import           Data.Default           (Default(..))
 import           Data.Persist           (HasEndianness, runGet, getBE)
 import           Data.Word              (Word16)
 import           GHC.Stack              (HasCallStack, withFrozenCallStack)
-import           Network.Connection     (Connection, ConnectionParams(..), connectTo, connectionClose,
+import           Network.Connection     (Connection, ConnectionParams(..), connectFromSocket, connectionClose,
                                         connectionGetExact, connectionPut,
                                         initConnectionContext)
 import qualified Data.ByteString        as BS
 import qualified Data.Text              as T
+import qualified Network.Socket         as NS
 import qualified System.Timeout         as ST (timeout)
 import           TextShow               (TextShow, showt)
 
@@ -42,8 +43,17 @@ connect use_tls host port timeout = liftIO $ do
         , connectionUseSecure = if use_tls then Just def else Nothing
         , connectionUseSocks  = Nothing
         }
-  conn <- timeoutThrow timeout ("connecting to " <> host <> ":" <> showt port) $ connectTo ctx params
-  pure (conn, timeout)
+  let hints = NS.defaultHints { NS.addrSocketType = NS.Stream }
+  addrs <- NS.getAddrInfo (Just hints) (Just $ T.unpack host) (Just $ show port)
+  case addrs of
+    [] -> fail $ "Cannot resolve " ++ T.unpack host
+    (addr:_) -> do
+      sock <- NS.openSocket addr
+      NS.setSocketOption sock NS.NoDelay 1
+      timeoutThrow timeout ("connecting to " <> host <> ":" <> showt port) $ do
+        NS.connect sock (NS.addrAddress addr)
+        conn <- connectFromSocket ctx sock params
+        pure (conn, timeout)
 
 
 close :: (MonadIO m, HasCallStack) => Connection -> Int -> m ()

@@ -23,6 +23,7 @@ dependencies:
   - bytestring
   - crypton-connection
   - data-default
+  - network
   - extra
   - mtl
   - split

@@ -260,8 +260,8 @@ sendPs :: MonadPipe m => NC.Connection -> Int -> Ps -> m ()
 sendPs rawConn tout ps = do
   let bs = PS.pack ps
   let chunks = chunksOfBSL 65_535 bs
-  mapM_ (C.send rawConn tout . BSL.toStrict . addChunkHeader) chunks
-  C.send rawConn tout (BS.pack [0, 0])
+  let encoded = BSL.toStrict $ mconcat (map addChunkHeader chunks) <> BSL.pack [0, 0]
+  C.send rawConn tout encoded
   where addChunkHeader :: BSL.ByteString -> BSL.ByteString
         addChunkHeader chunk = let size = fromIntegral (BSL.length chunk) :: Word16
                                 in runPutLazy (putBE size) <> chunk

@@ -63,6 +63,7 @@ library
     , data-default
     , extra
     , mtl
+    , network
     , packstream
     , persist
     , resource-pool
@@ -94,6 +95,7 @@ test-suite bolty-integration
     , data-default
     , extra
     , mtl
+    , network
     , packstream
     , persist
     , sandwich
@@ -122,6 +124,7 @@ test-suite bolty-test
     , data-default
     , extra
     , mtl
+    , network
     , packstream
     , persist
     , sandwich

@@ -30,6 +30,7 @@ import qualified Data.PackStream               as PS
 import           Data.PackStream.Ps            as PS
 import           Data.PackStream.Integer       (fromPSInteger)
 import           Database.Bolty.Notification   (Notification, parseNotifications)
+import           Database.Bolty.Plan           (PlanNode, ProfileNode, parsePlan, parseProfile)
 import           Database.Bolty.Stats          (QueryStats, parseStats)
 import           Database.Bolty.Record         (Record)
 
@@ -79,7 +80,9 @@ makeSuccessPull records map = do
   let profile = H.lookup "profile" map
   let notifications = H.lookup "notifications" map
   let parsedNotifications = parseNotifications notifications
-  let infos = QueryMeta{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, db}
+  let parsedPlan = parsePlan plan
+  let parsedProfile = parseProfile profile
+  let infos = QueryMeta{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, parsedPlan, parsedProfile, db}
   pure $ SuccessPull{records, infos}
 
 
@@ -161,7 +164,9 @@ mapToSuccessPull records map = do
   let profile       = H.lookup "profile" map
   let notifications = H.lookup "notifications" map
   let parsedNotifications = parseNotifications notifications
-  let infos = QueryMeta{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, db}
+  let parsedPlan    = parsePlan plan
+  let parsedProfile = parseProfile profile
+  let infos = QueryMeta{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, parsedPlan, parsedProfile, db}
   pure $ SuccessPull{records, infos}
 
 
@@ -193,6 +198,10 @@ data QueryMeta = QueryMeta
   -- ^ a list of all notifications generated during execution of this statement. May be omitted.
   , parsedNotifications :: !(V.Vector Notification)
   -- ^ parsed notifications from the raw field above.
+  , parsedPlan :: !(Maybe PlanNode)
+  -- ^ parsed plan tree from the raw @plan@ field above.
+  , parsedProfile :: !(Maybe ProfileNode)
+  -- ^ parsed profile tree from the raw @profile@ field above.
   , db :: !T.Text
   -- ^ the database name where the query was executed (v4.0+).
   }

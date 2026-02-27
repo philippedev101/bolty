@@ -9,14 +9,18 @@ module Database.Bolty.Pool
   , ValidationStrategy(..)
   , RetryConfig(..)
   , defaultRetryConfig
+  , PoolCounters(..)
   , createPool
   , destroyPool
   , withConnection
+  , poolCounters
   ) where
 
 import           Control.Exception                (SomeException, mask, try, fromException, throwIO)
+import           Data.IORef                       (IORef, newIORef, readIORef, atomicModifyIORef')
 import           Data.Pool                        (Pool)
 import qualified Data.Pool                        as Pool
+import           Data.Word                        (Word64)
 import           GHC.Clock                        (getMonotonicTimeNSec)
 import           GHC.Stack                        (HasCallStack)
 
@@ -79,7 +83,7 @@ defaultPoolConfig = PoolConfig
   , idleTimeout        = 60
   , maxPingRetries     = 1
   , retryConfig        = defaultRetryConfig
-  , validationStrategy = AlwaysPing
+  , validationStrategy = PingIfIdle 30
   }
 
 
@@ -89,7 +93,21 @@ data BoltPool = BoltPool
   , bpMaxRetries  :: !Int
   , bpRetryConfig :: !RetryConfig
   , bpValidation  :: !ValidationStrategy
+  , bpActiveConns :: !(IORef Int)
+  , bpTotalAcqs   :: !(IORef Int)
+  , bpTotalWaitNs :: !(IORef Word64)
   }
+
+
+-- | Snapshot of pool-level counters.
+data PoolCounters = PoolCounters
+  { pcActive      :: !Int
+  -- ^ Number of connections currently checked out.
+  , pcTotalAcqs   :: !Int
+  -- ^ Lifetime count of connection acquisitions.
+  , pcTotalWaitNs :: !Word64
+  -- ^ Cumulative nanoseconds spent waiting for connections.
+  } deriving (Show, Eq)
 
 
 -- | Create a new connection pool.
@@ -105,15 +123,18 @@ createPool cfg PoolConfig{..} = do
           min idleTimeout (fromIntegral (serverSecs - 5))
         _ -> idleTimeout
   P.close probe
-  let poolCfg = Pool.setNumStripes (Just 1)
-              $ Pool.defaultPoolConfig
+  let poolCfg = Pool.defaultPoolConfig
                   (P.connect cfg)           -- create
                   P.close                   -- destroy
                   effectiveIdle             -- idle timeout (seconds)
                   maxConnections            -- max resources
   pool <- Pool.newPool poolCfg
+  activeRef <- newIORef 0
+  acqRef    <- newIORef 0
+  waitRef   <- newIORef 0
   pure BoltPool { bpPool = pool, bpMaxRetries = maxPingRetries
-                , bpRetryConfig = retryConfig, bpValidation = validationStrategy }
+                , bpRetryConfig = retryConfig, bpValidation = validationStrategy
+                , bpActiveConns = activeRef, bpTotalAcqs = acqRef, bpTotalWaitNs = waitRef }
 
 
 -- | Destroy the pool, closing all connections.
@@ -126,12 +147,18 @@ destroyPool BoltPool{bpPool} = Pool.destroyAllResources bpPool
 -- On connection failure during the action, discards the dead connection and
 -- retries once with a fresh one.
 withConnection :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
-withConnection BoltPool{bpPool, bpMaxRetries, bpValidation} action =
+withConnection BoltPool{bpPool, bpMaxRetries, bpValidation, bpActiveConns, bpTotalAcqs, bpTotalWaitNs} action =
     go (bpMaxRetries + 1) True
   where
     go 0 _ = fail "withConnection: no healthy connection available"
     go n canRetryDead = mask $ \restore -> do
+      t0 <- getMonotonicTimeNSec
       (conn, localPool) <- Pool.takeResource bpPool
+      t1 <- getMonotonicTimeNSec
+      atomicModifyIORef' bpActiveConns $ \x -> (x + 1, ())
+      atomicModifyIORef' bpTotalAcqs $ \x -> (x + 1, ())
+      atomicModifyIORef' bpTotalWaitNs $ \x -> (x + (t1 - t0), ())
+      let decActive = atomicModifyIORef' bpActiveConns $ \x -> (x - 1, ())
       shouldPing <- needsPing bpValidation conn
       healthy <- if shouldPing then P.ping conn else pure True
       if healthy
@@ -141,16 +168,20 @@ withConnection BoltPool{bpPool, bpMaxRetries, bpValidation} action =
             Right x -> do
               touchConnection conn
               Pool.putResource localPool conn
+              decActive
               pure x
             Left (e :: SomeException)
               | canRetryDead, isConnectionError e -> do
                   Pool.destroyResource bpPool localPool conn
+                  decActive
                   restore $ go n False   -- retry with fresh connection, no more retries
               | otherwise -> do
                   Pool.destroyResource bpPool localPool conn
+                  decActive
                   restore $ throwIOSome e
         else do
           Pool.destroyResource bpPool localPool conn
+          decActive
           restore $ go (n - 1) canRetryDead
 
     -- | Check if a connection needs a ping based on the validation strategy.
@@ -174,3 +205,12 @@ withConnection BoltPool{bpPool, bpMaxRetries, bpValidation} action =
     isConnectionError e = case fromException e :: Maybe Error of
       Just (NonboltyError _) -> True
       _                      -> False
+
+
+-- | Read a snapshot of the pool's lifetime counters.
+poolCounters :: BoltPool -> IO PoolCounters
+poolCounters BoltPool{bpActiveConns, bpTotalAcqs, bpTotalWaitNs} = do
+  active <- readIORef bpActiveConns
+  acqs   <- readIORef bpTotalAcqs
+  waitNs <- readIORef bpTotalWaitNs
+  pure PoolCounters{pcActive = active, pcTotalAcqs = acqs, pcTotalWaitNs = waitNs}

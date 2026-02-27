@@ -41,6 +41,7 @@ library
       Database.Bolty.Message.Request
       Database.Bolty.Message.Response
       Database.Bolty.Notification
+      Database.Bolty.Plan
       Database.Bolty.Pool
       Database.Bolty.Record
       Database.Bolty.ResultSet

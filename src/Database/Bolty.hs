@@ -71,9 +71,11 @@ module Database.Bolty
   , PoolConfig(..)
   , defaultPoolConfig
   , ValidationStrategy(..)
+  , PoolCounters(..)
   , createPool
   , destroyPool
   , withConnection
+  , poolCounters
     -- * Routing
   , AccessMode(..)
   , RoutingTable(..)
@@ -96,6 +98,11 @@ module Database.Bolty
   , readTransaction
   , writeTransaction
   , getLastBookmarks
+    -- * Plan / Profile
+  , PlanNode(..)
+  , ProfileNode(..)
+  , queryExplain
+  , queryProfile
     -- * Query logging
   , QueryLog(..)
     -- * Notifications
@@ -147,6 +154,7 @@ module Database.Bolty
 
 import           Database.Bolty.Connection          (queryPWithFieldsIO, queryPMetaIO)
 import           Database.Bolty.Logging            (QueryLog(..))
+import           Database.Bolty.Plan              (PlanNode(..), ProfileNode(..))
 import           Database.Bolty.Notification      (Notification(..), Severity(..), Position(..))
 import           Database.Bolty.Stats             (QueryStats(..))
 import           Database.Bolty.Decode
@@ -288,6 +296,25 @@ queryResultMeta cypher params = BoltM $ ReaderT $ \conn -> do
 -- Pass 'mempty' for no parameters.
 execute :: HasCallStack => Text -> H.HashMap Text Ps -> BoltM ()
 execute cypher params = void $ queryResult cypher params
+
+
+-- | Run EXPLAIN on a Cypher query, returning the query plan without executing it.
+queryExplain :: HasCallStack => Text -> H.HashMap Text Ps -> BoltM (Maybe PlanNode)
+queryExplain cypher params = do
+  (_, meta) <- queryResultMeta ("EXPLAIN " <> cypher) params
+  pure (parsedPlan meta)
+
+
+-- | Run PROFILE on a Cypher query, returning both decoded rows and the profile tree
+-- with actual execution statistics (db hits, rows, timing, etc.).
+queryProfile :: (FromBolt a, HasCallStack)
+             => Text -> H.HashMap Text Ps
+             -> BoltM (Either DecodeError (V.Vector a), ProfileNode)
+queryProfile cypher params = do
+  (result, meta) <- queryMeta ("PROFILE " <> cypher) params
+  case parsedProfile meta of
+    Just prof -> pure (result, prof)
+    Nothing   -> error "queryProfile: no profile in response"
 
 
 -- | Run an action inside an explicit transaction. Automatically commits on success

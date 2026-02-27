@@ -30,6 +30,7 @@ import qualified Data.Text                       as T
 
 import           Database.Bolty.Connection.Version (Version(..))
 import           Database.Bolty.Logging          (QueryLog(..))
+import           Database.Bolty.Message.Response  (QueryMeta)
 import           Database.Bolty.Notification     (Notification)
 
 
@@ -52,7 +53,7 @@ data Config = Config
   -- ^ Routing configuration. Default: 'NoRouting'.
   , user_agent   :: UserAgent
   -- ^ User-agent string sent in HELLO.
-  , queryLogger          :: Maybe (QueryLog -> IO ())
+  , queryLogger          :: Maybe (QueryLog -> QueryMeta -> IO ())
   -- ^ Optional callback fired after each query completes.
   , notificationHandler  :: Maybe (Notification -> IO ())
   -- ^ Optional callback fired for each server notification (warnings, hints, deprecations).
@@ -89,7 +90,7 @@ data ValidatedConfig = ValidatedConfig
   , timeout              :: Int
   , routing              :: Routing
   , user_agent           :: UserAgent
-  , queryLogger          :: Maybe (QueryLog -> IO ())
+  , queryLogger          :: Maybe (QueryLog -> QueryMeta -> IO ())
   , notificationHandler  :: Maybe (Notification -> IO ())
   }
 
@@ -129,7 +130,7 @@ data Connection = Connection
   , serverIdleTimeout    :: Maybe Int
   -- ^ Server-advertised idle timeout in seconds (from @connection.recv_timeout_seconds@ hint).
   -- 'Nothing' if the server didn't send this hint (Bolt < 5.x or hint not present).
-  , queryLogger          :: Maybe (QueryLog -> IO ())
+  , queryLogger          :: Maybe (QueryLog -> QueryMeta -> IO ())
   -- ^ Optional callback fired after each query completes.
   , notificationHandler  :: Maybe (Notification -> IO ())
   -- ^ Optional callback fired for each server notification.

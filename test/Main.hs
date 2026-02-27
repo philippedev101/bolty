@@ -25,6 +25,7 @@ import           Database.Bolty.Record            (lookupField)
 import qualified Database.Bolty.ResultSet        as RS
 import           Database.Bolty.Logging           (QueryLog(..))
 import           Database.Bolty.Notification     (Notification(..), Severity(..), Position(..), parseNotifications)
+import           Database.Bolty.Plan            (PlanNode(..), ProfileNode(..), parsePlan, parseProfile)
 import           Database.Bolty.Stats           (QueryStats(..), parseStats)
 import           Database.Bolty.Value.Type        (Node(..), Relationship(..), UnboundRelationship(..)
                                                   , Path(..), Date(..), Time(..), LocalTime(..)
@@ -901,7 +902,7 @@ loggingConfigTests = describe "Query logging config" $ do
       Just _  -> expectationFailure "Expected queryLogger to be Nothing"
 
   it "config with logger validates" $ do
-    let cfg = (def :: Config) { queryLogger = Just (\_ -> pure ()) }
+    let cfg = (def :: Config) { queryLogger = Just (\_ _ -> pure ()) }
     case validateConfig cfg of
       Val.Failure errs -> expectationFailure $ "Config with logger should validate: " <> show errs
       Val.Success _    -> pure ()
@@ -1060,6 +1061,177 @@ statsTests = describe "Query stats parsing" $ do
       Just qs -> do
         nodesCreated qs `shouldBe` 0
         containsUpdates qs `shouldBe` False
+
+
+-- = Plan/Profile parsing tests
+
+planTests :: TopSpec
+planTests = describe "Plan parsing" $ do
+
+  it "parsePlan Nothing returns Nothing" $ do
+    parsePlan Nothing `shouldBe` Nothing
+
+  it "parsePlan non-dictionary returns Nothing" $ do
+    parsePlan (Just (PsString "bad")) `shouldBe` Nothing
+
+  it "parsePlan parses a simple plan node" $ do
+    let planPs = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "ProduceResults@neo4j")
+          , ("args", PsDictionary $ H.fromList
+              [ ("planner-impl", PsString "IDP")
+              , ("runtime", PsString "SLOTTED")
+              ])
+          , ("identifiers", PsList $ V.fromList [PsString "n"])
+          , ("estimatedRows", PsFloat 10.0)
+          , ("children", PsList V.empty)
+          ]
+    case parsePlan (Just planPs) of
+      Nothing -> expectationFailure "Expected Just PlanNode"
+      Just pn -> do
+        pnOperatorType pn `shouldBe` "ProduceResults@neo4j"
+        H.size (pnArguments pn) `shouldBe` 2
+        pnIdentifiers pn `shouldBe` V.fromList ["n"]
+        pnEstimatedRows pn `shouldBe` 10.0
+        V.length (pnChildren pn) `shouldBe` 0
+
+  it "parsePlan parses nested children" $ do
+    let child = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "AllNodesScan@neo4j")
+          , ("identifiers", PsList $ V.fromList [PsString "n"])
+          , ("estimatedRows", PsFloat 100.0)
+          , ("children", PsList V.empty)
+          ]
+    let root = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "ProduceResults@neo4j")
+          , ("identifiers", PsList $ V.fromList [PsString "n"])
+          , ("estimatedRows", PsFloat 100.0)
+          , ("children", PsList $ V.fromList [child])
+          ]
+    case parsePlan (Just root) of
+      Nothing -> expectationFailure "Expected Just PlanNode"
+      Just pn -> do
+        V.length (pnChildren pn) `shouldBe` 1
+        pnOperatorType (V.head (pnChildren pn)) `shouldBe` "AllNodesScan@neo4j"
+
+  it "parsePlan requires operatorType" $ do
+    let planPs = PsDictionary $ H.fromList
+          [ ("identifiers", PsList V.empty)
+          , ("estimatedRows", PsFloat 1.0)
+          ]
+    parsePlan (Just planPs) `shouldBe` Nothing
+
+  it "parsePlan defaults missing optional fields" $ do
+    let planPs = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "NodeByLabelScan")
+          ]
+    case parsePlan (Just planPs) of
+      Nothing -> expectationFailure "Expected Just PlanNode"
+      Just pn -> do
+        pnArguments pn `shouldBe` H.empty
+        pnIdentifiers pn `shouldBe` V.empty
+        pnEstimatedRows pn `shouldBe` 0.0
+        V.length (pnChildren pn) `shouldBe` 0
+
+  it "parsePlan skips malformed children" $ do
+    let good = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "Scan") ]
+    let bad = PsString "not a plan node"
+    let root = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "Root")
+          , ("children", PsList $ V.fromList [good, bad, good])
+          ]
+    case parsePlan (Just root) of
+      Nothing -> expectationFailure "Expected Just PlanNode"
+      Just pn -> V.length (pnChildren pn) `shouldBe` 2
+
+
+profileTests :: TopSpec
+profileTests = describe "Profile parsing" $ do
+
+  it "parseProfile Nothing returns Nothing" $ do
+    parseProfile Nothing `shouldBe` Nothing
+
+  it "parseProfile non-dictionary returns Nothing" $ do
+    parseProfile (Just (PsString "bad")) `shouldBe` Nothing
+
+  it "parseProfile parses a full profile node" $ do
+    let profPs = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "ProduceResults@neo4j")
+          , ("args", PsDictionary $ H.fromList
+              [ ("runtime", PsString "SLOTTED") ])
+          , ("identifiers", PsList $ V.fromList [PsString "n"])
+          , ("estimatedRows", PsFloat 10.0)
+          , ("dbHits", PsInteger 42)
+          , ("rows", PsInteger 10)
+          , ("pageCacheHits", PsInteger 5)
+          , ("pageCacheMisses", PsInteger 2)
+          , ("time", PsInteger 1234)
+          , ("children", PsList V.empty)
+          ]
+    case parseProfile (Just profPs) of
+      Nothing -> expectationFailure "Expected Just ProfileNode"
+      Just pr -> do
+        prOperatorType pr `shouldBe` "ProduceResults@neo4j"
+        prDbHits pr `shouldBe` 42
+        prRows pr `shouldBe` 10
+        prPageCacheHits pr `shouldBe` 5
+        prPageCacheMisses pr `shouldBe` 2
+        prTime pr `shouldBe` 1234
+        prEstimatedRows pr `shouldBe` 10.0
+        V.length (prChildren pr) `shouldBe` 0
+
+  it "parseProfile parses nested children" $ do
+    let child = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "AllNodesScan@neo4j")
+          , ("identifiers", PsList $ V.fromList [PsString "n"])
+          , ("estimatedRows", PsFloat 100.0)
+          , ("dbHits", PsInteger 101)
+          , ("rows", PsInteger 100)
+          , ("children", PsList V.empty)
+          ]
+    let root = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "ProduceResults@neo4j")
+          , ("identifiers", PsList $ V.fromList [PsString "n"])
+          , ("estimatedRows", PsFloat 100.0)
+          , ("dbHits", PsInteger 0)
+          , ("rows", PsInteger 100)
+          , ("children", PsList $ V.fromList [child])
+          ]
+    case parseProfile (Just root) of
+      Nothing -> expectationFailure "Expected Just ProfileNode"
+      Just pr -> do
+        V.length (prChildren pr) `shouldBe` 1
+        prDbHits (V.head (prChildren pr)) `shouldBe` 101
+
+  it "parseProfile requires operatorType" $ do
+    let profPs = PsDictionary $ H.fromList
+          [ ("dbHits", PsInteger 5)
+          , ("rows", PsInteger 1)
+          ]
+    parseProfile (Just profPs) `shouldBe` Nothing
+
+  it "parseProfile defaults missing numeric fields to 0" $ do
+    let profPs = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "NodeByLabelScan")
+          ]
+    case parseProfile (Just profPs) of
+      Nothing -> expectationFailure "Expected Just ProfileNode"
+      Just pr -> do
+        prDbHits pr `shouldBe` 0
+        prRows pr `shouldBe` 0
+        prPageCacheHits pr `shouldBe` 0
+        prPageCacheMisses pr `shouldBe` 0
+        prTime pr `shouldBe` 0
+        prEstimatedRows pr `shouldBe` 0.0
+
+  it "parseProfile handles estimatedRows as integer" $ do
+    let profPs = PsDictionary $ H.fromList
+          [ ("operatorType", PsString "Scan")
+          , ("estimatedRows", PsInteger 42)
+          ]
+    case parseProfile (Just profPs) of
+      Nothing -> expectationFailure "Expected Just ProfileNode"
+      Just pr -> prEstimatedRows pr `shouldBe` 42.0
 
 
 -- = Server hint tests
@@ -1471,6 +1643,8 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   loggingConfigTests
   notificationTests
   statsTests
+  planTests
+  profileTests
   serverHintTests
   decodeTests
   sigLocalDateTimeTest

@@ -236,7 +236,7 @@ pullRecords conn recs = do
 
 -- | Fire the query logger callback if configured.
 fireLogger :: Connection -> T.Text -> H.HashMap T.Text Ps -> SuccessRun -> SuccessPull -> Word64 -> IO ()
-fireLogger Connection{queryLogger} cypher params runResp SuccessPull{records, infos = QueryMeta{t_last}} clientNs =
+fireLogger Connection{queryLogger} cypher params runResp SuccessPull{records, infos} clientNs =
   case queryLogger of
     Nothing -> pure ()
     Just logger -> logger QueryLog
@@ -244,9 +244,9 @@ fireLogger Connection{queryLogger} cypher params runResp SuccessPull{records, in
       , qlParameters  = params
       , qlRowCount    = V.length records
       , qlServerFirst = successTFirst runResp
-      , qlServerLast  = t_last
+      , qlServerLast  = t_last infos
       , qlClientTime  = fromIntegral clientNs / 1_000_000
-      }
+      } infos
 
 -- | Fire the notification handler for each parsed notification, if configured.
 fireNotifications :: Connection -> SuccessPull -> IO ()

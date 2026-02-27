@@ -404,6 +404,84 @@ coreTestSuite label mkConfig = do
         Nothing -> expectationFailure "Expected 2"
       liftIO $ destroyPool pool
 
+  describe (label ++ " - Pipelining error recovery") $ do
+
+    it "invalid query fails and connection recovers" $ do
+      cfg <- liftIO getConf
+      pipe <- liftIO $ connect cfg
+      result :: Either SomeException (V.Vector Record) <- liftIO $ try $ queryIO pipe "INVALID CYPHER"
+      case result of
+        Left _  -> pure ()
+        Right _ -> expectationFailure "Expected failure for invalid Cypher"
+      -- Connection should still work after error recovery
+      result2 <- liftIO $ queryIO pipe "RETURN 1 AS n"
+      V.length result2 `shouldBe` 1
+      case asInt (V.head $ V.head result2) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure $ "Expected integer, got: " <> show (V.head $ V.head result2)
+      liftIO $ close pipe
+
+    it "multiple consecutive failures recover" $ do
+      cfg <- liftIO getConf
+      pipe <- liftIO $ connect cfg
+      -- Run 3 invalid queries in sequence, catching each
+      _ :: Either SomeException (V.Vector Record) <- liftIO $ try $ queryIO pipe "BAD QUERY 1"
+      _ :: Either SomeException (V.Vector Record) <- liftIO $ try $ queryIO pipe "BAD QUERY 2"
+      _ :: Either SomeException (V.Vector Record) <- liftIO $ try $ queryIO pipe "BAD QUERY 3"
+      -- Connection should still work
+      result <- liftIO $ queryIO pipe "RETURN 42 AS n"
+      V.length result `shouldBe` 1
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure $ "Expected integer, got: " <> show (V.head $ V.head result)
+      liftIO $ close pipe
+
+    it "valid query works after error in auto-commit" $ do
+      cfg <- liftIO getConf
+      pipe <- liftIO $ connect cfg
+      -- First run a valid query to confirm connection works
+      r1 <- liftIO $ queryIO pipe "RETURN 'before' AS s"
+      V.length r1 `shouldBe` 1
+      -- Trigger an error
+      _ :: Either SomeException (V.Vector Record) <- liftIO $ try $ queryIO pipe "NOT VALID CYPHER"
+      -- Run another valid query
+      r2 <- liftIO $ queryIO pipe "RETURN 'after' AS s"
+      V.length r2 `shouldBe` 1
+      case asText (V.head $ V.head r2) of
+        Just t  -> t `shouldBe` "after"
+        Nothing -> expectationFailure $ "Expected text, got: " <> show (V.head $ V.head r2)
+      liftIO $ close pipe
+
+    it "connection recovers after transaction error" $ do
+      cfg <- liftIO getConf
+      pipe <- liftIO $ connect cfg
+      -- Transaction with invalid query should fail
+      _ :: Either SomeException () <- liftIO $ try $
+        withTransaction pipe $ \conn -> do
+          _ <- queryIO conn "INVALID CYPHER IN TX"
+          pure ()
+      -- Same connection should still work for a new transaction
+      liftIO $ withTransaction pipe $ \conn -> do
+        r <- queryIO conn "RETURN 'recovered' AS s"
+        case asText (V.head $ V.head r) of
+          Just t  -> t `shouldBe` "recovered"
+          Nothing -> expectationFailure $ "Expected text, got: " <> show (V.head $ V.head r)
+      liftIO $ close pipe
+
+    it "parameterized query error recovers" $ do
+      cfg <- liftIO getConf
+      pipe <- liftIO $ connect cfg
+      -- Invalid Cypher with parameters
+      _ :: Either SomeException (V.Vector Record) <- liftIO $ try $
+        queryPIO pipe "NOT VALID $param" (H.singleton "param" (PsInteger 1))
+      -- Connection should still work
+      result <- liftIO $ queryPIO pipe "RETURN $x AS n" (H.singleton "x" (PsInteger 99))
+      V.length result `shouldBe` 1
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 99
+        Nothing -> expectationFailure $ "Expected integer, got: " <> show (V.head $ V.head result)
+      liftIO $ close pipe
+
 
 -- ================================================================
 -- Connection validation test suite

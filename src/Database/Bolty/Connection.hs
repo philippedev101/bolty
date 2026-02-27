@@ -2,6 +2,7 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TypeApplications #-}
 
 -- | Internal module. Not part of the public API.
 module Database.Bolty.Connection
@@ -23,7 +24,7 @@ import           Database.Bolty.Connection.Type
 import           Database.Bolty.Logging
 import           Database.Bolty.Record
 
-import           Control.Exception             (throwIO)
+import           Control.Exception             (SomeException, throwIO, try)
 import           Data.Text                     (Text)
 import           Data.Word                     (Word64)
 import           Debug.Trace                   (traceEventIO)
@@ -151,15 +152,87 @@ queryPMetaIO conn cypher params = do
 -- ---------------------------------------------------------------------------
 
 -- | Run a query with monotonic clock timing, returning the responses and elapsed nanoseconds.
+-- Uses Bolt pipelining: sends RUN + PULL before reading either response,
+-- saving one network round-trip compared to the sequential approach.
 timedQuery :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (SuccessRun, SuccessPull, Word64)
 timedQuery conn cypher params = do
   traceEventIO "START boltWireIO"
   t0 <- getMonotonicTimeNSec
-  runResp <- requestResponseRunIO conn cypher params
-  pullResp <- requestResponsePullIO conn
-  t1 <- getMonotonicTimeNSec
-  traceEventIO "STOP boltWireIO"
-  pure (runResp, pullResp, t1 - t0)
+
+  -- Build RUN request
+  st <- P.getState conn
+  P.requireStateIO conn [Ready, TXready] "RUN"
+  let runRequest = case st of
+        TXready -> RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
+        _       -> RRunAutoCommitTransaction $ (defaultRunAutoCommitTransaction {query = cypher, parameters = params} :: RunAutoCommitTransaction)
+
+  -- Pipeline: send RUN + PULL before receiving either response
+  P.flushIO conn runRequest
+  P.flushIO conn (RPull defaultPull)
+
+  -- Receive RUN response
+  runResult <- try @SomeException $ do
+    runResponse <- P.fetchIO conn
+    case runResponse of
+      RSuccess meta -> do
+        P.setState conn $ case st of
+          TXready -> TXstreaming
+          _       -> Streaming
+        case makeResponseRunAutoCommitTransaction meta of
+          Left err -> throwIO $ WrongMessageFormat err
+          Right v  -> pure v
+      RFailure Failure{code, message} -> do
+        P.setState conn Failed
+        throwIO $ ResponseErrorFailure code message
+      RIgnored ->
+        throwIO ResponseErrorIgnored
+      RRecord _ ->
+        throwIO ResponseErrorRecords
+
+  case runResult of
+    Left err -> do
+      -- RUN failed: consume the IGNORED response for the pipelined PULL
+      _ <- P.fetchIO conn
+      P.reset conn
+      throwIO err
+    Right runResp -> do
+      -- Receive PULL responses
+      pullResp <- pullRecords conn V.empty
+      t1 <- getMonotonicTimeNSec
+      traceEventIO "STOP boltWireIO"
+      pure (runResp, pullResp, t1 - t0)
+
+-- | Pull all records from an in-progress pipelined query.
+-- The initial PULL has already been sent; this receives responses and handles has_more pagination.
+pullRecords :: HasCallStack => Connection -> V.Vector Record -> IO SuccessPull
+pullRecords conn recs = do
+  response <- P.fetchIO conn
+  case response of
+    RSuccess meta -> do
+      let has_more = case H.lookup "has_more" meta of
+                       Just hm -> case fromPs hm of
+                         Success True -> True
+                         _            -> False
+                       Nothing -> False
+      if has_more then do
+        P.flushIO conn $ RPull defaultPull
+        pullRecords conn recs
+      else do
+        st <- P.getState conn
+        P.setState conn $ case st of
+          TXstreaming -> TXready
+          _           -> Ready
+        case makeSuccessPull recs meta of
+          Left err -> throwIO $ WrongMessageFormat err
+          Right v  -> pure v
+    RIgnored -> do
+      P.reset conn
+      throwIO ResponseErrorIgnored
+    RFailure Failure{code, message} -> do
+      P.setState conn Failed
+      P.reset conn
+      throwIO $ ResponseErrorFailure code message
+    RRecord record -> pullRecords conn $ V.snoc recs record
 
 -- | Fire the query logger callback if configured.
 fireLogger :: Connection -> T.Text -> H.HashMap T.Text Ps -> SuccessRun -> SuccessPull -> Word64 -> IO ()

@@ -26,6 +26,7 @@ import           Database.Bolty.Record
 import           Control.Exception             (throwIO)
 import           Data.Text                     (Text)
 import           Data.Word                     (Word64)
+import           Debug.Trace                   (traceEventIO)
 import           GHC.Clock                     (getMonotonicTimeNSec)
 import           GHC.Stack                     (HasCallStack)
 
@@ -152,10 +153,12 @@ queryPMetaIO conn cypher params = do
 -- | Run a query with monotonic clock timing, returning the responses and elapsed nanoseconds.
 timedQuery :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (SuccessRun, SuccessPull, Word64)
 timedQuery conn cypher params = do
+  traceEventIO "START boltWireIO"
   t0 <- getMonotonicTimeNSec
   runResp <- requestResponseRunIO conn cypher params
   pullResp <- requestResponsePullIO conn
   t1 <- getMonotonicTimeNSec
+  traceEventIO "STOP boltWireIO"
   pure (runResp, pullResp, t1 - t0)
 
 -- | Fire the query logger callback if configured.

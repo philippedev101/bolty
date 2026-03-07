@@ -1,5 +1,5 @@
 name:                bolty
-version:             0.1.0.1
+version:             0.1.0.2
 synopsis:            Haskell driver for Neo4j (BOLT protocol 4.4-5.4)
 description: |-
   Native Haskell driver for Neo4j graph database using the BOLT protocol.

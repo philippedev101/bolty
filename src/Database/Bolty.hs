@@ -69,6 +69,10 @@ module Database.Bolty
   , createPool
   , destroyPool
   , withConnection
+  , CheckedOutConnection(..)
+  , acquireConnection
+  , releaseConnection
+  , releaseConnectionOnError
   , poolCounters
     -- * Routing
   , AccessMode(..)
@@ -79,6 +83,7 @@ module Database.Bolty
   , createRoutingPool
   , destroyRoutingPool
   , withRoutingConnection
+  , acquireRoutingConnection
   , withRoutingTransaction
   , invalidateRoutingTable
   , getRoutingTable
@@ -166,6 +171,7 @@ import           Database.Bolty.ResultSet
 import           Database.Bolty.Routing (AccessMode(..), RoutingPool, RoutingPoolConfig(..),
                                         defaultRoutingPoolConfig, createRoutingPool,
                                         destroyRoutingPool, withRoutingConnection,
+                                        acquireRoutingConnection,
                                         withRoutingTransaction, invalidateRoutingTable,
                                         getRoutingTable)
 import           Database.Bolty.Session (Session, SessionConfig(..), defaultSessionConfig,

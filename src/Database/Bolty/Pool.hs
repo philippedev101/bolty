@@ -10,6 +10,10 @@ module Database.Bolty.Pool
   , createPool
   , destroyPool
   , withConnection
+  , CheckedOutConnection(..)
+  , acquireConnection
+  , releaseConnection
+  , releaseConnectionOnError
   , poolCounters
   ) where
 
@@ -187,27 +191,83 @@ withConnection BoltPool{bpPool, bpMaxRetries, bpValidation, bpActiveConns, bpTot
           decActive
           restore $ go (n - 1) canRetryDead
 
-    -- | Check if a connection needs a ping based on the validation strategy.
-    needsPing :: ValidationStrategy -> Connection -> IO Bool
-    needsPing AlwaysPing _    = pure True
-    needsPing NeverPing _     = pure False
-    needsPing (PingIfIdle secs) conn = do
-      now <- getMonotonicTimeNSec
-      lastAct <- connectionLastActivity conn
-      let idleNs = now - lastAct
-      let thresholdNs = fromIntegral secs * 1_000_000_000
-      pure (idleNs >= thresholdNs)
-
     throwIOSome :: SomeException -> IO a
     throwIOSome = throwIO' where
       throwIO' :: SomeException -> IO a
       throwIO' = Control.Exception.throwIO
 
-    -- | Check if an exception is a connection-level error (not a query error).
     isConnectionError :: SomeException -> Bool
     isConnectionError e = case fromException e :: Maybe Error of
       Just (NonboltyError _) -> True
       _                      -> False
+
+
+-- | Check if a connection needs a ping based on the validation strategy.
+needsPing :: ValidationStrategy -> Connection -> IO Bool
+needsPing AlwaysPing _    = pure True
+needsPing NeverPing _     = pure False
+needsPing (PingIfIdle secs) conn = do
+  now <- getMonotonicTimeNSec
+  lastAct <- connectionLastActivity conn
+  let idleNs = now - lastAct
+  let thresholdNs = fromIntegral secs * 1_000_000_000
+  pure (idleNs >= thresholdNs)
+
+
+-- | A checked-out connection handle, bundling the connection with its
+-- local pool reference for proper release.
+type CheckedOutConnection :: Type
+data CheckedOutConnection = CheckedOutConnection
+  { cocConnection :: !Connection
+  , cocLocalPool  :: !(Pool.LocalPool Connection)
+  , cocBoltPool   :: !BoltPool
+  }
+
+
+-- | Acquire a validated connection from the pool. The caller is responsible
+-- for releasing it with 'releaseConnection' or 'releaseConnectionOnError'.
+--
+-- This is the low-level primitive behind 'withConnection'. Prefer
+-- 'withConnection' for simple request-response patterns.
+-- Use 'acquireConnection' when you need the connection to outlive a callback
+-- (e.g. for streaming with @bracketIO@).
+acquireConnection :: BoltPool -> IO CheckedOutConnection
+acquireConnection bp@BoltPool{bpPool, bpMaxRetries, bpValidation, bpActiveConns, bpTotalAcqs, bpTotalWaitNs} =
+    go (bpMaxRetries + 1)
+  where
+    go 0 = fail "acquireConnection: no healthy connection available"
+    go n = do
+      t0 <- getMonotonicTimeNSec
+      (conn, localPool) <- Pool.takeResource bpPool
+      t1 <- getMonotonicTimeNSec
+      atomicModifyIORef' bpActiveConns $ \x -> (x + 1, ())
+      atomicModifyIORef' bpTotalAcqs $ \x -> (x + 1, ())
+      atomicModifyIORef' bpTotalWaitNs $ \x -> (x + (t1 - t0), ())
+      shouldPing <- needsPing bpValidation conn
+      healthy <- if shouldPing then P.ping conn else pure True
+      if healthy
+        then pure CheckedOutConnection
+              { cocConnection = conn, cocLocalPool = localPool, cocBoltPool = bp }
+        else do
+          Pool.destroyResource bpPool localPool conn
+          atomicModifyIORef' bpActiveConns $ \x -> (x - 1, ())
+          go (n - 1)
+
+
+-- | Release a connection back to the pool after successful use.
+releaseConnection :: CheckedOutConnection -> IO ()
+releaseConnection CheckedOutConnection{cocConnection, cocLocalPool, cocBoltPool} = do
+  touchConnection cocConnection
+  Pool.putResource cocLocalPool cocConnection
+  atomicModifyIORef' (bpActiveConns cocBoltPool) $ \x -> (x - 1, ())
+
+
+-- | Release a connection after an error, destroying it instead of returning
+-- it to the pool (since it may be in a bad state).
+releaseConnectionOnError :: CheckedOutConnection -> IO ()
+releaseConnectionOnError CheckedOutConnection{cocConnection, cocLocalPool, cocBoltPool} = do
+  Pool.destroyResource (bpPool cocBoltPool) cocLocalPool cocConnection
+  atomicModifyIORef' (bpActiveConns cocBoltPool) $ \x -> (x - 1, ())
 
 
 -- | Read a snapshot of the pool's lifetime counters.

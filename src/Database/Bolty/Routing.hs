@@ -12,6 +12,7 @@ module Database.Bolty.Routing
   , createRoutingPool
   , destroyRoutingPool
   , withRoutingConnection
+  , acquireRoutingConnection
   , withRoutingTransaction
   , invalidateRoutingTable
     -- * Internals (exported for testing)
@@ -170,6 +171,38 @@ withRoutingConnection rp mode action = do
   when (V.null addrs) $
     throwIO $ RoutingTableError $ "No servers available for " <> T.pack (show mode)
   tryAddresses rp addrs (V.length addrs) Nothing action
+
+
+-- | Acquire a routed connection by access mode. Returns a
+-- 'CheckedOutConnection' that must be released by the caller.
+-- Tries addresses in round-robin order, failing over on unavailable servers.
+acquireRoutingConnection :: HasCallStack => RoutingPool -> AccessMode -> IO CheckedOutConnection
+acquireRoutingConnection rp mode = do
+  rt <- getOrRefreshTable rp
+  let addrs = case mode of
+        ReadAccess  -> readers rt
+        WriteAccess -> writers rt
+  when (V.null addrs) $
+    throwIO $ RoutingTableError $ "No servers available for " <> T.pack (show mode)
+  tryAcquireAddresses rp addrs (V.length addrs) Nothing
+
+
+-- | Try addresses in round-robin order for acquire, failing over on connection errors.
+tryAcquireAddresses :: HasCallStack
+                    => RoutingPool -> V.Vector Text -> Int -> Maybe SomeException -> IO CheckedOutConnection
+tryAcquireAddresses _rp _addrs 0 (Just lastErr) = throwIO lastErr
+tryAcquireAddresses _rp _addrs 0 Nothing =
+  throwIO $ RoutingTableError "All servers unavailable"
+tryAcquireAddresses rp addrs remaining _lastErr = do
+  addr <- roundRobin rp addrs
+  pool <- getOrCreatePool rp addr
+  result <- try $ acquireConnection pool
+  case result of
+    Right coc -> pure coc
+    Left (e :: SomeException)
+      | remaining > 1, isServerUnavailable e ->
+          tryAcquireAddresses rp addrs (remaining - 1) (Just e)
+      | otherwise -> throwIO e
 
 
 -- | Try addresses in round-robin order, failing over on connection errors.

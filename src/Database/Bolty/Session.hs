@@ -6,7 +6,8 @@ module Database.Bolty.Session
   , getBookmarks
   , updateBookmark
     -- * Session
-  , Session
+  , Session(..)
+  , SessionPool(..)
   , SessionConfig(..)
   , defaultSessionConfig
   , createSession

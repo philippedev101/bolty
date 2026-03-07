@@ -19,7 +19,3 @@ allow-newer-deps:
 - resource-pool
 
 system-ghc: true
-
-nix:
-  enable: true
-  shell-file: nix/ghc912.nix

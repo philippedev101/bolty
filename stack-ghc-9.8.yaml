@@ -14,7 +14,3 @@ allow-newer-deps:
 - validation-selective
 
 system-ghc: true
-
-nix:
-  enable: true
-  shell-file: nix/ghc98.nix

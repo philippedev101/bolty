@@ -16,7 +16,3 @@ allow-newer-deps:
 - streamly-core
 
 system-ghc: true
-
-nix:
-  enable: true
-  shell-file: nix/ghc96.nix

@@ -130,7 +130,8 @@ createPool cfg PoolConfig{..} = do
           min idleTimeout (fromIntegral (serverSecs - 5))
         _ -> idleTimeout
   P.close probe
-  let poolCfg = Pool.defaultPoolConfig
+  let poolCfg = Pool.setNumStripes (Just 1)
+              $ Pool.defaultPoolConfig
                   (P.connect cfg)           -- create
                   P.close                   -- destroy
                   effectiveIdle             -- idle timeout (seconds)

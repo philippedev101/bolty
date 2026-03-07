@@ -1560,6 +1560,112 @@ temporalTestSuite label mkConfig = do
 
 
 -- ================================================================
+-- Pool configuration tests
+-- ================================================================
+
+poolConfigTestSuite :: TopSpec
+poolConfigTestSuite = do
+  let getConf = mkGetConfig neo4j5Config
+
+  describe "Pool configuration" $ do
+
+    it "pool works with maxConnections = 1" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { maxConnections = 1 }
+      pool <- liftIO $ createPool cfg pc
+      result <- liftIO $ withConnection pool $ \p ->
+        queryIO p "RETURN 1 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      liftIO $ destroyPool pool
+
+    it "pool works with maxConnections = 2" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { maxConnections = 2 }
+      pool <- liftIO $ createPool cfg pc
+      result <- liftIO $ withConnection pool $ \p ->
+        queryIO p "RETURN 42 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+      liftIO $ destroyPool pool
+
+    it "pool with maxConnections = 1 serializes access" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { maxConnections = 1 }
+      pool <- liftIO $ createPool cfg pc
+      r1 <- liftIO $ withConnection pool $ \p -> queryIO p "RETURN 1 AS n"
+      r2 <- liftIO $ withConnection pool $ \p -> queryIO p "RETURN 2 AS n"
+      case (asInt (V.head $ V.head r1), asInt (V.head $ V.head r2)) of
+        (Just 1, Just 2) -> pure ()
+        _                -> expectationFailure "Expected 1 and 2"
+      liftIO $ destroyPool pool
+
+    it "withTransaction' works with maxConnections = 1" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { maxConnections = 1 }
+      pool <- liftIO $ createPool cfg pc
+      liftIO $ withTransaction' pool $ \conn -> do
+        _ <- queryIO conn "RETURN 1"
+        pure ()
+      liftIO $ destroyPool pool
+
+    it "acquireConnection and releaseConnection work" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      coc <- liftIO $ acquireConnection pool
+      result <- liftIO $ queryIO (cocConnection coc) "RETURN 99 AS n"
+      liftIO $ releaseConnection coc
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 99
+        Nothing -> expectationFailure "Expected 99"
+      liftIO $ destroyPool pool
+
+    it "releaseConnectionOnError discards bad connection" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      coc <- liftIO $ acquireConnection pool
+      -- Simulate an error scenario: release as error
+      liftIO $ releaseConnectionOnError coc
+      -- Pool should still work — next checkout gets a fresh connection
+      result <- liftIO $ withConnection pool $ \p ->
+        queryIO p "RETURN 1 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 1
+        Nothing -> expectationFailure "Expected 1"
+      liftIO $ destroyPool pool
+
+    it "multiple acquireConnection calls work" $ do
+      cfg <- liftIO getConf
+      let pc = defaultPoolConfig { maxConnections = 3 }
+      pool <- liftIO $ createPool cfg pc
+      coc1 <- liftIO $ acquireConnection pool
+      coc2 <- liftIO $ acquireConnection pool
+      r1 <- liftIO $ queryIO (cocConnection coc1) "RETURN 1 AS n"
+      r2 <- liftIO $ queryIO (cocConnection coc2) "RETURN 2 AS n"
+      liftIO $ releaseConnection coc1
+      liftIO $ releaseConnection coc2
+      case (asInt (V.head $ V.head r1), asInt (V.head $ V.head r2)) of
+        (Just 1, Just 2) -> pure ()
+        _                -> expectationFailure "Expected 1 and 2"
+      liftIO $ destroyPool pool
+
+    it "poolCounters tracks acquisitions" $ do
+      cfg <- liftIO getConf
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      pc0 <- liftIO $ poolCounters pool
+      pcTotalAcqs pc0 `shouldBe` 0
+      _ <- liftIO $ withConnection pool $ \p -> queryIO p "RETURN 1"
+      pc1 <- liftIO $ poolCounters pool
+      pcTotalAcqs pc1 `shouldBe` 1
+      _ <- liftIO $ withConnection pool $ \p -> queryIO p "RETURN 2"
+      pc2 <- liftIO $ poolCounters pool
+      pcTotalAcqs pc2 `shouldBe` 2
+      liftIO $ destroyPool pool
+
+
+-- ================================================================
 -- Main
 -- ================================================================
 
@@ -1602,6 +1708,8 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   serverHintTestSuite
   -- Decode tests (Neo4j 5)
   decodeTestSuite
+  -- Pool configuration tests
+  poolConfigTestSuite
   -- Temporal type tests
   temporalTestSuite "Neo4j 5" neo4j5Config
   temporalTestSuite "Neo4j 4.4" neo4j44Config

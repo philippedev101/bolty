@@ -462,6 +462,9 @@ poolConfigTests = describe "Pool config" $ do
   it "defaultPoolConfig has idleTimeout == 60" $ do
     idleTimeout defaultPoolConfig `shouldBe` 60
 
+  it "defaultPoolConfig maxConnections >= 1 (required by resource-pool)" $ do
+    (maxConnections defaultPoolConfig >= 1) `shouldBe` True
+
 
 -- = Retry config and isTransient tests
 

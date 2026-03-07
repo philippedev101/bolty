@@ -32,6 +32,8 @@ import           Database.Bolty.Plan           (PlanNode, ProfileNode, parsePlan
 import           Database.Bolty.Stats          (QueryStats, parseStats)
 import           Database.Bolty.Record         (Record)
 
+-- | A BOLT server response message.
+--
 -- the server always responds with one summary message if the connection is still open
 -- the server always responds with zero or more detail messages before sending a summary message
 type Response :: Type
@@ -57,6 +59,7 @@ instance PS.PackStream Response where
 
 
 
+-- | Parse a RUN SUCCESS response for an auto-commit transaction.
 makeResponseRunAutoCommitTransaction :: H.HashMap T.Text Ps -> Either T.Text SuccessRun
 makeResponseRunAutoCommitTransaction map = do
   fields <- PS.lookupMaybeError "fields" map
@@ -65,6 +68,7 @@ makeResponseRunAutoCommitTransaction map = do
 
 
 
+-- | Build a 'SuccessPull' from collected records and PULL SUCCESS metadata (Either version).
 makeSuccessPull :: V.Vector Record -> H.HashMap T.Text Ps -> Either T.Text SuccessPull
 makeSuccessPull records map = do
   let bookmark = case PS.lookupMaybeError "bookmark" map of
@@ -88,6 +92,7 @@ makeSuccessPull records map = do
 
 
 
+-- | A server-reported failure with a Neo4j error code and human-readable message.
 type Failure :: Type
 data Failure = Failure
   { code :: !T.Text
@@ -104,6 +109,7 @@ instance PS.PackStream Failure where
 
 
 
+-- | Parsed HELLO SUCCESS metadata.
 type SuccessHello :: Type
 data SuccessHello = SuccessHello
   { server :: !T.Text
@@ -114,19 +120,23 @@ data SuccessHello = SuccessHello
   -- ^ set of optional configuration hints to be considered by the driver
   }
 
+-- | Parsed RUN SUCCESS metadata, either auto-commit or explicit transaction.
 type SuccessRun :: Type
 data SuccessRun
   = AutoCommitTransaction SuccessRunAutoCommitTransaction
   | ExplicitTransaction SuccessRunExplicitTransaction
 
+-- | Extract the result field names from a 'SuccessRun'.
 successFields :: SuccessRun -> V.Vector T.Text
 successFields (AutoCommitTransaction (SuccessRunAutoCommitTransaction fields _)) = fields
 successFields (ExplicitTransaction (SuccessRunExplicitTransaction fields _ _)) = fields
 
+-- | Extract the @t_first@ timing value from a 'SuccessRun'.
 successTFirst :: SuccessRun -> Int64
 successTFirst (AutoCommitTransaction (SuccessRunAutoCommitTransaction _ tf)) = tf
 successTFirst (ExplicitTransaction (SuccessRunExplicitTransaction _ tf _)) = tf
 
+-- | RUN SUCCESS metadata for an auto-commit transaction.
 type SuccessRunAutoCommitTransaction :: Type
 data SuccessRunAutoCommitTransaction = SuccessRunAutoCommitTransaction
   { fields :: !(V.Vector T.Text)
@@ -135,6 +145,7 @@ data SuccessRunAutoCommitTransaction = SuccessRunAutoCommitTransaction
   -- ^ the time, specified in ms, which the first record in the result stream is available after
   }
 
+-- | RUN SUCCESS metadata for an explicit transaction.
 type SuccessRunExplicitTransaction :: Type
 data SuccessRunExplicitTransaction = SuccessRunExplicitTransaction
   { fields :: !(V.Vector T.Text)
@@ -145,11 +156,13 @@ data SuccessRunExplicitTransaction = SuccessRunExplicitTransaction
   -- ^ specifies the server assigned statement ID to reference the server side result-set with commencing BEGIN+RUN+PULL and BEGIN+RUN+DISCARD messages.
   }
 
+-- | Parsed DISCARD SUCCESS response.
 type SuccessDiscard :: Type
 data SuccessDiscard
   = DiscardMore
   | DiscardLast SuccessDiscardLast
 
+-- | Final DISCARD SUCCESS metadata with bookmark and database.
 type SuccessDiscardLast :: Type
 data SuccessDiscardLast = SuccessDiscardLast
   { bookmark :: !T.Text
@@ -158,6 +171,7 @@ data SuccessDiscardLast = SuccessDiscardLast
   -- ^ the database name where the query is executed.
   }
 
+-- | Build a 'SuccessPull' from collected records and PULL SUCCESS metadata (Result version).
 mapToSuccessPull :: V.Vector Record -> H.HashMap T.Text Ps -> PS.Result SuccessPull
 mapToSuccessPull records map = do
   bookmark :: Maybe T.Text <- PS.lookupMaybe "bookmark" map
@@ -214,6 +228,7 @@ data QueryMeta = QueryMeta
   -- ^ the database name where the query was executed (v4.0+).
   }
 
+-- | Parsed COMMIT SUCCESS metadata.
 type SuccessCommit :: Type
 data SuccessCommit = SuccessCommit
   { bookmark :: !T.Text

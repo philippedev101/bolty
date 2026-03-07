@@ -30,6 +30,7 @@ timeoutThrow milliseconds associated_data action = withFrozenCallStack $ do
     Nothing -> fail $ "Timeout: " ++ show (showt associated_data)
 
 
+-- | Open a raw TCP connection to the given host and port with optional TLS.
 connect :: (MonadIO m, HasCallStack) => Bool -> T.Text -> Word16 -> Int -> m (Connection, Int)
 connect use_tls host port timeout = liftIO $ do
   ctx <- initConnectionContext
@@ -52,15 +53,18 @@ connect use_tls host port timeout = liftIO $ do
         pure (conn, timeout)
 
 
+-- | Close a raw TCP connection.
 close :: (MonadIO m, HasCallStack) => Connection -> Int -> m ()
 close conn timeout = liftIO $ timeoutThrow timeout ("closing connection" :: T.Text) $ connectionClose conn
 
 
+-- | Receive exactly @size@ bytes from the connection with a timeout.
 receiveBytestring :: (MonadIO m, HasCallStack) => Connection -> Int -> Int -> m BS.ByteString
 receiveBytestring conn timeout size =
   liftIO $ timeoutThrow timeout ("receiving " <> showt size <> " bytes") $ connectionGetExact conn size
 
 
+-- | Receive and decode a big-endian binary value from the connection.
 receiveBinary :: forall a m. (HasEndianness a, MonadIO m, HasCallStack) => Connection -> Int -> Int -> m a
 receiveBinary conn timeout size =
   fmap decodeBE $ liftIO $ timeoutThrow timeout ("receiving data" :: T.Text) $ connectionGetExact conn size
@@ -70,6 +74,7 @@ receiveBinary conn timeout size =
       Right a -> a
 
 
+-- | Send raw bytes over the connection with a timeout.
 send :: (MonadIO m, HasCallStack) => Connection -> Int -> BS.ByteString -> m ()
 send conn timeout bytes = do
   let timeout_message = "sending " <> showt (BS.length bytes) <> " bytes"

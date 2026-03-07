@@ -41,6 +41,7 @@ validateVersion Version{minor, major}
   | major > 5                = Just "The latest supported Bolt major version is 5, please open a github issue for support for later protocols"
   | otherwise                = Nothing
 
+-- | Validate and compact a list of BOLT versions into a 4-element handshake spec.
 boltVersionsToSpec :: [Version] -> V.Validation [T.Text] [Word32]
 boltVersionsToSpec [] = V.Failure ["Specify at least one protocol version"]
 boltVersionsToSpec versions =

@@ -30,7 +30,7 @@ import           Database.Bolty.Connection.Instances ()
 import           Database.Bolty.Connection.Type (UserAgent(..), Scheme(..), Routing(..))
 
 
--- the client sends a message
+-- | A BOLT client request message.
 type Request :: Type
 data Request
   = RHello Hello
@@ -108,6 +108,7 @@ fromPsToRunRequest fields =
 
 
 
+-- | HELLO message payload for initial handshake authentication.
 type Hello :: Type
 data Hello =  Hello
   { user_agent :: UserAgent
@@ -123,6 +124,7 @@ instance PackStream Hello where
   fromPs = helloFromPs
 
 
+-- | RUN message payload within an explicit transaction.
 type RunExplicitTransaction :: Type
 data RunExplicitTransaction = RunExplicitTransaction
   { query      :: !T.Text
@@ -139,6 +141,7 @@ runExplicitTransactionToPs RunExplicitTransaction{query, parameters, extra} =
     , toPs extra
     ]
 
+-- | Default 'RunAutoCommitTransaction' with empty query, parameters, and bookmarks.
 defaultRunAutoCommitTransaction :: RunAutoCommitTransaction
 defaultRunAutoCommitTransaction = RunAutoCommitTransaction
   { query       = ""
@@ -152,6 +155,7 @@ defaultRunAutoCommitTransaction = RunAutoCommitTransaction
   , imp_user    = Nothing
   }
 
+-- | Build a 'RunAutoCommitTransaction' with the given query and parameters.
 mkRunAutoCommit :: T.Text -> H.HashMap T.Text Ps -> RunAutoCommitTransaction
 mkRunAutoCommit q p = RunAutoCommitTransaction
   { query       = q
@@ -165,6 +169,7 @@ mkRunAutoCommit q p = RunAutoCommitTransaction
   , imp_user    = Nothing
   }
 
+-- | RUN message payload for an auto-commit transaction.
 type RunAutoCommitTransaction :: Type
 data RunAutoCommitTransaction = RunAutoCommitTransaction
   { query       :: !T.Text
@@ -200,6 +205,7 @@ runAutoCommitTransactiontoPs RunAutoCommitTransaction{query, parameters, bookmar
 
 
 
+-- | DISCARD message payload with record count and query ID.
 type Discard :: Type
 data Discard = Discard
   { n   :: Int64
@@ -214,6 +220,7 @@ instance PackStream Discard where
     qid' <- lookupWithError "qid" m "\"qid\" not found in Discard"
     pure $ Discard{n = n', qid = qid'}
 
+-- | BEGIN message payload for starting an explicit transaction.
 type Begin :: Type
 data Begin = Begin
   { bookmarks   :: !(V.Vector T.Text)
@@ -246,6 +253,7 @@ instance PackStream Begin where
 
 
 
+-- | ROUTE message payload for fetching routing tables.
 type Route :: Type
 data Route = Route
   { routing   :: !(H.HashMap T.Text Ps) -- Only "address" specified
@@ -270,9 +278,11 @@ fromPsToRoute fields
       extra     <- fromPs (fields V.! 2)
       Success $ RRoute Route{routing, bookmarks, extra}
 
+-- | Default 'Pull' requesting all records (@n = -1@) with no explicit query ID.
 defaultPull :: Pull
 defaultPull = Pull{n = -1, qid = Nothing}
 
+-- | PULL message payload with record count and optional query ID.
 type Pull :: Type
 data Pull = Pull
   { n   :: Int64
@@ -290,6 +300,7 @@ instance PackStream Pull where
     qid' <- lookupMaybe "qid" m
     pure $ Pull{n = n', qid = qid'}
 
+-- | Extra parameters for the ROUTE message (database and impersonated user).
 type RouteExtra :: Type
 data RouteExtra = RouteExtra
   { db       :: !(Maybe T.Text)
@@ -307,6 +318,7 @@ instance PackStream RouteExtra where
             pure $ RouteExtra{db, imp_user}
 
 
+-- | Extra parameters for the RUN message (bookmarks, timeout, metadata, mode, db, impersonation).
 type RunExtra :: Type
 data RunExtra = RunExtra
   { bookmarks   :: !(V.Vector T.Text)
@@ -317,6 +329,7 @@ data RunExtra = RunExtra
   , imp_user    :: !(Maybe T.Text)
   }
 
+-- | Default 'RunExtra' with empty bookmarks, no timeout, write mode, and no database.
 defaultRunExtra :: RunExtra
 defaultRunExtra = RunExtra
   { bookmarks   = V.empty

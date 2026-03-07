@@ -1,4 +1,6 @@
--- | Bolt value types: the Haskell representation of Neo4j values returned by queries.
+-- | Internal module. Not part of the public API.
+--
+-- Bolt value types: the Haskell representation of Neo4j values returned by queries.
 module Database.Bolty.Value.Type
   ( Bolt(..)
     -- * Bolt value extractors

@@ -24,8 +24,8 @@ import           Database.Bolty.Stats             (QueryStats(..))
 import           Database.Bolty.Value.Type         (Node(..), Relationship(..), Path(..)
                                                    , Date(..), Time(..), LocalTime(..)
                                                    , DateTime(..), DateTimeZoneId(..)
-                                                   , LocalDateTime(..)
-                                                   , Point2D(..))
+                                                   , LocalDateTime(..), Duration(..)
+                                                   , Point2D(..), Point3D(..))
 import           Database.Bolty.Value.Helpers      (supportsLogonLogoff, versionMajor, versionMinor)
 import           Data.PackStream.Ps                (Ps(..))
 
@@ -109,7 +109,8 @@ mkWithConn mkConfig f = do
 coreTestSuite :: String -> IO Config -> TopSpec
 coreTestSuite label mkConfig = do
   let getConf = mkGetConfig mkConfig
-  let wp = mkWithConn mkConfig
+  let wp :: (Connection -> IO a) -> IO a
+      wp = mkWithConn mkConfig
 
   describe (label ++ " - Basic queries") $ do
 
@@ -300,7 +301,7 @@ coreTestSuite label mkConfig = do
         queryIO p "RETURN date('2024-01-15') AS d"
       V.length result `shouldBe` 1
       case V.head $ V.head result of
-        BoltDate d -> days d `shouldBe` 19737
+        BoltDate (Date dys) -> dys `shouldBe` 19737
         other      -> expectationFailure $ "Expected BoltDate, got: " <> show other
 
     it "returns a Point2D" $ do
@@ -313,6 +314,73 @@ coreTestSuite label mkConfig = do
           x `shouldBe` 1.0
           y `shouldBe` 2.0
         other -> expectationFailure $ "Expected BoltPoint2D, got: " <> show other
+
+
+  describe (label ++ " - Temporal and spatial types") $ do
+
+    it "returns a DateTime" $ do
+      result <- liftIO $ wp $ \p ->
+        queryIO p "RETURN datetime('2024-01-15T12:30:00Z') AS dt"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltDateTime _ -> pure ()
+        other          -> expectationFailure $ "Expected BoltDateTime, got: " <> show other
+
+    it "returns a LocalDateTime" $ do
+      result <- liftIO $ wp $ \p ->
+        queryIO p "RETURN localdatetime('2024-01-15T12:30:00') AS ldt"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltLocalDateTime _ -> pure ()
+        other               -> expectationFailure $ "Expected BoltLocalDateTime, got: " <> show other
+
+    it "returns a Time" $ do
+      result <- liftIO $ wp $ \p ->
+        queryIO p "RETURN time('12:30:00+01:00') AS t"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltTime _ -> pure ()
+        other      -> expectationFailure $ "Expected BoltTime, got: " <> show other
+
+    it "returns a LocalTime" $ do
+      result <- liftIO $ wp $ \p ->
+        queryIO p "RETURN localtime('12:30:00') AS lt"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltLocalTime _ -> pure ()
+        other           -> expectationFailure $ "Expected BoltLocalTime, got: " <> show other
+
+    it "returns a Date (temporal)" $ do
+      result <- liftIO $ wp $ \p ->
+        queryIO p "RETURN date('2024-01-15') AS d"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltDate _ -> pure ()
+        other      -> expectationFailure $ "Expected BoltDate, got: " <> show other
+
+    it "returns a Duration" $ do
+      result <- liftIO $ wp $ \p ->
+        queryIO p "RETURN duration('P1Y2M3DT4H') AS dur"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltDuration _ -> pure ()
+        other          -> expectationFailure $ "Expected BoltDuration, got: " <> show other
+
+    it "returns a Point2D (spatial)" $ do
+      result <- liftIO $ wp $ \p ->
+        queryIO p "RETURN point({x: 1.0, y: 2.0}) AS p"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltPoint2D _ -> pure ()
+        other         -> expectationFailure $ "Expected BoltPoint2D, got: " <> show other
+
+    it "returns a Point3D" $ do
+      result <- liftIO $ wp $ \p ->
+        queryIO p "RETURN point({x: 1.0, y: 2.0, z: 3.0}) AS p"
+      V.length result `shouldBe` 1
+      case V.head $ V.head result of
+        BoltPoint3D _ -> pure ()
+        other         -> expectationFailure $ "Expected BoltPoint3D, got: " <> show other
 
 
   describe (label ++ " - Retry transactions") $ do
@@ -1009,7 +1077,8 @@ routingEdgeCaseTests = do
 logonLogoffTestSuite :: TopSpec
 logonLogoffTestSuite = do
   let getConf = mkGetConfig neo4j5Config
-  let wp = mkWithConn neo4j5Config
+  let wp :: (Connection -> IO a) -> IO a
+      wp = mkWithConn neo4j5Config
 
   describe "LOGON/LOGOFF (Bolt 5.1+)" $ do
 
@@ -1129,6 +1198,9 @@ telemetryTestSuite = do
 -- Query logging integration tests
 -- ================================================================
 
+setQueryLogger :: Maybe (QueryLog -> QueryMeta -> IO ()) -> Config -> Config
+setQueryLogger ql Config{..} = Config { queryLogger = ql, .. }
+
 loggingTestSuite :: TopSpec
 loggingTestSuite = do
 
@@ -1137,7 +1209,7 @@ loggingTestSuite = do
     it "logger callback fires and receives correct cypher" $ do
       logRef <- liftIO $ newIORef (Nothing :: Maybe QueryLog)
       cfg <- liftIO neo4j5Config
-      let cfgWithLogger = cfg { queryLogger = Just (\ql -> writeIORef logRef (Just ql)) }
+      let cfgWithLogger = setQueryLogger (Just (\ql _meta -> writeIORef logRef (Just ql))) cfg
       case validateConfig cfgWithLogger of
         Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
         Val.Success vc   -> do
@@ -1152,7 +1224,7 @@ loggingTestSuite = do
     it "logger reports correct row count" $ do
       logRef <- liftIO $ newIORef (Nothing :: Maybe QueryLog)
       cfg <- liftIO neo4j5Config
-      let cfgWithLogger = cfg { queryLogger = Just (\ql -> writeIORef logRef (Just ql)) }
+      let cfgWithLogger = setQueryLogger (Just (\ql _meta -> writeIORef logRef (Just ql))) cfg
       case validateConfig cfgWithLogger of
         Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
         Val.Success vc   -> do
@@ -1167,7 +1239,7 @@ loggingTestSuite = do
     it "client timing is positive" $ do
       logRef <- liftIO $ newIORef (Nothing :: Maybe QueryLog)
       cfg <- liftIO neo4j5Config
-      let cfgWithLogger = cfg { queryLogger = Just (\ql -> writeIORef logRef (Just ql)) }
+      let cfgWithLogger = setQueryLogger (Just (\ql _meta -> writeIORef logRef (Just ql))) cfg
       case validateConfig cfgWithLogger of
         Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
         Val.Success vc   -> do
@@ -1182,7 +1254,7 @@ loggingTestSuite = do
     it "server timing values are non-negative" $ do
       logRef <- liftIO $ newIORef (Nothing :: Maybe QueryLog)
       cfg <- liftIO neo4j5Config
-      let cfgWithLogger = cfg { queryLogger = Just (\ql -> writeIORef logRef (Just ql)) }
+      let cfgWithLogger = setQueryLogger (Just (\ql _meta -> writeIORef logRef (Just ql))) cfg
       case validateConfig cfgWithLogger of
         Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
         Val.Success vc   -> do
@@ -1199,7 +1271,7 @@ loggingTestSuite = do
     it "logger fires for parameterized queries" $ do
       logRef <- liftIO $ newIORef (Nothing :: Maybe QueryLog)
       cfg <- liftIO neo4j5Config
-      let cfgWithLogger = cfg { queryLogger = Just (\ql -> writeIORef logRef (Just ql)) }
+      let cfgWithLogger = setQueryLogger (Just (\ql _meta -> writeIORef logRef (Just ql))) cfg
       case validateConfig cfgWithLogger of
         Val.Failure errs -> liftIO $ fail $ "Config invalid: " <> show errs
         Val.Success vc   -> do
@@ -1272,7 +1344,8 @@ notificationTestSuite = do
 
 statsTestSuite :: TopSpec
 statsTestSuite = do
-  let wp = mkWithConn neo4j5Config
+  let wp :: (Connection -> IO a) -> IO a
+      wp = mkWithConn neo4j5Config
 
   describe "Query statistics" $ do
 
@@ -1336,7 +1409,8 @@ serverHintTestSuite = do
 
 decodeTestSuite :: TopSpec
 decodeTestSuite = do
-  let wp = mkWithConn neo4j5Config
+  let wp :: (Connection -> IO a) -> IO a
+      wp = mkWithConn neo4j5Config
 
   describe "Record decoding (integration)" $ do
 
@@ -1423,7 +1497,8 @@ decodeTestSuite = do
 
 temporalTestSuite :: String -> IO Config -> TopSpec
 temporalTestSuite label mkConfig = do
-  let wp = mkWithConn mkConfig
+  let wp :: (Connection -> IO a) -> IO a
+      wp = mkWithConn mkConfig
 
   describe (label ++ " - Temporal types") $ do
 

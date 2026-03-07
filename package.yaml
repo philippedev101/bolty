@@ -81,6 +81,33 @@ when:
 
 library:
   source-dirs: src
+  exposed-modules:
+    # Public API
+    - Database.Bolty
+    - Database.Bolty.Decode
+    - Database.Bolty.Pool
+    - Database.Bolty.Record
+    - Database.Bolty.ResultSet
+    - Database.Bolty.Routing
+    - Database.Bolty.Session
+    - Database.Bolty.Logging
+    - Database.Bolty.Notification
+    - Database.Bolty.Plan
+    - Database.Bolty.Stats
+    # Internal (exposed for bolty-streamly; not part of the public API)
+    - Database.Bolty.Connection
+    - Database.Bolty.Connection.Config
+    - Database.Bolty.Connection.Connection
+    - Database.Bolty.Connection.Instances
+    - Database.Bolty.Connection.Pipe
+    - Database.Bolty.Connection.Server
+    - Database.Bolty.Connection.Type
+    - Database.Bolty.Connection.Version
+    - Database.Bolty.Message.Request
+    - Database.Bolty.Message.Response
+    - Database.Bolty.Util
+    - Database.Bolty.Value.Helpers
+    - Database.Bolty.Value.Type
   dependencies:
     - aeson              >= 2.1  && < 2.3
     - packstream         >= 0.1  && < 0.2

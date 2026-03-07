@@ -67,6 +67,7 @@ import           Database.Bolty.Value.Helpers (isNewVersion, versionMajor, suppo
 import           Database.Bolty.Util
 
 
+-- | Constraint alias for monads that can perform BOLT pipe operations.
 type MonadPipe :: (Type -> Type) -> Constraint
 type MonadPipe m = (HasCallStack, MonadIO m, MonadError Error m)
 
@@ -77,6 +78,7 @@ exceptToThrow f = runExceptT f >>= \case
   Left e  -> liftIO $ throwIO e
 
 
+-- | Connect to a Neo4j server, perform the BOLT handshake and authentication.
 connect :: (MonadIO m, HasCallStack) => ValidatedConfig -> m Connection
 connect ValidatedConfig{..} = do
   (rawConn, tout) <- C.connect use_tls host port timeout
@@ -92,6 +94,7 @@ connect ValidatedConfig{..} = do
                     , notificationHandler = notificationHandler }
 
 
+-- | Send GOODBYE (if supported) and close the connection.
 close :: (MonadIO m, HasCallStack) => Connection -> m ()
 close Connection{rawConnection, timeout_milliseconds, version, server_state} = exceptToThrow $ do
   _ <- whenMaybe (isNewVersion version) $ sendRequest rawConnection timeout_milliseconds RGoodbye
@@ -99,6 +102,7 @@ close Connection{rawConnection, timeout_milliseconds, version, server_state} = e
   C.close rawConnection timeout_milliseconds
 
 
+-- | Send RESET and transition the connection back to the Ready state.
 reset :: (MonadIO m, HasCallStack) => Connection -> m ()
 reset Connection{rawConnection, timeout_milliseconds, server_state} = exceptToThrow $ do
   sendRequest rawConnection timeout_milliseconds RReset
@@ -238,6 +242,7 @@ versionAccepted serverVer = any matches
          && serverMinor >= specMinor - specRange
 
 
+-- | Receive and decode a chunked BOLT response from the wire.
 receiveResponse :: MonadPipe m => NC.Connection -> Int -> m Response
 receiveResponse rawConn tout = do
   bs :: BS.ByteString <- whileJustM $ do
@@ -251,6 +256,7 @@ receiveResponse rawConn tout = do
     Right response -> pure response
 
 
+-- | Serialize and send a BOLT request as chunked data on the wire.
 sendRequest :: MonadPipe m => NC.Connection -> Int -> Request -> m ()
 sendRequest rawConn tout request = sendPs rawConn tout (PS.toPs request)
 
@@ -265,11 +271,13 @@ sendPs rawConn tout ps = do
                                 in runPutLazy (putBE size) <> chunk
 
 
+-- | Send a request through a 'Connection'.
 flush :: MonadPipe m => Connection -> Request -> m ()
 flush Connection{rawConnection, timeout_milliseconds} request =
   sendRequest rawConnection timeout_milliseconds request
 
 
+-- | Receive the next response from a 'Connection'.
 fetch :: MonadPipe m => Connection -> m Response
 fetch Connection{rawConnection, timeout_milliseconds} =
   receiveResponse rawConnection timeout_milliseconds
@@ -334,11 +342,13 @@ connectionServerIdleTimeout Connection{serverIdleTimeout} = serverIdleTimeout
 connectionTelemetryEnabled :: Connection -> Bool
 connectionTelemetryEnabled Connection{telemetry_enabled} = telemetry_enabled
 
+-- | Update the connection's last-activity timestamp to now.
 touchConnection :: MonadIO m => Connection -> m ()
 touchConnection Connection{lastActivity} = liftIO $ do
   now <- getMonotonicTimeNSec
   writeIORef lastActivity now
 
+-- | Get the monotonic timestamp (in nanoseconds) of the last connection activity.
 connectionLastActivity :: MonadIO m => Connection -> m Word64
 connectionLastActivity Connection{lastActivity} = liftIO $ readIORef lastActivity
 

@@ -1,4 +1,6 @@
--- | Core types for Neo4j BOLT connections: configuration, errors, and connection handles.
+-- | Internal module. Not part of the public API.
+--
+-- Core types for Neo4j BOLT connections: configuration, errors, and connection handles.
 module Database.Bolty.Connection.Type
   ( Config(..)
   , ValidatedConfig(..)

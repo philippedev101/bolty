@@ -1,10 +1,3 @@
-{-# LANGUAGE DisambiguateRecordFields #-}
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE NamedFieldPuns #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE RecordWildCards #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-
 -- | Cluster-aware routing: automatic server discovery and failover for Neo4j causal clusters.
 module Database.Bolty.Routing
   ( -- * Routing table
@@ -33,6 +26,7 @@ import           Control.Monad                  (when)
 import           Data.HashMap.Lazy              (HashMap)
 import qualified Data.HashMap.Lazy              as H
 import           Data.IORef                     (IORef, newIORef, readIORef, writeIORef, atomicModifyIORef')
+import           Data.Kind                      (Type)
 import           Data.Text                      (Text)
 import           Data.List                      (isInfixOf)
 import qualified Data.Text                      as T
@@ -49,8 +43,9 @@ import           Database.Bolty.Pool
 
 
 -- | Access mode for routing: determines whether to use reader or writer servers.
+type AccessMode :: Type
 data AccessMode = ReadAccess | WriteAccess
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 
 -- | Fetch a routing table from the server. The connection must be in Ready state.
@@ -78,6 +73,7 @@ getRoutingTable conn dbName = do
 
 
 -- | Configuration for a routing-aware connection pool.
+type RoutingPoolConfig :: Type
 data RoutingPoolConfig = RoutingPoolConfig
   { poolConfig    :: PoolConfig
   -- ^ Per-address pool configuration.
@@ -97,12 +93,14 @@ defaultRoutingPoolConfig = RoutingPoolConfig
 
 
 -- | Cached routing table with monotonic expiry time.
+type CachedRoutingTable :: Type
 data CachedRoutingTable = CachedRoutingTable
   { cachedTable  :: !RoutingTable
   , expiresAtNs  :: !Word64
   }
 
 -- | A routing-aware connection pool that directs connections based on access mode.
+type RoutingPool :: Type
 data RoutingPool = RoutingPool
   { rpConfig       :: !ValidatedConfig
   , rpPoolConfig   :: !PoolConfig
@@ -308,6 +306,7 @@ tryRefreshFrom rp@RoutingPool{rpConfig, rpRoutingDb, rpCacheRef} (addr:rest) now
 dedupAddrs :: [Text] -> [Text]
 dedupAddrs = go []
   where
+    go :: [Text] -> [Text] -> [Text]
     go _seen [] = []
     go seen (x:xs)
       | x `elem` seen = go seen xs

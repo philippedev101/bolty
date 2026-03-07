@@ -184,4 +184,4 @@ inRange :: Ord a => (a, a) -> a -> Bool
 inRange (low, up) x = low <= x && x < up
 
 isIntX :: Integral x => x -> x -> Bool
-isIntX p = inRange (-(2^(p-1)), 2^(p-1) - 1)
+isIntX p = inRange (-(2 ^ (p-1)), 2 ^ (p-1) - 1)

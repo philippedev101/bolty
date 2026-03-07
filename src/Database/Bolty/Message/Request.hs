@@ -1,11 +1,4 @@
 {-# LANGUAGE ApplicativeDo #-}
-{-# LANGUAGE DisambiguateRecordFields #-}
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE NamedFieldPuns #-}
-{-# LANGUAGE OverloadedRecordUpdate #-}
-{-# LANGUAGE OverloadedStrings    #-}
-
-
 
 -- | Internal module. Not part of the public API.
 module Database.Bolty.Message.Request
@@ -14,7 +7,7 @@ module Database.Bolty.Message.Request
   , Logon(..)
   , TelemetryApi(..)
   , RunExplicitTransaction(..)
-  , RunAutoCommitTransaction(..), defaultRunAutoCommitTransaction
+  , RunAutoCommitTransaction(..), defaultRunAutoCommitTransaction, mkRunAutoCommit
   , Discard(..)
   , Begin(..)
   , Pull(..), defaultPull
@@ -25,6 +18,7 @@ module Database.Bolty.Message.Request
 
 import           Data.HashMap.Lazy              (HashMap)
 import           Data.Int                      (Int64)
+import           Data.Kind                     (Type)
 import           GHC.Generics                  (Generic)
 import qualified Data.HashMap.Lazy             as H
 import qualified Data.Text                     as T
@@ -37,6 +31,7 @@ import           Database.Bolty.Connection.Type (UserAgent(..), Scheme(..), Rout
 
 
 -- the client sends a message
+type Request :: Type
 data Request
   = RHello Hello
   | RGoodbye
@@ -52,7 +47,7 @@ data Request
   | RLogon Logon
   | RLogoff
   | RTelemetry TelemetryApi
-  deriving (Generic)
+  deriving stock (Generic)
 
 
 instance PackStream Request where
@@ -113,6 +108,7 @@ fromPsToRunRequest fields =
 
 
 
+type Hello :: Type
 data Hello =  Hello
   { user_agent :: UserAgent
   , scheme     :: Scheme
@@ -120,19 +116,20 @@ data Hello =  Hello
   , patchBolt  :: Bool
   -- ^ When True, include @"patch_bolt": ["utc"]@ in HELLO (BOLT 4.3\/4.4 only).
   }
-  deriving (Generic)
+  deriving stock (Generic)
 
 instance PackStream Hello where
   toPs = helloToPs
   fromPs = helloFromPs
 
 
+type RunExplicitTransaction :: Type
 data RunExplicitTransaction = RunExplicitTransaction
   { query      :: !T.Text
   , parameters :: !(H.HashMap T.Text Ps)
   , extra      :: RunExtra
   }
-  deriving (Generic)
+  deriving stock (Generic)
 
 runExplicitTransactionToPs :: RunExplicitTransaction -> Ps
 runExplicitTransactionToPs RunExplicitTransaction{query, parameters, extra} =
@@ -155,6 +152,20 @@ defaultRunAutoCommitTransaction = RunAutoCommitTransaction
   , imp_user    = Nothing
   }
 
+mkRunAutoCommit :: T.Text -> H.HashMap T.Text Ps -> RunAutoCommitTransaction
+mkRunAutoCommit q p = RunAutoCommitTransaction
+  { query       = q
+  , parameters  = p
+  , extra       = defaultRunExtra
+  , bookmarks   = V.empty
+  , tx_timeout  = Nothing
+  , tx_metadata = H.empty
+  , mode        = 'w'
+  , db          = Nothing
+  , imp_user    = Nothing
+  }
+
+type RunAutoCommitTransaction :: Type
 data RunAutoCommitTransaction = RunAutoCommitTransaction
   { query       :: !T.Text
   , parameters  :: !(H.HashMap T.Text Ps)
@@ -166,7 +177,7 @@ data RunAutoCommitTransaction = RunAutoCommitTransaction
   , db          :: !(Maybe T.Text)
   , imp_user    :: !(Maybe T.Text)
   }
-  deriving (Generic)
+  deriving stock (Generic)
 
 runAutoCommitTransactiontoPs :: RunAutoCommitTransaction -> Ps
 runAutoCommitTransactiontoPs RunAutoCommitTransaction{query, parameters, bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} =
@@ -189,11 +200,12 @@ runAutoCommitTransactiontoPs RunAutoCommitTransaction{query, parameters, bookmar
 
 
 
+type Discard :: Type
 data Discard = Discard
   { n   :: Int64
   , qid :: Int64
   }
-  deriving (Generic)
+  deriving stock (Generic)
 instance PackStream Discard where
   toPs Discard{n, qid} = PsDictionary $ H.fromList
     [("n", toPs n), ("qid", toPs qid)]
@@ -202,6 +214,7 @@ instance PackStream Discard where
     qid' <- lookupWithError "qid" m "\"qid\" not found in Discard"
     pure $ Discard{n = n', qid = qid'}
 
+type Begin :: Type
 data Begin = Begin
   { bookmarks   :: !(V.Vector T.Text)
   , tx_timeout  :: !(Maybe Int64)
@@ -210,7 +223,7 @@ data Begin = Begin
   , db          :: !(Maybe T.Text)
   , imp_user    :: !(Maybe T.Text)
   }
-  deriving (Generic)
+  deriving stock (Generic)
 instance PackStream Begin where
   toPs Begin{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} = PsDictionary $ H.fromList
     [ ("bookmarks", toPs bookmarks)
@@ -233,6 +246,7 @@ instance PackStream Begin where
 
 
 
+type Route :: Type
 data Route = Route
   { routing   :: !(H.HashMap T.Text Ps) -- Only "address" specified
   , bookmarks :: !(V.Vector T.Text)
@@ -259,11 +273,12 @@ fromPsToRoute fields
 defaultPull :: Pull
 defaultPull = Pull{n = -1, qid = Nothing}
 
+type Pull :: Type
 data Pull = Pull
   { n   :: Int64
   , qid :: Maybe Int64
   }
-  deriving (Generic)
+  deriving stock (Generic)
 instance PackStream Pull where
   toPs Pull{n, qid} = PsDictionary $ H.fromList $
     [("n", toPs n)] <>
@@ -275,6 +290,7 @@ instance PackStream Pull where
     qid' <- lookupMaybe "qid" m
     pure $ Pull{n = n', qid = qid'}
 
+type RouteExtra :: Type
 data RouteExtra = RouteExtra
   { db       :: !(Maybe T.Text)
   , imp_user :: !(Maybe T.Text)
@@ -291,6 +307,7 @@ instance PackStream RouteExtra where
             pure $ RouteExtra{db, imp_user}
 
 
+type RunExtra :: Type
 data RunExtra = RunExtra
   { bookmarks   :: !(V.Vector T.Text)
   , tx_timeout  :: !(Maybe Int64)
@@ -409,10 +426,11 @@ helloFromPs = withDictionary "Request:Hello" f
 
 -- | LOGON message carries authentication credentials (Bolt 5.1+).
 -- In 5.1+ HELLO no longer carries credentials; auth moves to LOGON.
+type Logon :: Type
 data Logon = Logon
   { scheme :: Scheme
   }
-  deriving (Generic)
+  deriving stock (Generic)
 
 instance PackStream Logon where
   toPs = logonToPs
@@ -462,12 +480,13 @@ logonFromPs = withDictionary "Request:Logon" f
 
 
 -- | Telemetry API type indicators (Bolt 5.4+).
+type TelemetryApi :: Type
 data TelemetryApi
   = ManagedTransactions
   | ExplicitTransactions
   | ImplicitTransactions
   | ExecuteQuery
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 telemetryApiToInt :: TelemetryApi -> Int64
 telemetryApiToInt ManagedTransactions  = 0

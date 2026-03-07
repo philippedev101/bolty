@@ -1,0 +1,20 @@
+resolver: lts-23.28
+
+packages:
+- .
+- ../packstream
+- ../bolty-streamly
+
+extra-deps:
+- validation-selective-0.2.0.0
+- persist-1.0.0.0
+
+allow-newer: true
+allow-newer-deps:
+- validation-selective
+
+system-ghc: true
+
+nix:
+  enable: true
+  shell-file: nix/ghc98.nix

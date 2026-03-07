@@ -1,5 +1,3 @@
-{-# LANGUAGE OverloadedStrings #-}
-
 -- | Typed plan and profile trees from EXPLAIN\/PROFILE queries.
 module Database.Bolty.Plan
   ( PlanNode(..)
@@ -11,6 +9,7 @@ module Database.Bolty.Plan
 import           Prelude
 
 import           Data.Int                      (Int64)
+import           Data.Kind                     (Type)
 import qualified Data.HashMap.Lazy             as H
 import qualified Data.Text                     as T
 import qualified Data.Vector                   as V
@@ -20,17 +19,19 @@ import           Data.PackStream.Integer       (fromPSInteger)
 
 
 -- | A node in the query execution plan tree (from EXPLAIN).
+type PlanNode :: Type
 data PlanNode = PlanNode
   { pnOperatorType :: !T.Text
   , pnArguments    :: !(H.HashMap T.Text Ps)
   , pnIdentifiers  :: !(V.Vector T.Text)
   , pnEstimatedRows :: !Double
   , pnChildren     :: !(V.Vector PlanNode)
-  } deriving (Show, Eq)
+  } deriving stock (Show, Eq)
 
 
 -- | A node in the query profile tree (from PROFILE).
 -- Extends 'PlanNode' with actual execution statistics.
+type ProfileNode :: Type
 data ProfileNode = ProfileNode
   { prOperatorType    :: !T.Text
   , prArguments       :: !(H.HashMap T.Text Ps)
@@ -42,7 +43,7 @@ data ProfileNode = ProfileNode
   , prPageCacheMisses :: !Int64
   , prTime            :: !Int64              -- ^ microseconds
   , prChildren        :: !(V.Vector ProfileNode)
-  } deriving (Show, Eq)
+  } deriving stock (Show, Eq)
 
 
 -- | Parse the raw @plan@ field from PULL SUCCESS metadata into a typed 'PlanNode' tree.

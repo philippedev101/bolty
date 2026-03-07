@@ -1,9 +1,3 @@
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
-{-# LANGUAGE NamedFieldPuns #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-
 -- | Haskell driver for Neo4j over the BOLT protocol (4.4+).
 --
 -- This is the main entry point for using bolty. It re-exports everything
@@ -182,6 +176,7 @@ import           Database.Bolty.Value.Type          (Bolt(..), asNull, asBool, a
                                                     , asNode, asRelationship, asPath)
 import           Database.Bolty.Connection.Version  (Version(..))
 
+import           Data.Kind                           (Type)
 import           Control.Concurrent                  (threadDelay)
 import           Control.Exception                  (SomeException, fromException, onException,
                                                      throwIO, try)
@@ -240,8 +235,10 @@ sendTelemetry = P.sendTelemetry
 
 -- | A monad for running queries against a Neo4j connection.
 -- Use 'runBolt' to execute a 'BoltM' action with a 'Connection'.
+type BoltM :: Type -> Type
+type role BoltM nominal
 newtype BoltM a = BoltM (ReaderT Connection IO a)
-  deriving (Functor, Applicative, Monad, MonadIO)
+  deriving newtype (Functor, Applicative, Monad, MonadIO)
 
 -- | Run a 'BoltM' action with a 'Connection'.
 runBolt :: Connection -> BoltM a -> IO a

@@ -1,6 +1,3 @@
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE DisambiguateRecordFields #-}
-
 module Main where
 
 import           Test.Sandwich
@@ -40,6 +37,11 @@ import           Database.Bolty.Decode            (psToBolt, boltToPs)
 import           Database.Bolty.Value.Helpers      (sigLocalDateTime, supportsLogonLogoff, supportsTelemetry)
 
 
+-- = Helpers
+
+setUserAgent :: UserAgent -> Config -> Config
+setUserAgent ua Config{..} = Config { user_agent = ua, .. }
+
 -- = Config validation tests
 
 configTests :: TopSpec
@@ -56,13 +58,13 @@ configTests = describe "Config validation" $ do
       Val.Success _ -> expectationFailure "Empty host should be rejected"
 
   it "rejects empty user agent name" $ do
-    let cfg = (def :: Config) { user_agent = UserAgent "" "1.0" }
+    let cfg = setUserAgent (UserAgent "" "1.0") (def :: Config)
     case validateConfig cfg of
       Val.Failure _ -> pure ()
       Val.Success _ -> expectationFailure "Empty user agent name should be rejected"
 
   it "rejects empty user agent version" $ do
-    let cfg = (def :: Config) { user_agent = UserAgent "bolty" "" }
+    let cfg = setUserAgent (UserAgent "bolty" "") (def :: Config)
     case validateConfig cfg of
       Val.Failure _ -> pure ()
       Val.Success _ -> expectationFailure "Empty user agent version should be rejected"
@@ -516,10 +518,10 @@ routeTests = describe "Route serialization" $ do
     let request = RRoute route
     let ps = toPs request
     case (fromPs ps :: R.Result Request) of
-      R.Success (RRoute Route{routing, bookmarks, extra}) -> do
+      R.Success (RRoute Route{routing, bookmarks, extra = _}) -> do
         H.null routing `shouldBe` True
         V.null bookmarks `shouldBe` True
-      R.Success other -> expectationFailure $ "expected RRoute, got other Request"
+      R.Success _other -> expectationFailure $ "expected RRoute, got other Request"
       R.Error e -> expectationFailure $ "fromPs failed: " <> T.unpack e
 
 
@@ -727,8 +729,8 @@ sessionConfigTests = describe "Session config" $ do
 validationStrategyTests :: TopSpec
 validationStrategyTests = describe "Validation strategy" $ do
 
-  it "defaultPoolConfig uses AlwaysPing" $ do
-    validationStrategy defaultPoolConfig `shouldBe` AlwaysPing
+  it "defaultPoolConfig uses PingIfIdle 30" $ do
+    validationStrategy defaultPoolConfig `shouldBe` PingIfIdle 30
 
   it "AlwaysPing /= NeverPing" $ do
     (AlwaysPing == NeverPing) `shouldBe` False

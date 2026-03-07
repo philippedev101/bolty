@@ -1,17 +1,17 @@
-{-# LANGUAGE OverloadedStrings #-}
-
 -- | Query logging types for observability.
 module Database.Bolty.Logging
   ( QueryLog(..)
   ) where
 
 import           Data.Int                (Int64)
+import           Data.Kind               (Type)
 import qualified Data.HashMap.Lazy       as H
 import qualified Data.Text               as T
 import           Data.PackStream.Ps      (Ps)
 
 
 -- | Information about a completed query, passed to the 'queryLogger' callback.
+type QueryLog :: Type
 data QueryLog = QueryLog
   { qlCypher      :: !T.Text
   -- ^ The Cypher query text.
@@ -30,4 +30,4 @@ data QueryLog = QueryLog
   -- measured with 'GHC.Clock.getMonotonicTimeNSec'. Includes network latency,
   -- serialization, and deserialization overhead.
   }
-  deriving (Show)
+  deriving stock (Show)

@@ -1,5 +1,3 @@
-{-# LANGUAGE OverloadedStrings #-}
-
 -- | Server notification types (warnings, deprecations, performance hints).
 module Database.Bolty.Notification
   ( Notification(..)
@@ -11,6 +9,7 @@ module Database.Bolty.Notification
 import           Prelude
 
 import           Data.Int                      (Int64)
+import           Data.Kind                     (Type)
 import qualified Data.HashMap.Lazy             as H
 import qualified Data.Text                     as T
 import qualified Data.Vector                   as V
@@ -22,6 +21,7 @@ import           Data.PackStream.Integer       (fromPSInteger)
 -- | A notification emitted by the server during query execution.
 -- Notifications include warnings about performance (cartesian products,
 -- missing indexes), deprecation notices, and hints.
+type Notification :: Type
 data Notification = Notification
   { nCode        :: !T.Text
   -- ^ e.g. @"Neo.ClientNotification.Statement.CartesianProduct"@
@@ -36,21 +36,23 @@ data Notification = Notification
   , nPosition    :: !(Maybe Position)
   -- ^ Position in the Cypher query, if available.
   }
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 
 -- | Severity level of a notification.
+type Severity :: Type
 data Severity = SevWarning | SevInformation | SevUnknown !T.Text
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 
 -- | Position in a Cypher query string.
+type Position :: Type
 data Position = Position
   { offset :: !Int64
   , line   :: !Int64
   , col    :: !Int64
   }
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 
 -- | Parse the raw @notifications@ field from PULL SUCCESS metadata.

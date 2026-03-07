@@ -1,7 +1,3 @@
-{-# LANGUAGE LambdaCase #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE RecordWildCards #-}
-
 -- | Internal module. Not part of the public API.
 module Database.Bolty.Connection.Pipe
   ( connect
@@ -38,6 +34,7 @@ module Database.Bolty.Connection.Pipe
   , fetchIO
   ) where
 
+import           Data.Kind              (Constraint, Type)
 import           Control.Exception      (Exception, SomeException, catch, throwIO, try)
 import           Control.Monad          (when, unless)
 import           Control.Monad.Trans    (MonadIO(..))
@@ -70,6 +67,7 @@ import           Database.Bolty.Value.Helpers (isNewVersion, versionMajor, suppo
 import           Database.Bolty.Util
 
 
+type MonadPipe :: (Type -> Type) -> Constraint
 type MonadPipe m = (HasCallStack, MonadIO m, MonadError Error m)
 
 

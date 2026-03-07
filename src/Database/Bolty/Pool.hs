@@ -1,6 +1,3 @@
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE RecordWildCards #-}
-
 -- | Connection pooling with health-check validation and retry configuration.
 module Database.Bolty.Pool
   ( BoltPool(..)
@@ -24,6 +21,7 @@ import           Data.Word                        (Word64)
 import           GHC.Clock                        (getMonotonicTimeNSec)
 import           GHC.Stack                        (HasCallStack)
 
+import           Data.Kind                        (Type)
 import           Database.Bolty.Connection.Type   (Connection, ValidatedConfig, Error(..))
 import qualified Database.Bolty.Connection.Pipe   as P
 import           Database.Bolty.Connection.Pipe   (touchConnection, connectionLastActivity,
@@ -31,6 +29,7 @@ import           Database.Bolty.Connection.Pipe   (touchConnection, connectionLa
 
 
 -- | Configuration for retry logic on transient failures.
+type RetryConfig :: Type
 data RetryConfig = RetryConfig
   { maxRetries   :: !Int
   -- ^ Maximum number of retry attempts. Default: 5.
@@ -39,7 +38,7 @@ data RetryConfig = RetryConfig
   , maxDelay     :: !Int
   -- ^ Maximum delay in microseconds between retries. Default: 5000000 (5s).
   }
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 -- | Default retry configuration: 5 retries, 200ms initial delay, 5s max delay.
 defaultRetryConfig :: RetryConfig
@@ -51,6 +50,7 @@ defaultRetryConfig = RetryConfig
 
 
 -- | Strategy for validating connections when they are checked out of the pool.
+type ValidationStrategy :: Type
 data ValidationStrategy
   = AlwaysPing
   -- ^ Always send RESET before use (current default, safest).
@@ -59,9 +59,10 @@ data ValidationStrategy
   -- Connections used within the last N seconds are assumed healthy.
   | NeverPing
   -- ^ Skip health check entirely (fastest, use only in trusted environments).
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 -- | Configuration for the connection pool.
+type PoolConfig :: Type
 data PoolConfig = PoolConfig
   { maxConnections     :: Int
   -- ^ Maximum number of open connections. Default: 10.
@@ -88,6 +89,7 @@ defaultPoolConfig = PoolConfig
 
 
 -- | A pool of Neo4j connections with health-check and retry configuration.
+type BoltPool :: Type
 data BoltPool = BoltPool
   { bpPool        :: !(Pool Connection)
   , bpMaxRetries  :: !Int
@@ -100,6 +102,7 @@ data BoltPool = BoltPool
 
 
 -- | Snapshot of pool-level counters.
+type PoolCounters :: Type
 data PoolCounters = PoolCounters
   { pcActive      :: !Int
   -- ^ Number of connections currently checked out.
@@ -107,7 +110,7 @@ data PoolCounters = PoolCounters
   -- ^ Lifetime count of connection acquisitions.
   , pcTotalWaitNs :: !Word64
   -- ^ Cumulative nanoseconds spent waiting for connections.
-  } deriving (Show, Eq)
+  } deriving stock (Show, Eq)
 
 
 -- | Create a new connection pool.

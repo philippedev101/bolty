@@ -1,9 +1,3 @@
-{-# LANGUAGE DeriveGeneric #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE NamedFieldPuns #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE DuplicateRecordFields #-}
-
 -- | Bolt value types: the Haskell representation of Neo4j values returned by queries.
 module Database.Bolty.Value.Type
   ( Bolt(..)
@@ -29,6 +23,7 @@ module Database.Bolty.Value.Type
   ) where
 
 import           Data.Int              (Int64)
+import           Data.Kind             (Type)
 import           GHC.Generics          (Generic)
 import qualified Data.ByteString       as BS
 import qualified Data.HashMap.Lazy     as H
@@ -46,6 +41,7 @@ import           Numeric                (showHex)
 
 
 -- | A typed Neo4j value. Every field in a query result record is a 'Bolt'.
+type Bolt :: Type
 data Bolt
   = BoltNull
   | BoltBoolean !Bool
@@ -68,7 +64,7 @@ data Bolt
   | BoltDuration Duration
   | BoltPoint2D Point2D
   | BoltPoint3D Point3D
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 
 instance PackStream Bolt where
   toPs BoltNull                    = PsNull
@@ -119,6 +115,7 @@ instance PackStream Bolt where
 
 
 -- | A graph node.
+type Node :: Type
 data Node = Node
   { id         :: !Int64
   -- ^ Legacy numeric ID (use 'element_id' for BOLT 5+).
@@ -129,7 +126,7 @@ data Node = Node
   , element_id :: !T.Text
   -- ^ Element ID string (empty on BOLT 4.x).
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream Node where
   toPs Node{id, labels, properties, element_id} =
     PsStructure sigNode $ V.fromList [toPs id, toPs labels, toPs properties, toPs element_id]
@@ -142,6 +139,7 @@ instance PackStream Node where
   fromPs other = typeMismatch "Node" other
 
 -- | A graph relationship (edge).
+type Relationship :: Type
 data Relationship = Relationship
   { id                     :: !Int64
   -- ^ Legacy numeric ID.
@@ -160,7 +158,7 @@ data Relationship = Relationship
   , end_node_element_id    :: !T.Text
   -- ^ End node element ID (empty on BOLT 4.x).
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream Relationship where
   toPs Relationship{id, startNodeId, endNodeId, type_, properties, element_id, start_node_element_id, end_node_element_id} =
     PsStructure sigRel $ V.fromList
@@ -179,6 +177,7 @@ instance PackStream Relationship where
 
 
 -- | A relationship without start\/end node information (used in paths).
+type UnboundRelationship :: Type
 data UnboundRelationship = UnboundRelationship
   { id         :: !Int64
   , type_      :: !T.Text
@@ -187,7 +186,7 @@ data UnboundRelationship = UnboundRelationship
   , element_id :: !T.Text
   -- ^ Element ID string (empty on BOLT 4.x).
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream UnboundRelationship where
   toPs UnboundRelationship{id, type_, properties, element_id} =
     PsStructure sigURel $ V.fromList [toPs id, toPs type_, toPs properties, toPs element_id]
@@ -201,6 +200,7 @@ instance PackStream UnboundRelationship where
 
 
 -- | A graph path: an alternating sequence of nodes and relationships.
+type Path :: Type
 data Path = Path
   { nodes   :: !(V.Vector Node)
   -- ^ Unique nodes in the path.
@@ -209,7 +209,7 @@ data Path = Path
   , indices :: !(V.Vector Int64)
   -- ^ Indices into 'nodes' and 'rels' describing the traversal order.
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream Path where
   toPs Path{nodes, rels, indices} =
     PsStructure sigPath $ V.fromList [toPs nodes, toPs rels, toPs indices]
@@ -219,10 +219,11 @@ instance PackStream Path where
 
 
 -- | A date (days since Unix epoch).
+type Date :: Type
 data Date = Date
   { days :: !Int64
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream Date where
   toPs Date{days} =
     PsStructure sigDate $ V.singleton (toPs days)
@@ -232,13 +233,14 @@ instance PackStream Date where
 
 
 -- | A time with timezone offset.
+type Time :: Type
 data Time = Time
   { nanoseconds       :: !Int64
   -- ^ Nanoseconds since midnight.
   , tz_offset_seconds :: !Int64
   -- ^ Timezone offset in seconds from UTC.
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream Time where
   toPs Time{nanoseconds, tz_offset_seconds} =
     PsStructure sigTime $ V.fromList [toPs nanoseconds, toPs tz_offset_seconds]
@@ -248,11 +250,12 @@ instance PackStream Time where
 
 
 -- | A local time (no timezone).
+type LocalTime :: Type
 data LocalTime = LocalTime
   { nanoseconds :: !Int64
   -- ^ Nanoseconds since midnight.
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream LocalTime where
   toPs LocalTime{nanoseconds} =
     PsStructure sigLocalTime $ V.singleton (toPs nanoseconds)
@@ -262,6 +265,7 @@ instance PackStream LocalTime where
 
 
 -- | A date-time with timezone offset.
+type DateTime :: Type
 data DateTime = DateTime
   { seconds           :: !Int64
   -- ^ Seconds since Unix epoch.
@@ -270,7 +274,7 @@ data DateTime = DateTime
   , tz_offset_seconds :: !Int64
   -- ^ Timezone offset in seconds from UTC.
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream DateTime where
   toPs DateTime{seconds, nanoseconds, tz_offset_seconds} =
     PsStructure sigDateTime $ V.fromList [toPs seconds, toPs nanoseconds, toPs tz_offset_seconds]
@@ -280,6 +284,7 @@ instance PackStream DateTime where
 
 
 -- | A date-time with named timezone (e.g. @\"Europe\/Paris\"@).
+type DateTimeZoneId :: Type
 data DateTimeZoneId = DateTimeZoneId
   { seconds     :: !Int64
   -- ^ Seconds since Unix epoch.
@@ -288,7 +293,7 @@ data DateTimeZoneId = DateTimeZoneId
   , tz_id       :: !T.Text
   -- ^ IANA timezone identifier.
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream DateTimeZoneId where
   toPs DateTimeZoneId{seconds, nanoseconds, tz_id} =
     PsStructure sigDateTimeZoneId $ V.fromList [toPs seconds, toPs nanoseconds, toPs tz_id]
@@ -298,13 +303,14 @@ instance PackStream DateTimeZoneId where
 
 
 -- | A local date-time (no timezone).
+type LocalDateTime :: Type
 data LocalDateTime = LocalDateTime
   { seconds     :: !Int64
   -- ^ Seconds since Unix epoch.
   , nanoseconds :: !Int64
   -- ^ Nanosecond adjustment.
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream LocalDateTime where
   toPs LocalDateTime{seconds, nanoseconds} =
     PsStructure sigLocalDateTime $ V.fromList [toPs seconds, toPs nanoseconds]
@@ -314,13 +320,14 @@ instance PackStream LocalDateTime where
 
 
 -- | A temporal duration (months, days, seconds, nanoseconds).
+type Duration :: Type
 data Duration = Duration
   { months      :: !Int64
   , days        :: !Int64
   , seconds     :: !Int64
   , nanoseconds :: !Int64
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream Duration where
   toPs Duration{months, days, seconds, nanoseconds} =
     PsStructure sigDuration $ V.fromList [toPs months, toPs days, toPs seconds, toPs nanoseconds]
@@ -330,13 +337,14 @@ instance PackStream Duration where
 
 
 -- | A 2D spatial point.
+type Point2D :: Type
 data Point2D = Point2D
   { srid :: !Int64
   -- ^ Spatial Reference Identifier (e.g. 4326 for WGS-84).
   , x    :: !Double
   , y    :: !Double
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream Point2D where
   toPs Point2D{srid, x, y} =
     PsStructure sigPoint2D $ V.fromList [toPs srid, toPs x, toPs y]
@@ -346,6 +354,7 @@ instance PackStream Point2D where
 
 
 -- | A 3D spatial point.
+type Point3D :: Type
 data Point3D = Point3D
   { srid :: !Int64
   -- ^ Spatial Reference Identifier (e.g. 4979 for WGS-84-3D).
@@ -353,7 +362,7 @@ data Point3D = Point3D
   , y    :: !Double
   , z    :: !Double
   }
-  deriving (Show, Eq, Generic)
+  deriving stock (Show, Eq, Generic)
 instance PackStream Point3D where
   toPs Point3D{srid, x, y, z} =
     PsStructure sigPoint3D $ V.fromList [toPs srid, toPs x, toPs y, toPs z]

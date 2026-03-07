@@ -1,6 +1,3 @@
-{-# LANGUAGE OverloadedStrings    #-}
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE ApplicativeDo #-}
 
 -- | Internal module. Not part of the public API.
@@ -21,6 +18,7 @@ module Database.Bolty.Message.Response
   , extractBookmark
   ) where
 
+import           Data.Kind                     (Type)
 import           Data.Int                      (Int64)
 import qualified Data.HashMap.Lazy             as H
 import qualified Data.Text                     as T
@@ -36,6 +34,7 @@ import           Database.Bolty.Record         (Record)
 
 -- the server always responds with one summary message if the connection is still open
 -- the server always responds with zero or more detail messages before sending a summary message
+type Response :: Type
 data Response
   = RSuccess !(H.HashMap T.Text Ps)
   -- ^ https://neo4j.com/docs/bolt/current/bolt/message/#messages-success
@@ -89,6 +88,7 @@ makeSuccessPull records map = do
 
 
 
+type Failure :: Type
 data Failure = Failure
   { code :: !T.Text
   , message :: !T.Text
@@ -104,6 +104,7 @@ instance PS.PackStream Failure where
 
 
 
+type SuccessHello :: Type
 data SuccessHello = SuccessHello
   { server :: !T.Text
   -- ^ server agent string, example "Neo4j/4.1.0"
@@ -113,6 +114,7 @@ data SuccessHello = SuccessHello
   -- ^ set of optional configuration hints to be considered by the driver
   }
 
+type SuccessRun :: Type
 data SuccessRun
   = AutoCommitTransaction SuccessRunAutoCommitTransaction
   | ExplicitTransaction SuccessRunExplicitTransaction
@@ -125,6 +127,7 @@ successTFirst :: SuccessRun -> Int64
 successTFirst (AutoCommitTransaction (SuccessRunAutoCommitTransaction _ tf)) = tf
 successTFirst (ExplicitTransaction (SuccessRunExplicitTransaction _ tf _)) = tf
 
+type SuccessRunAutoCommitTransaction :: Type
 data SuccessRunAutoCommitTransaction = SuccessRunAutoCommitTransaction
   { fields :: !(V.Vector T.Text)
   -- ^ the fields of the return result. e.g. [“name”, “age”, …]
@@ -132,6 +135,7 @@ data SuccessRunAutoCommitTransaction = SuccessRunAutoCommitTransaction
   -- ^ the time, specified in ms, which the first record in the result stream is available after
   }
 
+type SuccessRunExplicitTransaction :: Type
 data SuccessRunExplicitTransaction = SuccessRunExplicitTransaction
   { fields :: !(V.Vector T.Text)
   -- ^ the fields of the return result. e.g. [“name”, “age”, …]
@@ -141,10 +145,12 @@ data SuccessRunExplicitTransaction = SuccessRunExplicitTransaction
   -- ^ specifies the server assigned statement ID to reference the server side result-set with commencing BEGIN+RUN+PULL and BEGIN+RUN+DISCARD messages.
   }
 
+type SuccessDiscard :: Type
 data SuccessDiscard
   = DiscardMore
   | DiscardLast SuccessDiscardLast
 
+type SuccessDiscardLast :: Type
 data SuccessDiscardLast = SuccessDiscardLast
   { bookmark :: !T.Text
   -- ^ the bookmark after committing this transaction (Auto-commit Transaction only)
@@ -173,12 +179,14 @@ mapToSuccessPull records map = do
 
 
 -- | Full query result: records plus server metadata.
+type SuccessPull :: Type
 data SuccessPull = SuccessPull
   { records :: !(V.Vector Record)
   , infos   :: !QueryMeta
   }
 
 -- | Server metadata from a PULL SUCCESS response.
+type QueryMeta :: Type
 data QueryMeta = QueryMeta
   { bookmark :: !(Maybe T.Text)
   -- ^ the bookmark after committing this transaction (Autocommit Transaction only, absent in explicit transactions).
@@ -206,6 +214,7 @@ data QueryMeta = QueryMeta
   -- ^ the database name where the query was executed (v4.0+).
   }
 
+type SuccessCommit :: Type
 data SuccessCommit = SuccessCommit
   { bookmark :: !T.Text
   -- ^ the bookmark after committing this transaction.
@@ -213,6 +222,7 @@ data SuccessCommit = SuccessCommit
 
 
 -- | A parsed routing table returned by the ROUTE message.
+type RoutingTable :: Type
 data RoutingTable = RoutingTable
   { ttl     :: !Int64
   -- ^ Seconds to cache this routing table.
@@ -225,7 +235,7 @@ data RoutingTable = RoutingTable
   , writers :: !(V.Vector T.Text)
   -- ^ "host:port" addresses for WRITE role.
   }
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 
 -- | Parse a routing table from the SUCCESS response metadata of a ROUTE message.

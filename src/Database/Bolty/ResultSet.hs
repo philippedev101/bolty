@@ -1,5 +1,3 @@
-{-# LANGUAGE OverloadedStrings #-}
-
 -- | Multi-pass decoding of denormalized query results.
 --
 -- When a Cypher query uses @OPTIONAL MATCH@, the result set is denormalized:
@@ -32,6 +30,7 @@ module Database.Bolty.ResultSet
   , groupByField
   ) where
 
+import           Data.Kind   (Type)
 import qualified Data.Text   as T
 import qualified Data.Vector as V
 
@@ -42,10 +41,11 @@ import           Database.Bolty.Record           (Record)
 -- | A query result: field (column) names paired with the result records.
 -- Supports multi-pass decoding — decode the same rows with different
 -- 'RowDecoder's without re-running the query.
+type ResultSet :: Type
 data ResultSet = ResultSet
   { fields  :: !(V.Vector T.Text)
   , records :: !(V.Vector Record)
-  } deriving (Show, Eq)
+  } deriving stock (Show, Eq)
 
 
 -- | Decode every record in a 'ResultSet' using a 'RowDecoder'.

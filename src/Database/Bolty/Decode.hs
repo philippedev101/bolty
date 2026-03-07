@@ -1,6 +1,3 @@
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE OverloadedRecordDot #-}
-{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE UndecidableInstances #-}
 
 -- | Type-safe decoding of query result records.
@@ -46,6 +43,7 @@ module Database.Bolty.Decode
   , psToBolt, boltToPs
   ) where
 
+import           Data.Kind               (Constraint, Type)
 import           Control.Exception       (Exception)
 import           TextShow                (TextShow(..), fromText)
 import           Data.Int                (Int64)
@@ -77,16 +75,17 @@ import           Database.Bolty.Record   (Record)
 
 
 -- | Errors that can occur when decoding a 'Bolt' value or record row.
+type DecodeError :: Type
 data DecodeError
-  = TypeMismatch { expected :: T.Text, got :: T.Text }
-  -- ^ The value had a different type than expected.
+  = TypeMismatch T.Text T.Text
+  -- ^ The value had a different type than expected (expected, got).
   | MissingField T.Text
   -- ^ A named field was not present in the column list.
   | IndexOutOfBounds Int Int
   -- ^ Column index was out of range (requested index, actual length).
   | EmptyResultSet
   -- ^ The result set contained no records.
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 instance Exception DecodeError
 
@@ -98,6 +97,8 @@ instance TextShow DecodeError where
 
 
 -- | A decoder for a single 'Bolt' value.
+type Decode :: Type -> Type
+type role Decode representational
 newtype Decode a = Decode { runDecode :: Bolt -> Either DecodeError a }
 
 instance Functor Decode where
@@ -315,6 +316,8 @@ path = fromExtractor "Path" asPath
 -- * Record-level decoders
 
 -- | A decoder for a full result row. Compose with 'Applicative' to decode multiple columns.
+type RowDecoder :: Type -> Type
+type role RowDecoder representational
 newtype RowDecoder a = RowDecoder
   { runRowDecoder :: V.Vector T.Text -> Record -> Either DecodeError a }
 
@@ -338,12 +341,14 @@ instance Applicative RowDecoder where
 -- instance FromBolt Person where
 --   rowDecoder = Person \<$\> field \"name\" text \<*\> field \"age\" int64
 -- @
+type FromBolt :: Type -> Constraint
 class FromBolt a where
   rowDecoder :: RowDecoder a
 
 
 -- | Types that can be encoded to a 'Ps' value for use as query parameters.
 -- All 'PackStream' instances are automatically 'ToBolt' instances.
+type ToBolt :: Type -> Constraint
 class ToBolt a where
   toBolt :: a -> Ps
 
@@ -406,6 +411,7 @@ psToBolt ps@(PsStructure t _)
   | t == sigPoint3D        = tryFromPs BoltPoint3D ps
   | otherwise              = BoltNull
   where
+    tryFromPs :: PackStream a => (a -> Bolt) -> Ps -> Bolt
     tryFromPs wrap p = case fromPs p of
       Success v -> wrap v
       _         -> BoltNull

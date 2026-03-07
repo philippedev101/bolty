@@ -1,9 +1,3 @@
-{-# LANGUAGE DisambiguateRecordFields #-}
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE NamedFieldPuns #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE TypeApplications #-}
-
 -- | Internal module. Not part of the public API.
 module Database.Bolty.Connection
   ( queryIO
@@ -67,7 +61,7 @@ requestResponseRunIO conn cypher params = do
   P.requireStateIO conn [Ready, TXready] "RUN"
   let request = case st of
         TXready -> RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
-        _       -> RRunAutoCommitTransaction $ (defaultRunAutoCommitTransaction {query = cypher, parameters = params} :: RunAutoCommitTransaction)
+        _       -> RRunAutoCommitTransaction $ mkRunAutoCommit cypher params
   P.flushIO conn request
   response <- P.fetchIO conn
   case response of
@@ -164,7 +158,7 @@ timedQuery conn cypher params = do
   P.requireStateIO conn [Ready, TXready] "RUN"
   let runRequest = case st of
         TXready -> RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
-        _       -> RRunAutoCommitTransaction $ (defaultRunAutoCommitTransaction {query = cypher, parameters = params} :: RunAutoCommitTransaction)
+        _       -> RRunAutoCommitTransaction $ mkRunAutoCommit cypher params
 
   -- Pipeline: send RUN + PULL before receiving either response
   P.flushIO conn runRequest

@@ -4,6 +4,7 @@ module Database.Bolty.Record
   , lookupField
   ) where
 
+import           Data.Kind    (Type)
 import qualified Data.Text   as T
 import qualified Data.Vector as V
 
@@ -11,6 +12,7 @@ import           Database.Bolty.Value.Type (Bolt)
 
 
 -- | A single result row: a vector of 'Bolt' values, one per column.
+type Record :: Type
 type Record = V.Vector Bolt
 
 

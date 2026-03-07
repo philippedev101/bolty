@@ -1,5 +1,3 @@
-{-# LANGUAGE OverloadedStrings #-}
-
 -- | Query statistics (nodes created, relationships deleted, etc.).
 module Database.Bolty.Stats
   ( QueryStats(..)
@@ -9,6 +7,7 @@ module Database.Bolty.Stats
 import           Prelude
 
 import           Data.Int                      (Int64)
+import           Data.Kind                     (Type)
 import qualified Data.HashMap.Lazy             as H
 import qualified Data.Text                     as T
 
@@ -18,6 +17,7 @@ import           Data.PackStream.Integer       (fromPSInteger)
 
 -- | Typed query statistics from the PULL SUCCESS metadata.
 -- All integer fields default to 0 and booleans to False when absent.
+type QueryStats :: Type
 data QueryStats = QueryStats
   { nodesCreated          :: !Int64
   , nodesDeleted          :: !Int64
@@ -34,7 +34,7 @@ data QueryStats = QueryStats
   , containsSystemUpdates :: !Bool
   , systemUpdates         :: !Int64
   }
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 
 -- | Parse the raw @stats@ field from PULL SUCCESS metadata.

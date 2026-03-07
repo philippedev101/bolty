@@ -1,9 +1,3 @@
-{-# LANGUAGE DisambiguateRecordFields #-}
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE NamedFieldPuns #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-
 -- | Sessions: managed transactions with automatic bookmark tracking for causal consistency.
 module Database.Bolty.Session
   ( -- * Bookmark management
@@ -30,6 +24,7 @@ import           Control.Exception              (SomeException, fromException, o
 import           Control.Monad                  (when)
 import qualified Data.HashMap.Lazy              as H
 import           Data.IORef                     (IORef, newIORef, readIORef, writeIORef)
+import           Data.Kind                      (Type)
 import           Data.Text                      (Text)
 import qualified Data.Vector                    as V
 import           GHC.Stack                      (HasCallStack)
@@ -50,6 +45,7 @@ import           Database.Bolty.Routing (AccessMode(..), RoutingPool(..), withRo
 -- Within a session, each committed transaction produces a bookmark that
 -- supersedes all previous bookmarks. The manager tracks the latest
 -- bookmark(s) so they can be passed to the next transaction's BEGIN.
+type BookmarkManager :: Type
 newtype BookmarkManager = BookmarkManager (IORef [Text])
 
 -- | Create a bookmark manager with optional initial bookmarks.
@@ -70,6 +66,7 @@ updateBookmark (BookmarkManager ref) bm = writeIORef ref [bm]
 -- ---------------------------------------------------------------------------
 
 -- | Session configuration.
+type SessionConfig :: Type
 data SessionConfig = SessionConfig
   { database         :: !(Maybe Text)
   -- ^ Database to use (Nothing = default database).
@@ -89,6 +86,7 @@ defaultSessionConfig = SessionConfig
 
 
 -- | Which pool type the session uses (internal).
+type SessionPool :: Type
 data SessionPool
   = DirectPool !BoltPool
   | RoutedPool !RoutingPool
@@ -96,6 +94,7 @@ data SessionPool
 -- | A session bundles a connection pool with bookmark management and configuration.
 -- Sessions track bookmarks automatically across managed transactions
 -- ('readTransaction', 'writeTransaction') to ensure causal consistency.
+type Session :: Type
 data Session = Session
   { sPool            :: !SessionPool
   , sBookmarks       :: !BookmarkManager

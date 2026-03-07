@@ -1,7 +1,3 @@
-{-# LANGUAGE NamedFieldPuns #-}
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE OverloadedStrings #-}
-
 -- | Internal module. Not part of the public API.
 module Database.Bolty.Connection.Version
   ( boltVersionsToSpec
@@ -9,6 +5,7 @@ module Database.Bolty.Connection.Version
   ) where
 
 import           Data.Bits           (shiftL, (.|.))
+import           Data.Kind           (Type)
 import           Data.List           (foldl', sort)
 import           Data.Maybe          (catMaybes)
 import           Data.Word           (Word8, Word32)
@@ -19,11 +16,12 @@ import           TextShow            (showt)
 
 
 -- | A BOLT protocol version (major.minor).
+type Version :: Type
 data Version = Version
   { minor :: Word8
   , major :: Word8
   }
-  deriving (Eq)
+  deriving stock (Eq)
 
 instance Ord Version where
   compare Version{minor = minorA, major = majorA} Version{minor = minorB, major = majorB} =
@@ -53,11 +51,11 @@ boltVersionsToSpec versions =
   in if not (null errors) then
         V.Failure $ map version_error_to_string errors
       else
-        let words = compactVersions versions
-        in if length words > 4 then
+        let ws = compactVersions versions
+        in if length ws > 4 then
              V.Failure ["Could not make a version specification, try specifying less versions"]
            else
-             V.Success $ words <> replicate (4 - length words) (0 :: Word32)
+             V.Success $ ws <> replicate (4 - length ws) (0 :: Word32)
 
 
 word8ToWord32 :: Word8 -> Word8 -> Word8 -> Word8 -> Word32

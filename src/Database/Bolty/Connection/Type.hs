@@ -1,7 +1,3 @@
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE NamedFieldPuns #-}
-{-# LANGUAGE OverloadedStrings #-}
-
 -- | Core types for Neo4j BOLT connections: configuration, errors, and connection handles.
 module Database.Bolty.Connection.Type
   ( Config(..)
@@ -18,6 +14,7 @@ module Database.Bolty.Connection.Type
   , isRoutingError
   ) where
 
+import           Data.Kind                       (Type)
 import           Control.Exception               (Exception, SomeException)
 import           Data.Default                    (Default(..))
 import           Data.IORef                      (IORef)
@@ -36,6 +33,7 @@ import           Database.Bolty.Notification     (Notification)
 
 -- | Connection configuration. Use 'Data.Default.def' for sensible defaults and
 -- override the fields you need. Must be validated with 'validateConfig' before use.
+type Config :: Type
 data Config = Config
   { host         :: T.Text
   -- ^ Server hostname or IP address. Default: @\"127.0.0.1\"@.
@@ -80,6 +78,7 @@ instance Default Config where
     }
 
 -- | A validated configuration ready for 'Database.Bolty.connect'. Created via 'validateConfig'.
+type ValidatedConfig :: Type
 data ValidatedConfig = ValidatedConfig
   { host                 :: T.Text
   , port                 :: Word16
@@ -96,6 +95,7 @@ data ValidatedConfig = ValidatedConfig
 
 
 -- | https://neo4j.com/docs/bolt/current/bolt/server-state/#server-states
+type ServerState :: Type
 data ServerState
   = Disconnected
   | Connected
@@ -107,10 +107,11 @@ data ServerState
   | TXstreaming
   | Failed
   | Interrupted
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 
 -- | An open connection to a Neo4j server. Obtain via 'Database.Bolty.connect'.
+type Connection :: Type
 data Connection = Connection
   { rawConnection        :: !NC.Connection
   , timeout_milliseconds :: !Int
@@ -140,6 +141,7 @@ data Connection = Connection
 instance Exception Error
 
 -- | Errors that can occur during BOLT communication.
+type Error :: Type
 data Error
   = TimeOut T.Text
   -- ^ A network operation timed out.
@@ -165,15 +167,18 @@ data Error
   -- ^ Attempted an operation in an invalid server state.
   | RoutingTableError T.Text
   -- ^ Failed to fetch or parse a routing table.
-  deriving (Show)
+  deriving stock (Show)
 
 
 -- | Username for authentication.
+type Principal :: Type
 type Principal = T.Text
 -- | Password or token for authentication.
+type Credentials :: Type
 type Credentials = T.Text
 
 -- | Authentication scheme for the HELLO handshake.
+type Scheme :: Type
 data Scheme
   = None
   -- ^ No authentication.
@@ -183,33 +188,31 @@ data Scheme
   -- ^ Kerberos authentication (ticket obtained externally).
   | Bearer !Credentials
   -- ^ Bearer token authentication (e.g. SSO).
-  deriving (Eq, Generic)
+  deriving stock (Eq, Generic)
 
 
 -- | Routing mode for cluster-aware connections.
+type Routing :: Type
 data Routing
   = NoRouting
   -- ^ Direct connection (no routing).
   | Routing
   -- ^ Use server-side routing with default settings.
-  | RoutingSpec
-      { address        :: !T.Text
-      -- ^ Advertised address for routing (e.g. @\"core1:7687\"@).
-      , urlQueryParams :: !(H.HashMap T.Text T.Text)
-      -- ^ Additional routing context parameters.
-      }
+  | RoutingSpec !T.Text !(H.HashMap T.Text T.Text)
   -- ^ Use server-side routing with explicit address and parameters.
-  deriving (Eq)
+  -- Arguments: advertised address (e.g. @\"core1:7687\"@), additional routing context parameters.
+  deriving stock (Eq)
 
 
 -- | User-agent identifier sent to the server in the HELLO message.
+type UserAgent :: Type
 data UserAgent = UserAgent
   { name    :: !T.Text
   -- ^ Application name.
   , version :: !T.Text
   -- ^ Application version.
   }
-  deriving (Eq)
+  deriving stock (Eq)
 
 
 -- | Check if an error is a transient Neo4j failure that can be retried.

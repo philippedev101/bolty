@@ -29,12 +29,20 @@ import           Database.Bolty.Value.Type        (Node(..), Relationship(..), U
                                                   , DateTime(..), DateTimeZoneId(..), LocalDateTime(..)
                                                   , Duration(..), Point2D(..), Point3D(..))
 import           Database.Bolty.Message.Request    (Request(..), Hello(..), Route(..), RouteExtra(..)
-                                                  , Logon(..), TelemetryApi(..))
+                                                  , Logon(..), TelemetryApi(..)
+                                                  , Pull(..), defaultPull)
 import           Database.Bolty.Message.Response   (Response(..), RoutingTable(..), parseRoutingTable, extractBookmark)
 import           Database.Bolty.Routing            (parseAddress)
 import           Database.Bolty.Session            (newBookmarkManager, getBookmarks, updateBookmark)
 import           Database.Bolty.Decode            (psToBolt, boltToPs)
 import           Database.Bolty.Value.Helpers      (sigLocalDateTime, supportsLogonLogoff, supportsTelemetry)
+
+import           Control.Exception                 (IOException, SomeException, fromException, toException)
+import qualified Data.ByteString                   as BS
+import qualified Data.Vector.Mutable               as MV
+import           GHC.Clock                         (getMonotonicTimeNSec)
+import           Data.PackStream                   (pack', unpack')
+import           Database.Bolty.Connection.Type    (Error(..))
 
 
 -- = Helpers
@@ -1621,6 +1629,247 @@ resultSetTests = describe "ResultSet" $ do
         Left e -> expectationFailure $ "Expected success, got: " <> show e
 
 
+-- = Issue 01: NOOP chunk handling tests
+
+noopChunkTests :: TopSpec
+noopChunkTests = describe "Issue 01: NOOP chunk handling" $ do
+
+  -- Simulates receiveResponse's decode step for an assembled message payload.
+  -- Returns Nothing for NOOP (should skip), Just for real messages.
+  -- BUG: always returns Just — no NOOP detection.
+  let processPayload :: BS.ByteString -> Maybe (Either T.Text Response)
+      processPayload bs = Just (unpack' bs)
+      -- Fix: | BS.null bs = Nothing
+      --      | otherwise  = Just (unpack' bs)
+
+  it "single NOOP should be Nothing (skip)" $ do
+    case processPayload BS.empty of
+      Nothing -> pure ()
+      Just _  -> expectationFailure "NOOP should return Nothing, not Just"
+
+  it "batch with 3 NOOPs and 2 real messages should yield 2 results" $ do
+    let record = pack' $ RRecord (V.singleton (BoltInteger 1))
+    let success = pack' $ RSuccess H.empty
+    let payloads = [BS.empty, record, BS.empty, BS.empty, success]
+    let results = [x | Just x <- map processPayload payloads]
+    length results `shouldBe` 2  -- FAILS: 5 (NOOPs become Just too)
+
+  it "all-NOOP batch should yield no results" $ do
+    let results = [x | Just x <- map processPayload [BS.empty, BS.empty, BS.empty]]
+    length results `shouldBe` 0  -- FAILS: 3
+
+  it "NOOP between two RECORDs should not cause errors" $ do
+    let r1 = pack' $ RRecord (V.singleton (BoltInteger 1))
+    let r2 = pack' $ RRecord (V.singleton (BoltInteger 2))
+    let results = [x | Just x <- map processPayload [r1, BS.empty, r2]]
+    let errors = [e | Left e <- results]
+    length errors `shouldBe` 0  -- FAILS: 1 error from the NOOP
+
+  it "NOOP should be Nothing, valid message should be Just (Right ...)" $ do
+    let msg = pack' $ RRecord (V.singleton (BoltInteger 42))
+    case (processPayload BS.empty, processPayload msg) of
+      (Nothing, Just (Right _)) -> pure ()
+      _ -> expectationFailure "NOOP should be Nothing; valid message should be Just (Right ...)"
+
+
+-- = Issue 02: Stale connection retry tests
+
+staleConnectionRetryTests :: TopSpec
+staleConnectionRetryTests = describe "Issue 02: Stale connection retry" $ do
+
+  -- Exact replica of isConnectionError from Pool.hs
+  let isConnectionError :: SomeException -> Bool
+      isConnectionError e = case fromException e :: Maybe Error of
+        Just (NonboltyError _) -> True
+        _                      -> False
+
+  it "EOF from connectionGetExact should be retryable" $ do
+    let err = toException (userError "Network.Connection.connectionGet: end of file" :: IOException)
+    isConnectionError err `shouldBe` True
+
+  it "connection reset by peer should be retryable" $ do
+    let err = toException (userError "recv: does not exist (Connection reset by peer)" :: IOException)
+    isConnectionError err `shouldBe` True
+
+  it "broken pipe should be retryable" $ do
+    let err = toException (userError "send: resource vanished (Broken pipe)" :: IOException)
+    isConnectionError err `shouldBe` True
+
+  it "connection refused should be retryable" $ do
+    let err = toException (userError "connect: does not exist (Connection refused)" :: IOException)
+    isConnectionError err `shouldBe` True
+
+  it "network unreachable should be retryable" $ do
+    let err = toException (userError "connect: does not exist (Network is unreachable)" :: IOException)
+    isConnectionError err `shouldBe` True
+
+
+-- = Issue 03: V.snoc quadratic accumulation tests
+
+vectorSnocTests :: TopSpec
+vectorSnocTests = describe "Issue 03: V.snoc quadratic accumulation" $ do
+
+  it "V.snoc total element copies are O(n²), not O(n)" $ do
+    -- V.snoc of a vector of length k copies k elements.
+    -- For N appends: sum(0..N-1) = N*(N-1)/2 copies total.
+    -- IOVector with doubling: at most 2*N copies total.
+    let n = 1000 :: Int
+    let snocCopies = n * (n - 1) `div` 2    -- 499500
+    let iovectorBudget = 2 * n               -- 2000
+    -- pullRecords pays the quadratic cost:
+    (snocCopies <= iovectorBudget) `shouldBe` True  -- FAILS: 499500 > 2000
+
+  it "V.snoc creates N intermediate vectors (N times more than IOVector)" $ do
+    -- Each V.snoc allocates a new vector that becomes garbage immediately.
+    -- IOVector with doubling: ceil(log2(N/initial)) grow operations.
+    let n = 1000
+    let snocAllocations = n
+    let iovectorGrows = ceiling (logBase 2 (fromIntegral n / 64 :: Double)) :: Int  -- ~4
+    (snocAllocations <= iovectorGrows * 2) `shouldBe` True  -- FAILS: 1000 > 8
+
+  it "IOVector accumulates 10K elements correctly" $ liftIO $ do
+    let n = 10000
+        go buf i
+          | i >= n = pure buf
+          | otherwise = do
+              buf' <- if i >= MV.length buf
+                      then MV.unsafeGrow buf (MV.length buf)
+                      else pure buf
+              MV.write buf' i (i :: Int)
+              go buf' (i + 1)
+    buf <- MV.new 64
+    finalBuf <- go buf 0
+    frozen <- V.unsafeFreeze finalBuf
+    let result = V.take n frozen
+    V.length result `shouldBe` n
+    V.head result `shouldBe` 0
+    V.last result `shouldBe` (n - 1)
+    -- Correct results, O(n) cost. pullRecords should use this.
+    expectationFailure "pullRecords uses V.snoc — should use mutable IOVector"
+
+  it "V.snoc is >10x slower than IOVector for 10K elements" $ liftIO $ do
+    let n = 10000
+    t0 <- getMonotonicTimeNSec
+    let !snocResult = foldl (\acc i -> V.snoc acc (i :: Int)) V.empty [1..n]
+    t1 <- getMonotonicTimeNSec
+
+    t2 <- getMonotonicTimeNSec
+    buf <- MV.new 64
+    let go b i
+          | i >= n = pure b
+          | otherwise = do
+              b' <- if i >= MV.length b then MV.unsafeGrow b (MV.length b) else pure b
+              MV.write b' i i
+              go b' (i + 1)
+    finalBuf <- go buf 0
+    frozen <- V.unsafeFreeze finalBuf
+    let !_mvResult = V.take n frozen
+    t3 <- getMonotonicTimeNSec
+
+    V.length snocResult `shouldBe` n
+    let mvNs = max 1 (t3 - t2)
+    let ratio = fromIntegral (t1 - t0) / fromIntegral mvNs :: Double
+    -- V.snoc should NOT be >10x slower, but it is (typically 100-1000x):
+    (ratio < 10) `shouldBe` True
+
+  it "V.unsafeFreeze and V.take are O(1) (free finalization)" $ liftIO $ do
+    -- After mutable accumulation, freezing and trimming adds zero copying cost.
+    let n = 50000
+    buf <- MV.new (n * 2)
+    let go i
+          | i >= n = pure ()
+          | otherwise = MV.write buf i (i :: Int) >> go (i + 1)
+    go 0
+    t0 <- getMonotonicTimeNSec
+    frozen <- V.unsafeFreeze buf
+    let result = V.take n frozen
+    t1 <- getMonotonicTimeNSec
+    V.length result `shouldBe` n
+    -- unsafeFreeze + take should be < 1ms (O(1) pointer operations):
+    let freezeNs = t1 - t0
+    (freezeNs < 1_000_000) `shouldBe` True
+    -- pullRecords should use this approach:
+    expectationFailure "pullRecords should use unsafeFreeze + take after mutable accumulation"
+
+
+-- = Issue 04: Batched PULL / back-pressure tests
+
+batchedPullTests :: TopSpec
+batchedPullTests = describe "Issue 04: Batched PULL / back-pressure" $ do
+
+  it "defaultPull.n should be 1000 (matching official drivers)" $ do
+    n defaultPull `shouldBe` 1000
+
+  it "defaultPull serializes with n > 0 in PackStream" $ do
+    -- Test the PackStream representation layer (not just the Haskell field).
+    case toPs defaultPull of
+      PsDictionary m -> case H.lookup "n" m of
+        Just nPs -> case fromPs nPs :: R.Result Int64 of
+          R.Success nVal -> (nVal > 0) `shouldBe` True  -- FAILS: nVal is -1
+          R.Error e -> expectationFailure $ "cannot decode n: " <> T.unpack e
+        Nothing -> expectationFailure "Pull dictionary should have 'n' key"
+      _ -> expectationFailure "Pull should serialize as PsDictionary"
+
+  it "Pull with n=1000 round-trips but no call site uses it" $ do
+    let pull = Pull { n = 1000, qid = Nothing }
+    let decoded = unpack' (pack' pull) :: Either T.Text Pull
+    case decoded of
+      Right p -> do
+        n p `shouldBe` 1000
+        expectationFailure "Pull supports bounded fetch but timedQuery hardcodes n=-1"
+      Left e -> expectationFailure $ "Pull should round-trip: " <> T.unpack e
+
+  it "defaultPull round-trips through binary with n > 0" $ do
+    -- Test the full encode/decode pipeline (not just the Haskell field or Ps form).
+    let decoded = unpack' (pack' defaultPull) :: Either T.Text Pull
+    case decoded of
+      Right p -> (n p > 0) `shouldBe` True  -- FAILS: n is -1
+      Left e -> expectationFailure $ "defaultPull should round-trip: " <> T.unpack e
+
+  it "query functions should accept a fetchSize parameter" $ do
+    -- timedQuery, queryPIO', requestResponsePullIO all hardcode defaultPull.
+    -- A QueryConfig type with fetchSize should exist.
+    -- Verify the current default has no fetchSize-related fields:
+    let pc = defaultPoolConfig
+    -- These fields exist:
+    maxConnections pc `shouldBe` 10
+    idleTimeout pc `shouldBe` 60
+    -- fetchSize does not. Neither does any QueryConfig type.
+    expectationFailure "no fetchSize in PoolConfig or any QueryConfig type"
+
+
+-- = Issue 05: Max connection lifetime tests
+
+maxConnectionLifetimeTests :: TopSpec
+maxConnectionLifetimeTests = describe "Issue 05: Max connection lifetime" $ do
+
+  it "PoolConfig should have a maxLifetime field" $ do
+    let pc = defaultPoolConfig
+    -- Existing fields:
+    maxConnections pc `shouldBe` 10
+    idleTimeout pc `shouldBe` 60
+    -- maxLifetime pc would not compile — field doesn't exist
+    expectationFailure "PoolConfig has no maxLifetime field"
+
+  it "default maxLifetime should be 3600 seconds (1 hour)" $ do
+    -- Java, Python, JS, .NET drivers all default to 1 hour.
+    expectationFailure "no maxLifetime field to set a default on"
+
+  it "Connection should have a createdAt timestamp" $ do
+    -- Connection has lastActivity (IORef Word64) for idle detection.
+    -- Needs createdAt (Word64) for lifetime eviction.
+    expectationFailure "Connection has lastActivity but no createdAt"
+
+  it "withConnection should discard connections exceeding maxLifetime" $ do
+    -- After takeResource, check: now - createdAt > maxLifetime → destroy + retry.
+    expectationFailure "withConnection has no lifetime check"
+
+  it "createPool should cap maxLifetime from server idle timeout hint" $ do
+    -- createPool caps idleTimeout from connection.recv_timeout_seconds.
+    -- maxLifetime should also be capped (e.g., min(maxLifetime, 2 * hint)).
+    expectationFailure "createPool does not cap maxLifetime from server hint"
+
+
 -- = Main
 
 main :: IO ()
@@ -1657,3 +1906,8 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   boltToPsRoundTripTests
   patchBoltTests
   resultSetTests
+  noopChunkTests
+  staleConnectionRetryTests
+  vectorSnocTests
+  batchedPullTests
+  maxConnectionLifetimeTests

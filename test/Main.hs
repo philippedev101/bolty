@@ -1635,12 +1635,11 @@ noopChunkTests :: TopSpec
 noopChunkTests = describe "Issue 01: NOOP chunk handling" $ do
 
   -- Simulates receiveResponse's decode step for an assembled message payload.
-  -- Returns Nothing for NOOP (should skip), Just for real messages.
-  -- BUG: always returns Just — no NOOP detection.
+  -- Returns Nothing for NOOP (skip), Just for real messages.
   let processPayload :: BS.ByteString -> Maybe (Either T.Text Response)
-      processPayload bs = Just (unpack' bs)
-      -- Fix: | BS.null bs = Nothing
-      --      | otherwise  = Just (unpack' bs)
+      processPayload bs
+        | BS.null bs = Nothing
+        | otherwise  = Just (unpack' bs)
 
   it "single NOOP should be Nothing (skip)" $ do
     case processPayload BS.empty of

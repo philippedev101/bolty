@@ -243,17 +243,23 @@ versionAccepted serverVer = any matches
 
 
 -- | Receive and decode a chunked BOLT response from the wire.
+-- Silently skips NOOP chunks (zero-length messages used as keep-alive probes
+-- since Bolt 4.1).
 receiveResponse :: MonadPipe m => NC.Connection -> Int -> m Response
-receiveResponse rawConn tout = do
-  bs :: BS.ByteString <- whileJustM $ do
-          size :: Word16 <- C.receiveBinary rawConn tout 2
-          if size == 0 then
-            pure Nothing
-          else
-            Just <$> C.receiveBytestring rawConn tout (fromIntegral size)
-  case PS.unpack' bs of
-    Left e         -> throwError $ CannotReadResponse e
-    Right response -> pure response
+receiveResponse rawConn tout = readMessage
+  where
+    readMessage = do
+      bs :: BS.ByteString <- whileJustM $ do
+              size :: Word16 <- C.receiveBinary rawConn tout 2
+              if size == 0 then
+                pure Nothing
+              else
+                Just <$> C.receiveBytestring rawConn tout (fromIntegral size)
+      if BS.null bs
+        then readMessage  -- NOOP: discard and read next message
+        else case PS.unpack' bs of
+          Left e         -> throwError $ CannotReadResponse e
+          Right response -> pure response
 
 
 -- | Serialize and send a BOLT request as chunked data on the wire.

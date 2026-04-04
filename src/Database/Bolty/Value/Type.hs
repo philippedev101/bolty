@@ -24,6 +24,7 @@ module Database.Bolty.Value.Type
   , Point3D(..)
   ) where
 
+import           Control.Applicative    ((<|>), empty)
 import           Data.Int              (Int64)
 import           Data.Kind             (Type)
 import           GHC.Generics          (Generic)
@@ -32,14 +33,23 @@ import qualified Data.HashMap.Lazy     as H
 import qualified Data.Text             as T
 import qualified Data.Vector           as V
 
-import           Data.PackStream.Ps
+import           Data.PackStream.Ps hiding ((.=), (.:))
 import           Data.PackStream.Result  (Result(..))
-import           Data.PackStream.Integer (PSInteger)
+import           Data.PackStream.Integer (PSInteger, fromIntegerTry)
 import           Database.Bolty.Value.Helpers (sigNode, sigRel, sigURel, sigPath
                                               , sigDate, sigTime, sigLocalTime, sigDateTime
                                               , sigDateTimeZoneId, sigLocalDateTime, sigDuration
                                               , sigPoint2D, sigPoint3D)
 import           Numeric                (showHex)
+
+import qualified Data.Aeson              as Aeson
+import qualified Data.Aeson.Key          as Key
+import qualified Data.Aeson.KeyMap       as KM
+import           Data.Aeson              (ToJSON(..), FromJSON(..), (.=), (.:))
+import           Data.Aeson.Types        (Parser)
+import qualified Data.ByteString.Base64  as B64
+import qualified Data.Text.Encoding      as TE
+import           Data.Scientific         (Scientific, fromFloatDigits, floatingOrInteger, toRealFloat)
 
 
 -- | A typed Neo4j value. Every field in a query result record is a 'Bolt'.
@@ -371,6 +381,322 @@ instance PackStream Point3D where
   fromPs (PsStructure t fs) | t == sigPoint3D, V.length fs == 4 =
     Point3D <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> fromPs (fs V.! 3)
   fromPs other = typeMismatch "Point3D" other
+
+
+-- = Aeson (ToJSON / FromJSON) instances
+
+-- | Convert a PackStream property value to JSON.
+psToAeson :: Ps -> Aeson.Value
+psToAeson PsNull           = Aeson.Null
+psToAeson (PsBoolean b)    = Aeson.Bool b
+psToAeson (PsInteger n)    = Aeson.Number (fromIntegral n)
+psToAeson (PsFloat d)
+  | isNaN d || isInfinite d = Aeson.Null
+  | otherwise               = Aeson.Number (fromFloatDigits d)
+psToAeson (PsString t)     = Aeson.String t
+psToAeson (PsBytes bs)     = Aeson.object ["bytes" .= TE.decodeLatin1 (B64.encode bs)]
+psToAeson (PsList v)       = Aeson.Array (V.map psToAeson v)
+psToAeson (PsDictionary m) = Aeson.Object $ KM.fromList
+  [(Key.fromText k, psToAeson v) | (k, v) <- H.toList m]
+psToAeson (PsStructure _ _) = Aeson.Null  -- structures never appear in Neo4j properties
+
+-- | Parse a JSON value as a PackStream property value.
+parsePs :: Aeson.Value -> Parser Ps
+parsePs Aeson.Null       = pure PsNull
+parsePs (Aeson.Bool b)   = pure (PsBoolean b)
+parsePs (Aeson.Number n) = pure (scientificToPs n)
+parsePs (Aeson.String t) = pure (PsString t)
+parsePs (Aeson.Array v)  = PsList <$> traverse parsePs v
+parsePs (Aeson.Object obj) = case KM.toList obj of
+  [(k, Aeson.String b64)] | Key.toText k == "bytes" ->
+    case B64.decode (TE.encodeUtf8 b64) of
+      Right bs -> pure (PsBytes bs)
+      Left _   -> parsePsDictionary  -- not valid base64, treat as regular dictionary
+  _ -> parsePsDictionary
+  where
+    parsePsDictionary = PsDictionary . H.fromList <$>
+      traverse (\(k, v) -> (,) (Key.toText k) <$> parsePs v) (KM.toList obj)
+
+-- | Convert a Scientific to a PackStream value.
+scientificToPs :: Scientific -> Ps
+scientificToPs n = case floatingOrInteger n :: Either Double Integer of
+  Right i -> case fromIntegerTry i of
+    Right psi -> PsInteger psi
+    Left _    -> PsFloat (toRealFloat n)
+  Left d    -> PsFloat d
+
+-- | Convert a Scientific to a Bolt value.
+scientificToBolt :: Scientific -> Bolt
+scientificToBolt n = case floatingOrInteger n :: Either Double Integer of
+  Right i -> case fromIntegerTry i of
+    Right psi -> BoltInteger psi
+    Left _    -> BoltFloat (toRealFloat n)
+  Left d    -> BoltFloat d
+
+-- | Encode a property map to JSON.
+propsToAeson :: H.HashMap T.Text Ps -> Aeson.Value
+propsToAeson m = Aeson.Object $ KM.fromList
+  [(Key.fromText k, psToAeson v) | (k, v) <- H.toList m]
+
+-- | Parse a JSON object as a property map.
+propsFromAeson :: Aeson.Value -> Parser (H.HashMap T.Text Ps)
+propsFromAeson = Aeson.withObject "properties" $ \obj ->
+  H.fromList <$> traverse (\(k, v) -> (,) (Key.toText k) <$> parsePs v) (KM.toList obj)
+
+
+instance ToJSON Node where
+  toJSON Node{..} = Aeson.object
+    [ "id"         .= id
+    , "labels"     .= labels
+    , "properties" .= propsToAeson properties
+    , "element_id" .= element_id
+    ]
+
+instance FromJSON Node where
+  parseJSON = Aeson.withObject "Node" $ \o ->
+    Node <$> o .: "id"
+         <*> o .: "labels"
+         <*> (propsFromAeson =<< o .: "properties")
+         <*> o .: "element_id"
+
+
+instance ToJSON Relationship where
+  toJSON Relationship{..} = Aeson.object
+    [ "id"                    .= id
+    , "startNodeId"           .= startNodeId
+    , "endNodeId"             .= endNodeId
+    , "type"                  .= type_
+    , "properties"            .= propsToAeson properties
+    , "element_id"            .= element_id
+    , "start_node_element_id" .= start_node_element_id
+    , "end_node_element_id"   .= end_node_element_id
+    ]
+
+instance FromJSON Relationship where
+  parseJSON = Aeson.withObject "Relationship" $ \o ->
+    Relationship <$> o .: "id"
+                 <*> o .: "startNodeId"
+                 <*> o .: "endNodeId"
+                 <*> o .: "type"
+                 <*> (propsFromAeson =<< o .: "properties")
+                 <*> o .: "element_id"
+                 <*> o .: "start_node_element_id"
+                 <*> o .: "end_node_element_id"
+
+
+instance ToJSON UnboundRelationship where
+  toJSON UnboundRelationship{..} = Aeson.object
+    [ "id"         .= id
+    , "type"       .= type_
+    , "properties" .= propsToAeson properties
+    , "element_id" .= element_id
+    ]
+
+instance FromJSON UnboundRelationship where
+  parseJSON = Aeson.withObject "UnboundRelationship" $ \o ->
+    UnboundRelationship <$> o .: "id"
+                        <*> o .: "type"
+                        <*> (propsFromAeson =<< o .: "properties")
+                        <*> o .: "element_id"
+
+
+instance ToJSON Path where
+  toJSON Path{..} = Aeson.object
+    [ "nodes"         .= nodes
+    , "relationships" .= rels
+    , "indices"       .= indices
+    ]
+
+instance FromJSON Path where
+  parseJSON = Aeson.withObject "Path" $ \o ->
+    Path <$> o .: "nodes"
+         <*> o .: "relationships"
+         <*> o .: "indices"
+
+
+instance ToJSON Date where
+  toJSON Date{..} = Aeson.object ["days" .= days]
+
+instance FromJSON Date where
+  parseJSON = Aeson.withObject "Date" $ \o ->
+    Date <$> o .: "days"
+
+
+instance ToJSON Time where
+  toJSON Time{..} = Aeson.object
+    [ "nanoseconds"       .= nanoseconds
+    , "tz_offset_seconds" .= tz_offset_seconds
+    ]
+
+instance FromJSON Time where
+  parseJSON = Aeson.withObject "Time" $ \o ->
+    Time <$> o .: "nanoseconds"
+         <*> o .: "tz_offset_seconds"
+
+
+instance ToJSON LocalTime where
+  toJSON LocalTime{..} = Aeson.object ["nanoseconds" .= nanoseconds]
+
+instance FromJSON LocalTime where
+  parseJSON = Aeson.withObject "LocalTime" $ \o ->
+    LocalTime <$> o .: "nanoseconds"
+
+
+instance ToJSON DateTime where
+  toJSON DateTime{..} = Aeson.object
+    [ "seconds"           .= seconds
+    , "nanoseconds"       .= nanoseconds
+    , "tz_offset_seconds" .= tz_offset_seconds
+    ]
+
+instance FromJSON DateTime where
+  parseJSON = Aeson.withObject "DateTime" $ \o ->
+    DateTime <$> o .: "seconds"
+             <*> o .: "nanoseconds"
+             <*> o .: "tz_offset_seconds"
+
+
+instance ToJSON DateTimeZoneId where
+  toJSON DateTimeZoneId{..} = Aeson.object
+    [ "seconds"     .= seconds
+    , "nanoseconds" .= nanoseconds
+    , "tz_id"       .= tz_id
+    ]
+
+instance FromJSON DateTimeZoneId where
+  parseJSON = Aeson.withObject "DateTimeZoneId" $ \o ->
+    DateTimeZoneId <$> o .: "seconds"
+                   <*> o .: "nanoseconds"
+                   <*> o .: "tz_id"
+
+
+instance ToJSON LocalDateTime where
+  toJSON LocalDateTime{..} = Aeson.object
+    [ "seconds"     .= seconds
+    , "nanoseconds" .= nanoseconds
+    ]
+
+instance FromJSON LocalDateTime where
+  parseJSON = Aeson.withObject "LocalDateTime" $ \o ->
+    LocalDateTime <$> o .: "seconds"
+                  <*> o .: "nanoseconds"
+
+
+instance ToJSON Duration where
+  toJSON Duration{..} = Aeson.object
+    [ "months"      .= months
+    , "days"        .= days
+    , "seconds"     .= seconds
+    , "nanoseconds" .= nanoseconds
+    ]
+
+instance FromJSON Duration where
+  parseJSON = Aeson.withObject "Duration" $ \o ->
+    Duration <$> o .: "months"
+             <*> o .: "days"
+             <*> o .: "seconds"
+             <*> o .: "nanoseconds"
+
+
+instance ToJSON Point2D where
+  toJSON Point2D{..} = Aeson.object
+    [ "srid" .= srid
+    , "x"    .= x
+    , "y"    .= y
+    ]
+
+instance FromJSON Point2D where
+  parseJSON = Aeson.withObject "Point2D" $ \o ->
+    Point2D <$> o .: "srid"
+            <*> o .: "x"
+            <*> o .: "y"
+
+
+instance ToJSON Point3D where
+  toJSON Point3D{..} = Aeson.object
+    [ "srid" .= srid
+    , "x"    .= x
+    , "y"    .= y
+    , "z"    .= z
+    ]
+
+instance FromJSON Point3D where
+  parseJSON = Aeson.withObject "Point3D" $ \o ->
+    Point3D <$> o .: "srid"
+            <*> o .: "x"
+            <*> o .: "y"
+            <*> o .: "z"
+
+
+instance ToJSON Bolt where
+  toJSON BoltNull             = Aeson.Null
+  toJSON (BoltBoolean b)      = Aeson.Bool b
+  toJSON (BoltInteger n)      = Aeson.Number (fromIntegral n)
+  toJSON (BoltFloat d)
+    | isNaN d || isInfinite d = Aeson.Null
+    | otherwise               = Aeson.Number (fromFloatDigits d)
+  toJSON (BoltBytes bs)       = Aeson.object ["bytes" .= TE.decodeLatin1 (B64.encode bs)]
+  toJSON (BoltString t)       = Aeson.String t
+  toJSON (BoltList v)         = toJSON v
+  toJSON (BoltDictionary m)   = toJSON m
+  toJSON (BoltNode n)                = Aeson.object ["node" .= n]
+  toJSON (BoltRelationship r)        = Aeson.object ["relationship" .= r]
+  toJSON (BoltUnboundRelationship r) = Aeson.object ["unboundRelationship" .= r]
+  toJSON (BoltPath p)                = Aeson.object ["path" .= p]
+  toJSON (BoltDate d)                = Aeson.object ["date" .= d]
+  toJSON (BoltTime t)                = Aeson.object ["time" .= t]
+  toJSON (BoltLocalTime t)           = Aeson.object ["localTime" .= t]
+  toJSON (BoltDateTime dt)           = Aeson.object ["dateTime" .= dt]
+  toJSON (BoltDateTimeZoneId dt)     = Aeson.object ["dateTimeZoneId" .= dt]
+  toJSON (BoltLocalDateTime dt)      = Aeson.object ["localDateTime" .= dt]
+  toJSON (BoltDuration d)            = Aeson.object ["duration" .= d]
+  toJSON (BoltPoint2D p)             = Aeson.object ["point2d" .= p]
+  toJSON (BoltPoint3D p)             = Aeson.object ["point3d" .= p]
+
+-- | Note: JSON cannot distinguish @BoltFloat 1.0@ from @BoltInteger 1@.
+-- Whole-number floats will round-trip as 'BoltInteger'. For lossless
+-- serialization use the PackStream wire format instead.
+instance FromJSON Bolt where
+  parseJSON Aeson.Null     = pure BoltNull
+  parseJSON (Aeson.Bool b) = pure (BoltBoolean b)
+  parseJSON (Aeson.Number n) = pure (scientificToBolt n)
+  parseJSON (Aeson.String t) = pure (BoltString t)
+  parseJSON (Aeson.Array v)  = BoltList <$> traverse parseJSON v
+  parseJSON (Aeson.Object obj) = case KM.toList obj of
+    -- Single-key objects are tried as typed Bolt values first.
+    -- On parse failure the object is treated as a plain BoltDictionary
+    -- so that e.g. {"node": 42} does not reject — it round-trips as a
+    -- dictionary rather than erroring out.
+    [(key, val)] -> tryTyped (Key.toText key) val <|> parseBoltDictionary obj
+    _            -> parseBoltDictionary obj
+    where
+      tryTyped "bytes"                v = parseBoltBytes v
+      tryTyped "node"                 v = BoltNode <$> parseJSON v
+      tryTyped "relationship"         v = BoltRelationship <$> parseJSON v
+      tryTyped "unboundRelationship"  v = BoltUnboundRelationship <$> parseJSON v
+      tryTyped "path"                 v = BoltPath <$> parseJSON v
+      tryTyped "date"                 v = BoltDate <$> parseJSON v
+      tryTyped "time"                 v = BoltTime <$> parseJSON v
+      tryTyped "localTime"            v = BoltLocalTime <$> parseJSON v
+      tryTyped "dateTime"             v = BoltDateTime <$> parseJSON v
+      tryTyped "dateTimeZoneId"       v = BoltDateTimeZoneId <$> parseJSON v
+      tryTyped "localDateTime"        v = BoltLocalDateTime <$> parseJSON v
+      tryTyped "duration"             v = BoltDuration <$> parseJSON v
+      tryTyped "point2d"              v = BoltPoint2D <$> parseJSON v
+      tryTyped "point3d"              v = BoltPoint3D <$> parseJSON v
+      tryTyped _                      _ = empty  -- unknown key, fall through to <|>
+
+-- | Parse a base64-encoded bytes value.
+parseBoltBytes :: Aeson.Value -> Parser Bolt
+parseBoltBytes (Aeson.String b64) = case B64.decode (TE.encodeUtf8 b64) of
+  Right bs -> pure (BoltBytes bs)
+  Left _   -> fail "invalid base64 in bytes"
+parseBoltBytes _ = fail "expected base64 string for bytes"
+
+-- | Parse a JSON object as a BoltDictionary.
+parseBoltDictionary :: KM.KeyMap Aeson.Value -> Parser Bolt
+parseBoltDictionary obj = BoltDictionary . H.fromList <$>
+  traverse (\(k, v) -> (,) (Key.toText k) <$> parseJSON v) (KM.toList obj)
 
 
 -- = Bolt value extractors

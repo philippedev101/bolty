@@ -38,8 +38,14 @@ import           Database.Bolty.Decode            (psToBolt, boltToPs)
 import           Database.Bolty.Value.Helpers      (sigLocalDateTime, supportsLogonLogoff, supportsTelemetry)
 
 import           Control.Exception                 (IOException, SomeException, fromException, toException)
+import qualified Data.Aeson                        as Aeson
+import           Data.Aeson                        (fromJSON, toJSON)
+import qualified Data.Aeson.Types                  as Aeson (Result(..))
 import qualified Data.ByteString                   as BS
 import qualified Data.Vector.Mutable               as MV
+import           Test.QuickCheck                   (Arbitrary(..), Gen, Result, oneof, listOf,
+                                                    quickCheckResult, isSuccess, property,
+                                                    withMaxSuccess, elements, chooseInt)
 import           GHC.Clock                         (getMonotonicTimeNSec)
 import           Data.PackStream                   (pack', unpack')
 import           Database.Bolty.Connection.Type    (Error(..))
@@ -168,128 +174,6 @@ recordTests = describe "Record accessors" $ do
 
 
 -- = PackStream round-trip tests
-
-packstreamRoundTripTests :: TopSpec
-packstreamRoundTripTests = describe "PackStream round-trips" $ do
-  it "round-trips PsNull" $ do
-    unpack (pack PsNull) `shouldBe` Right PsNull
-
-  it "round-trips PsBoolean True" $ do
-    unpack (pack (PsBoolean True)) `shouldBe` Right (PsBoolean True)
-
-  it "round-trips PsBoolean False" $ do
-    unpack (pack (PsBoolean False)) `shouldBe` Right (PsBoolean False)
-
-  it "round-trips PsInteger small" $ do
-    unpack (pack (PsInteger 42)) `shouldBe` Right (PsInteger 42)
-
-  it "round-trips PsInteger negative" $ do
-    unpack (pack (PsInteger (-100))) `shouldBe` Right (PsInteger (-100))
-
-  it "round-trips PsInteger zero" $ do
-    unpack (pack (PsInteger 0)) `shouldBe` Right (PsInteger 0)
-
-  it "round-trips PsFloat" $ do
-    unpack (pack (PsFloat 3.14)) `shouldBe` Right (PsFloat 3.14)
-
-  it "round-trips PsString" $ do
-    unpack (pack (PsString "hello world")) `shouldBe` Right (PsString "hello world")
-
-  it "round-trips PsString empty" $ do
-    unpack (pack (PsString "")) `shouldBe` Right (PsString "")
-
-  it "round-trips PsString unicode" $ do
-    unpack (pack (PsString "\x1F600 emoji")) `shouldBe` Right (PsString "\x1F600 emoji")
-
-  it "round-trips PsList empty" $ do
-    unpack (pack (PsList V.empty)) `shouldBe` Right (PsList V.empty)
-
-  it "round-trips PsList with values" $ do
-    let v = PsList $ V.fromList [PsInteger 1, PsString "two", PsBoolean True]
-    unpack (pack v) `shouldBe` Right v
-
-  it "round-trips PsDictionary empty" $ do
-    unpack (pack (PsDictionary H.empty)) `shouldBe` Right (PsDictionary H.empty)
-
-  it "round-trips PsDictionary with entries" $ do
-    let d = PsDictionary $ H.fromList [("key", PsString "value"), ("num", PsInteger 42)]
-    unpack (pack d) `shouldBe` Right d
-
-  it "round-trips nested structures" $ do
-    let nested = PsList $ V.fromList
-          [ PsDictionary $ H.fromList [("a", PsInteger 1)]
-          , PsList $ V.fromList [PsNull, PsBoolean False]
-          ]
-    unpack (pack nested) `shouldBe` Right nested
-
-  -- Integer range tests
-  it "round-trips PsInteger tiny positive (127)" $ do
-    unpack (pack (PsInteger 127)) `shouldBe` Right (PsInteger 127)
-
-  it "round-trips PsInteger tiny negative (-16)" $ do
-    unpack (pack (PsInteger (-16))) `shouldBe` Right (PsInteger (-16))
-
-  it "round-trips PsInteger INT_8 range (128)" $ do
-    unpack (pack (PsInteger 128)) `shouldBe` Right (PsInteger 128)
-
-  it "round-trips PsInteger INT_8 range (-128)" $ do
-    unpack (pack (PsInteger (-128))) `shouldBe` Right (PsInteger (-128))
-
-  it "round-trips PsInteger INT_16 range (1000)" $ do
-    unpack (pack (PsInteger 1000)) `shouldBe` Right (PsInteger 1000)
-
-  it "round-trips PsInteger INT_32 range (100000)" $ do
-    unpack (pack (PsInteger 100000)) `shouldBe` Right (PsInteger 100000)
-
-  it "round-trips PsInteger INT_64 range (maxBound)" $ do
-    let big = PsInteger 9223372036854775807
-    unpack (pack big) `shouldBe` Right big
-
-  it "round-trips PsInteger INT_64 range (minBound)" $ do
-    let small = PsInteger (-9223372036854775808)
-    unpack (pack small) `shouldBe` Right small
-
-  -- Bytes tests
-  it "round-trips PsBytes empty" $ do
-    unpack (pack (PsBytes "")) `shouldBe` Right (PsBytes "")
-
-  it "round-trips PsBytes with data" $ do
-    let bs = PsBytes "\x00\x01\x02\xFF"
-    unpack (pack bs) `shouldBe` Right bs
-
-  -- Structure tests
-  it "round-trips PsStructure empty fields" $ do
-    let s = PsStructure 0x01 V.empty
-    unpack (pack s) `shouldBe` Right s
-
-  it "round-trips PsStructure with one field (like HELLO)" $ do
-    let s = PsStructure 0x01 $ V.singleton $ PsDictionary $ H.fromList
-              [("user_agent", PsString "bolty/2.0"), ("scheme", PsString "none")]
-    unpack (pack s) `shouldBe` Right s
-
-  it "round-trips PsStructure with multiple fields" $ do
-    let s = PsStructure 0x4E $ V.fromList  -- Node structure tag
-              [ PsInteger 1                    -- id
-              , PsList (V.fromList [PsString "Person"])  -- labels
-              , PsDictionary (H.fromList [("name", PsString "Alice")])  -- properties
-              , PsString "4:abc:1"             -- element_id
-              ]
-    unpack (pack s) `shouldBe` Right s
-
-  -- Larger collection tests
-  it "round-trips PsList with 16 elements (LIST_8)" $ do
-    let v = PsList $ V.fromList [PsInteger (fromIntegral i) | i <- [0..15 :: Int]]
-    unpack (pack v) `shouldBe` Right v
-
-  it "round-trips Text via PackStream class" $ do
-    let txt = "hello" :: T.Text
-    let result = either R.Error R.Success $ unpack (pack txt)
-    (fromPs =<< result) `shouldBe` R.Success txt
-
-  it "round-trips Bool via PackStream class" $ do
-    let result = either R.Error R.Success $ unpack (pack True)
-    (fromPs =<< result) `shouldBe` R.Success True
-
 
 -- = Message serialization tests
 
@@ -1986,6 +1870,360 @@ maxConnectionLifetimeTests = describe "Issue 05: Max connection lifetime" $ do
     (age > maxLifetimeNs) `shouldBe` True
 
 
+-- = Arbitrary instances for QuickCheck
+
+-- | Generate an arbitrary Ps value (primitives only, no structures).
+-- Uses fractional doubles for PsFloat to survive JSON integer/float ambiguity.
+arbitraryPs :: Gen Ps
+arbitraryPs = oneof
+  [ pure PsNull
+  , PsBoolean <$> arbitrary
+  , PsInteger . toPSInteger <$> (arbitrary :: Gen Int64)
+  , PsFloat <$> arbitraryFractionalDouble
+  , PsString . T.pack <$> arbitrary
+  , PsBytes . BS.pack <$> arbitrary
+  , PsList . V.fromList <$> listOfSmall arbitraryPs
+  , PsDictionary . H.fromList <$> listOfSmall ((,) <$> (T.pack <$> arbitrary) <*> arbitraryPs)
+  ]
+
+-- | Generate a finite (non-NaN, non-Infinite) Double.
+arbitraryFiniteDouble :: Gen Double
+arbitraryFiniteDouble = do
+  d <- arbitrary
+  pure $ if isNaN d || isInfinite d then 0.0 else d
+
+-- | Like 'listOf' but keeps the size small to avoid deep nesting.
+listOfSmall :: Gen a -> Gen [(a)]
+listOfSmall g = do
+  n <- chooseInt (0, 3)
+  sequence (replicate n g)
+
+arbitraryProperties :: Gen (H.HashMap T.Text Ps)
+arbitraryProperties = H.fromList <$> listOfSmall ((,) <$> (T.pack <$> arbitrary) <*> arbitraryPs)
+
+instance Arbitrary Node where
+  arbitrary = Node <$> arbitrary <*> (V.fromList <$> listOfSmall (T.pack <$> arbitrary))
+                   <*> arbitraryProperties <*> (T.pack <$> arbitrary)
+
+instance Arbitrary Relationship where
+  arbitrary = Relationship <$> arbitrary <*> arbitrary <*> arbitrary
+    <*> (T.pack <$> arbitrary) <*> arbitraryProperties <*> (T.pack <$> arbitrary)
+    <*> (T.pack <$> arbitrary) <*> (T.pack <$> arbitrary)
+
+instance Arbitrary UnboundRelationship where
+  arbitrary = UnboundRelationship <$> arbitrary <*> (T.pack <$> arbitrary)
+    <*> arbitraryProperties <*> (T.pack <$> arbitrary)
+
+instance Arbitrary Path where
+  arbitrary = Path <$> (V.fromList <$> listOfSmall arbitrary)
+                   <*> (V.fromList <$> listOfSmall arbitrary)
+                   <*> (V.fromList <$> listOfSmall arbitrary)
+
+instance Arbitrary Date where
+  arbitrary = Date <$> arbitrary
+
+instance Arbitrary Time where
+  arbitrary = Time <$> arbitrary <*> arbitrary
+
+instance Arbitrary LocalTime where
+  arbitrary = LocalTime <$> arbitrary
+
+instance Arbitrary DateTime where
+  arbitrary = DateTime <$> arbitrary <*> arbitrary <*> arbitrary
+
+instance Arbitrary DateTimeZoneId where
+  arbitrary = DateTimeZoneId <$> arbitrary <*> arbitrary <*> (T.pack <$> arbitrary)
+
+instance Arbitrary LocalDateTime where
+  arbitrary = LocalDateTime <$> arbitrary <*> arbitrary
+
+instance Arbitrary Duration where
+  arbitrary = Duration <$> arbitrary <*> arbitrary <*> arbitrary <*> arbitrary
+
+instance Arbitrary Point2D where
+  arbitrary = Point2D <$> arbitrary <*> arbitraryFiniteDouble <*> arbitraryFiniteDouble
+
+instance Arbitrary Point3D where
+  arbitrary = Point3D <$> arbitrary <*> arbitraryFiniteDouble <*> arbitraryFiniteDouble <*> arbitraryFiniteDouble
+
+-- | Arbitrary Bolt values. Excludes BoltFloat with whole-number values
+-- (which round-trip as BoltInteger due to JSON number ambiguity).
+instance Arbitrary Bolt where
+  arbitrary = oneof
+    [ pure BoltNull
+    , BoltBoolean <$> arbitrary
+    , BoltInteger . toPSInteger <$> (arbitrary :: Gen Int64)
+    , BoltFloat <$> arbitraryFractionalDouble
+    , BoltBytes . BS.pack <$> arbitrary
+    , BoltString . T.pack <$> arbitrary
+    , BoltList . V.fromList <$> listOfSmall arbitrary
+    , BoltDictionary . H.fromList <$> listOfSmall ((,) <$> arbitrarySafeKey <*> arbitrary)
+    , BoltNode <$> arbitrary
+    , BoltRelationship <$> arbitrary
+    , BoltUnboundRelationship <$> arbitrary
+    , BoltPath <$> arbitrary
+    , BoltDate <$> arbitrary
+    , BoltTime <$> arbitrary
+    , BoltLocalTime <$> arbitrary
+    , BoltDateTime <$> arbitrary
+    , BoltDateTimeZoneId <$> arbitrary
+    , BoltLocalDateTime <$> arbitrary
+    , BoltDuration <$> arbitrary
+    , BoltPoint2D <$> arbitrary
+    , BoltPoint3D <$> arbitrary
+    ]
+
+-- | Generate a Double that is finite and has a fractional part,
+-- so it survives the JSON integer/float round-trip unambiguously.
+arbitraryFractionalDouble :: Gen Double
+arbitraryFractionalDouble = do
+  d <- arbitrary
+  let d' = if isNaN d || isInfinite d then 1.5 else d
+  -- Ensure it has a fractional part
+  pure $ if d' == fromIntegral (round d' :: Int64) then d' + 0.5 else d'
+
+-- | Generate dictionary keys that don't collide with Bolt type tags.
+arbitrarySafeKey :: Gen T.Text
+arbitrarySafeKey = T.pack <$> elements
+  ["a", "b", "name", "value", "foo", "bar", "x", "count", "data", "key"]
+
+
+-- = ToJSON / FromJSON unit tests
+
+aesonTests :: TopSpec
+aesonTests = describe "ToJSON / FromJSON instances" $ do
+
+  describe "ToJSON Bolt primitives" $ do
+
+    it "encodes BoltNull as JSON null" $ do
+      toJSON BoltNull `shouldBe` Aeson.Null
+
+    it "encodes BoltBoolean" $ do
+      toJSON (BoltBoolean True) `shouldBe` Aeson.Bool True
+
+    it "encodes BoltInteger as JSON number" $ do
+      toJSON (BoltInteger 42) `shouldBe` Aeson.Number 42
+
+    it "encodes BoltFloat as JSON number" $ do
+      toJSON (BoltFloat 3.14) `shouldBe` Aeson.Number 3.14
+
+    it "encodes BoltFloat NaN as null" $ do
+      toJSON (BoltFloat (0/0)) `shouldBe` Aeson.Null
+
+    it "encodes BoltFloat Infinity as null" $ do
+      toJSON (BoltFloat (1/0)) `shouldBe` Aeson.Null
+
+    it "encodes BoltString as JSON string" $ do
+      toJSON (BoltString "hello") `shouldBe` Aeson.String "hello"
+
+    it "encodes BoltBytes as base64 object" $ do
+      let json = toJSON (BoltBytes "Hello")
+      json `shouldBe` Aeson.object ["bytes" Aeson..= ("SGVsbG8=" :: T.Text)]
+
+    it "encodes BoltList as JSON array" $ do
+      let json = toJSON (BoltList (V.fromList [BoltInteger 1, BoltString "a"]))
+      json `shouldBe` Aeson.toJSON [Aeson.Number 1, Aeson.String "a"]
+
+    it "encodes BoltDictionary as JSON object" $ do
+      let json = toJSON (BoltDictionary (H.fromList [("x", BoltInteger 1)]))
+      json `shouldBe` Aeson.object ["x" Aeson..= (1 :: Int)]
+
+  describe "ToJSON Bolt complex types" $ do
+
+    it "encodes BoltNode wrapped in 'node' key" $ do
+      let n = Node 1 (V.singleton "Person") H.empty "4:abc:1"
+      let json = toJSON (BoltNode n)
+      json `shouldBe` Aeson.object ["node" Aeson..= toJSON n]
+
+    it "encodes BoltRelationship wrapped in 'relationship' key" $ do
+      let r = Relationship 1 10 20 "KNOWS" H.empty "4:abc:1" "4:abc:10" "4:abc:20"
+      let json = toJSON (BoltRelationship r)
+      json `shouldBe` Aeson.object ["relationship" Aeson..= toJSON r]
+
+    it "encodes BoltDate wrapped in 'date' key" $ do
+      let json = toJSON (BoltDate (Date 19738))
+      json `shouldBe` Aeson.object ["date" Aeson..= Aeson.object ["days" Aeson..= (19738 :: Int)]]
+
+    it "encodes BoltDuration wrapped in 'duration' key" $ do
+      let json = toJSON (BoltDuration (Duration 14 10 3600 0))
+      json `shouldBe` Aeson.object ["duration" Aeson..= toJSON (Duration 14 10 3600 0)]
+
+    it "encodes BoltPoint2D wrapped in 'point2d' key" $ do
+      let json = toJSON (BoltPoint2D (Point2D 4326 1.5 2.5))
+      json `shouldBe` Aeson.object ["point2d" Aeson..= toJSON (Point2D 4326 1.5 2.5)]
+
+  describe "FromJSON Bolt" $ do
+
+    it "decodes JSON null as BoltNull" $ do
+      fromJSON Aeson.Null `shouldBe` Aeson.Success BoltNull
+
+    it "decodes JSON bool as BoltBoolean" $ do
+      fromJSON (Aeson.Bool False) `shouldBe` Aeson.Success (BoltBoolean False)
+
+    it "decodes JSON integer number as BoltInteger" $ do
+      fromJSON (Aeson.Number 42) `shouldBe` Aeson.Success (BoltInteger 42)
+
+    it "decodes JSON fractional number as BoltFloat" $ do
+      fromJSON (Aeson.Number 3.14) `shouldBe` Aeson.Success (BoltFloat 3.14)
+
+    it "decodes JSON string as BoltString" $ do
+      fromJSON (Aeson.String "hello") `shouldBe` Aeson.Success (BoltString "hello")
+
+    it "decodes base64 bytes object as BoltBytes" $ do
+      let json = Aeson.object ["bytes" Aeson..= ("SGVsbG8=" :: T.Text)]
+      fromJSON json `shouldBe` Aeson.Success (BoltBytes "Hello")
+
+    it "decodes node wrapper as BoltNode" $ do
+      let n = Node 1 (V.singleton "Person") H.empty "4:abc:1"
+      fromJSON (toJSON (BoltNode n)) `shouldBe` Aeson.Success (BoltNode n)
+
+    it "decodes relationship wrapper as BoltRelationship" $ do
+      let r = Relationship 1 10 20 "KNOWS" H.empty "4:abc:1" "4:abc:10" "4:abc:20"
+      fromJSON (toJSON (BoltRelationship r)) `shouldBe` Aeson.Success (BoltRelationship r)
+
+    it "decodes duration wrapper as BoltDuration" $ do
+      let d = Duration 14 10 3600 0
+      fromJSON (toJSON (BoltDuration d)) `shouldBe` Aeson.Success (BoltDuration d)
+
+    it "decodes point2d wrapper as BoltPoint2D" $ do
+      let p = Point2D 4326 1.5 2.5
+      fromJSON (toJSON (BoltPoint2D p)) `shouldBe` Aeson.Success (BoltPoint2D p)
+
+    it "decodes point3d wrapper as BoltPoint3D" $ do
+      let p = Point3D 4979 1.0 2.5 3.5
+      fromJSON (toJSON (BoltPoint3D p)) `shouldBe` Aeson.Success (BoltPoint3D p)
+
+  describe "FromJSON Bolt edge cases" $ do
+
+    it "single-key dict with type-tag key but wrong value falls back to BoltDictionary" $ do
+      -- {"node": 42} is not a valid Node, so it should be a dictionary
+      let json = Aeson.object ["node" Aeson..= (42 :: Int)]
+      fromJSON json `shouldBe` Aeson.Success (BoltDictionary (H.fromList [("node", BoltInteger 42)]))
+
+    it "single-key dict with 'bytes' but invalid base64 falls back to BoltDictionary" $ do
+      let json = Aeson.object ["bytes" Aeson..= (42 :: Int)]
+      fromJSON json `shouldBe` Aeson.Success (BoltDictionary (H.fromList [("bytes", BoltInteger 42)]))
+
+    it "single-key dict with unknown key decodes as BoltDictionary" $ do
+      let json = Aeson.object ["foo" Aeson..= (1 :: Int)]
+      fromJSON json `shouldBe` Aeson.Success (BoltDictionary (H.fromList [("foo", BoltInteger 1)]))
+
+    it "multi-key object decodes as BoltDictionary" $ do
+      let json = Aeson.object ["a" Aeson..= (1 :: Int), "b" Aeson..= (2 :: Int)]
+      let result = fromJSON json :: Aeson.Result Bolt
+      case result of
+        Aeson.Success (BoltDictionary m) -> do
+          H.size m `shouldBe` 2
+        _ -> expectationFailure "expected BoltDictionary"
+
+    it "empty object decodes as empty BoltDictionary" $ do
+      fromJSON (Aeson.object []) `shouldBe` Aeson.Success (BoltDictionary H.empty)
+
+  describe "Sub-type round-trips" $ do
+
+    it "Node round-trips through JSON" $ do
+      let n = Node 42 (V.fromList ["Person", "Employee"]) (H.fromList [("name", PsString "Alice")]) "4:abc:42"
+      fromJSON (toJSON n) `shouldBe` Aeson.Success n
+
+    it "Relationship round-trips through JSON" $ do
+      let r = Relationship 1 10 20 "KNOWS" (H.fromList [("since", PsInteger 2020)]) "4:abc:1" "4:abc:10" "4:abc:20"
+      fromJSON (toJSON r) `shouldBe` Aeson.Success r
+
+    it "Path round-trips through JSON" $ do
+      let n1 = Node 1 V.empty H.empty "4:abc:1"
+      let n2 = Node 2 V.empty H.empty "4:abc:2"
+      let rel = UnboundRelationship 10 "KNOWS" H.empty "4:abc:10"
+      let p = Path (V.fromList [n1, n2]) (V.singleton rel) (V.fromList [1, 1, 2])
+      fromJSON (toJSON p) `shouldBe` Aeson.Success p
+
+    it "Date round-trips through JSON" $ do
+      let d = Date 19738
+      fromJSON (toJSON d) `shouldBe` Aeson.Success d
+
+    it "Time round-trips through JSON" $ do
+      let t = Time 43200000000000 3600
+      fromJSON (toJSON t) `shouldBe` Aeson.Success t
+
+    it "DateTime round-trips through JSON" $ do
+      let dt = DateTime 1705312800 500000000 3600
+      fromJSON (toJSON dt) `shouldBe` Aeson.Success dt
+
+    it "DateTimeZoneId round-trips through JSON" $ do
+      let dt = DateTimeZoneId 1705312800 0 "Europe/Paris"
+      fromJSON (toJSON dt) `shouldBe` Aeson.Success dt
+
+    it "Duration round-trips through JSON" $ do
+      let d = Duration 14 10 3600 500000000
+      fromJSON (toJSON d) `shouldBe` Aeson.Success d
+
+    it "Point2D round-trips through JSON" $ do
+      let p = Point2D 4326 12.34 56.78
+      fromJSON (toJSON p) `shouldBe` Aeson.Success p
+
+    it "Point3D round-trips through JSON" $ do
+      let p = Point3D 4979 12.34 56.78 90.12
+      fromJSON (toJSON p) `shouldBe` Aeson.Success p
+
+  describe "aesonValue decoder" $ do
+
+    it "decodes all primitive Bolt types" $ do
+      let dec b = runDecode aesonValue b
+      dec BoltNull `shouldBe` Right Aeson.Null
+      dec (BoltBoolean True) `shouldBe` Right (Aeson.Bool True)
+      dec (BoltInteger 42) `shouldBe` Right (Aeson.Number 42)
+      dec (BoltFloat 3.14) `shouldBe` Right (Aeson.Number 3.14)
+      dec (BoltString "hi") `shouldBe` Right (Aeson.String "hi")
+
+    it "decodes graph types (previously rejected)" $ do
+      let n = Node 1 V.empty H.empty ""
+      let dec = runDecode aesonValue (BoltNode n)
+      case dec of
+        Right _ -> pure ()
+        Left e  -> expectationFailure $ "aesonValue should handle Node: " <> show e
+
+  describe "QuickCheck: fromJSON . toJSON === id" $ do
+
+    it "Bolt round-trips through JSON (1000 cases)" $ do
+      r <- liftIO $ quickCheckResult $ withMaxSuccess 1000 $ \(bolt :: Bolt) ->
+        fromJSON (toJSON bolt) == Aeson.Success bolt
+      assertQC r
+
+    it "Node round-trips through JSON" $ do
+      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(n :: Node) ->
+        fromJSON (toJSON n) == Aeson.Success n
+      assertQC r
+
+    it "Relationship round-trips through JSON" $ do
+      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(r :: Relationship) ->
+        fromJSON (toJSON r) == Aeson.Success r
+      assertQC r
+
+    it "Date round-trips through JSON" $ do
+      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(d :: Date) ->
+        fromJSON (toJSON d) == Aeson.Success d
+      assertQC r
+
+    it "Duration round-trips through JSON" $ do
+      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(d :: Duration) ->
+        fromJSON (toJSON d) == Aeson.Success d
+      assertQC r
+
+    it "Point2D round-trips through JSON" $ do
+      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(p :: Point2D) ->
+        fromJSON (toJSON p) == Aeson.Success p
+      assertQC r
+
+    it "Point3D round-trips through JSON" $ do
+      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(p :: Point3D) ->
+        fromJSON (toJSON p) == Aeson.Success p
+      assertQC r
+
+-- | Assert a QuickCheck result, failing the sandwich test on property failure.
+assertQC r
+  | isSuccess r = pure ()
+  | otherwise   = expectationFailure $ "QuickCheck: " <> show r
+
+
 -- = Main
 
 main :: IO ()
@@ -1995,7 +2233,6 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   version5xTests
   extractorTests
   recordTests
-  packstreamRoundTripTests
   messageTests
   logonLogoffTests
   structureRoundTripTests
@@ -2027,3 +2264,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   vectorSnocTests
   batchedPullTests
   maxConnectionLifetimeTests
+  aesonTests

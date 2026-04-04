@@ -48,20 +48,18 @@ import           Control.Exception       (Exception)
 import           TextShow                (TextShow(..), fromText)
 import           Data.Int                (Int64)
 import qualified Data.Aeson              as Aeson
-import qualified Data.Aeson.Key          as Key
-import qualified Data.Aeson.KeyMap       as Aeson
 import qualified Data.ByteString         as BS
 import qualified Data.HashMap.Lazy       as H
 import qualified Data.Text               as T
 import qualified Data.UUID.Types         as UUID
 import qualified Data.Vector             as V
-import           Data.Scientific         (fromFloatDigits)
+import           Data.Aeson               (ToJSON(..))
 import           Data.Time.Calendar.OrdinalDate (Day)
 import           Data.Time.Clock         (UTCTime)
 import           Data.Time.Clock.POSIX   (posixSecondsToUTCTime)
 import           Data.Time.Format.ISO8601 (iso8601ParseM)
 import           Data.Time.LocalTime     (TimeOfDay)
-import           GHC.Float               (int2Double)
+
 
 import           Data.PackStream.Integer (PSInteger, fromPSInteger)
 import           Data.PackStream.Ps      (Ps(..), PackStream(..))
@@ -239,22 +237,11 @@ timeOfDay = Decode $ \b -> case b of
 -- * Aeson decoder
 
 -- | Decode any Bolt value to an 'Aeson.Value'.
+--
+-- Uses the 'ToJSON' instance on 'Bolt', which handles all constructors
+-- including graph types, temporal types, and spatial types.
 aesonValue :: Decode Aeson.Value
-aesonValue = Decode boltToAeson
-  where
-    boltToAeson :: Bolt -> Either DecodeError Aeson.Value
-    boltToAeson BoltNull = Right Aeson.Null
-    boltToAeson (BoltBoolean b) = Right $ Aeson.Bool b
-    boltToAeson (BoltInteger n) = case fromPSInteger n :: Maybe Int of
-      Just i  -> Right $ Aeson.Number $ fromFloatDigits $ int2Double i
-      Nothing -> Left $ TypeMismatch "Aeson.Value" "Integer (out of range)"
-    boltToAeson (BoltFloat d) = Right $ Aeson.Number $ fromFloatDigits d
-    boltToAeson (BoltString t) = Right $ Aeson.String t
-    boltToAeson (BoltList v) = Aeson.Array <$> traverse boltToAeson v
-    boltToAeson (BoltDictionary m) = do
-      pairs <- traverse boltToAeson m
-      Right $ Aeson.Object $ Aeson.fromList $ map (\(k, v) -> (Key.fromText k, v)) $ H.toList pairs
-    boltToAeson other = Left $ TypeMismatch "Aeson.Value" (boltTypeName other)
+aesonValue = Decode (Right . toJSON)
 
 
 -- * Node property decoders

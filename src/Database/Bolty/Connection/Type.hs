@@ -19,6 +19,7 @@ module Database.Bolty.Connection.Type
 import           Data.Kind                       (Type)
 import           Control.Exception               (Exception, SomeException)
 import           Data.Default                    (Default(..))
+import           Data.Int                        (Int64)
 import           Data.IORef                      (IORef)
 import           Data.Text                       (Text)
 import           Data.Word                       (Word16, Word32, Word64)
@@ -93,6 +94,8 @@ data ValidatedConfig = ValidatedConfig
   , user_agent           :: UserAgent
   , queryLogger          :: Maybe (QueryLog -> QueryMeta -> IO ())
   , notificationHandler  :: Maybe (Notification -> IO ())
+  , fetchSize            :: Int64
+  -- ^ Maximum number of records per PULL batch. Default: 1000.
   }
 
 
@@ -137,6 +140,11 @@ data Connection = Connection
   -- ^ Optional callback fired after each query completes.
   , notificationHandler  :: Maybe (Notification -> IO ())
   -- ^ Optional callback fired for each server notification.
+  , fetchSize            :: Int64
+  -- ^ Maximum number of records per PULL batch.
+  , createdAt            :: Word64
+  -- ^ Monotonic nanosecond timestamp when this connection was created.
+  -- Used by the pool to enforce 'maxLifetime'.
   }
 
 

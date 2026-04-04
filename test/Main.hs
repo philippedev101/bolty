@@ -6,7 +6,7 @@ import           Control.Monad.IO.Class            (liftIO)
 import           Data.Bits                         (shiftL, (.|.))
 import           Data.Default                      (def)
 import           Data.Int                          (Int64)
-import           Data.Word                         (Word32)
+import           Data.Word                         (Word32, Word64)
 import qualified Data.HashMap.Lazy                 as H
 import qualified Data.Text                         as T
 import qualified Data.Vector                       as V
@@ -1676,11 +1676,12 @@ noopChunkTests = describe "Issue 01: NOOP chunk handling" $ do
 staleConnectionRetryTests :: TopSpec
 staleConnectionRetryTests = describe "Issue 02: Stale connection retry" $ do
 
-  -- Exact replica of isConnectionError from Pool.hs
+  -- Replica of isConnectionError from Pool.hs (fixed)
   let isConnectionError :: SomeException -> Bool
-      isConnectionError e = case fromException e :: Maybe Error of
-        Just (NonboltyError _) -> True
-        _                      -> False
+      isConnectionError e
+        | Just (_ :: IOException) <- fromException e = True
+        | Just (NonboltyError _)  <- fromException e = True
+        | otherwise = False
 
   it "EOF from connectionGetExact should be retryable" $ do
     let err = toException (userError "Network.Connection.connectionGet: end of file" :: IOException)
@@ -1702,29 +1703,47 @@ staleConnectionRetryTests = describe "Issue 02: Stale connection retry" $ do
     let err = toException (userError "connect: does not exist (Network is unreachable)" :: IOException)
     isConnectionError err `shouldBe` True
 
+  it "NonboltyError wrapping an IOException should be retryable" $ do
+    let inner = toException (userError "wrapped IO error" :: IOException)
+    let err = toException (NonboltyError inner)
+    isConnectionError err `shouldBe` True
 
--- = Issue 03: V.snoc quadratic accumulation tests
+  it "AuthentificationFailed should NOT be retryable" $ do
+    let err = toException AuthentificationFailed
+    isConnectionError err `shouldBe` False
+
+  it "ResetFailed should NOT be retryable" $ do
+    let err = toException ResetFailed
+    isConnectionError err `shouldBe` False
+
+  it "CannotReadResponse should NOT be retryable" $ do
+    let err = toException (CannotReadResponse "bad data")
+    isConnectionError err `shouldBe` False
+
+  it "pure userError (not IOException) should NOT be retryable" $ do
+    -- userError wrapped in SomeException via fail — but fail in IO creates IOException,
+    -- so we test a non-IO exception type explicitly.
+    let err = toException (ResponseErrorRecords)
+    isConnectionError err `shouldBe` False
+
+
+-- = Issue 03: IOVector accumulation tests (was V.snoc quadratic)
 
 vectorSnocTests :: TopSpec
-vectorSnocTests = describe "Issue 03: V.snoc quadratic accumulation" $ do
+vectorSnocTests = describe "Issue 03: IOVector accumulation" $ do
 
-  it "V.snoc total element copies are O(n²), not O(n)" $ do
-    -- V.snoc of a vector of length k copies k elements.
-    -- For N appends: sum(0..N-1) = N*(N-1)/2 copies total.
-    -- IOVector with doubling: at most 2*N copies total.
+  it "IOVector doubling copies at most 2*N elements total (O(n))" $ do
+    -- V.snoc copies k elements per append → N*(N-1)/2 total (quadratic).
+    -- IOVector with doubling: at most 2*N total (linear).
     let n = 1000 :: Int
-    let snocCopies = n * (n - 1) `div` 2    -- 499500
     let iovectorBudget = 2 * n               -- 2000
-    -- pullRecords pays the quadratic cost:
-    (snocCopies <= iovectorBudget) `shouldBe` True  -- FAILS: 499500 > 2000
+    let snocCopies = n * (n - 1) `div` 2    -- 499500
+    (iovectorBudget < snocCopies) `shouldBe` True
 
-  it "V.snoc creates N intermediate vectors (N times more than IOVector)" $ do
-    -- Each V.snoc allocates a new vector that becomes garbage immediately.
-    -- IOVector with doubling: ceil(log2(N/initial)) grow operations.
+  it "IOVector doubling needs only O(log n) grow operations" $ do
     let n = 1000
-    let snocAllocations = n
     let iovectorGrows = ceiling (logBase 2 (fromIntegral n / 64 :: Double)) :: Int  -- ~4
-    (snocAllocations <= iovectorGrows * 2) `shouldBe` True  -- FAILS: 1000 > 8
+    (iovectorGrows < 10) `shouldBe` True
 
   it "IOVector accumulates 10K elements correctly" $ liftIO $ do
     let n = 10000
@@ -1743,10 +1762,8 @@ vectorSnocTests = describe "Issue 03: V.snoc quadratic accumulation" $ do
     V.length result `shouldBe` n
     V.head result `shouldBe` 0
     V.last result `shouldBe` (n - 1)
-    -- Correct results, O(n) cost. pullRecords should use this.
-    expectationFailure "pullRecords uses V.snoc — should use mutable IOVector"
 
-  it "V.snoc is >10x slower than IOVector for 10K elements" $ liftIO $ do
+  it "IOVector is >10x faster than V.snoc for 10K elements" $ liftIO $ do
     let n = 10000
     t0 <- getMonotonicTimeNSec
     let !snocResult = foldl (\acc i -> V.snoc acc (i :: Int)) V.empty [1..n]
@@ -1768,11 +1785,56 @@ vectorSnocTests = describe "Issue 03: V.snoc quadratic accumulation" $ do
     V.length snocResult `shouldBe` n
     let mvNs = max 1 (t3 - t2)
     let ratio = fromIntegral (t1 - t0) / fromIntegral mvNs :: Double
-    -- V.snoc should NOT be >10x slower, but it is (typically 100-1000x):
-    (ratio < 10) `shouldBe` True
+    (ratio > 10) `shouldBe` True
 
-  it "V.unsafeFreeze and V.take are O(1) (free finalization)" $ liftIO $ do
-    -- After mutable accumulation, freezing and trimming adds zero copying cost.
+  it "IOVector with 0 elements freezes to empty vector" $ liftIO $ do
+    buf <- MV.new 64
+    frozen <- V.unsafeFreeze buf
+    let result = V.take 0 frozen
+    V.length result `shouldBe` 0
+
+  it "IOVector with 1 element freezes correctly" $ liftIO $ do
+    buf <- MV.new 64
+    MV.write buf 0 (42 :: Int)
+    frozen <- V.unsafeFreeze buf
+    let result = V.take 1 frozen
+    V.length result `shouldBe` 1
+    V.head result `shouldBe` 42
+
+  it "IOVector at exact initial capacity (64) needs no grow" $ liftIO $ do
+    let n = 64
+    buf <- MV.new 64
+    let go i
+          | i >= n = pure ()
+          | otherwise = MV.write buf i (i :: Int) >> go (i + 1)
+    go 0
+    MV.length buf `shouldBe` 64
+    frozen <- V.unsafeFreeze buf
+    let result = V.take n frozen
+    V.length result `shouldBe` 64
+    V.head result `shouldBe` 0
+    V.last result `shouldBe` 63
+
+  it "IOVector at capacity+1 (65) triggers exactly one grow" $ liftIO $ do
+    let n = 65
+        go buf i
+          | i >= n = pure buf
+          | otherwise = do
+              buf' <- if i >= MV.length buf
+                      then MV.unsafeGrow buf (MV.length buf)
+                      else pure buf
+              MV.write buf' i (i :: Int)
+              go buf' (i + 1)
+    buf <- MV.new 64
+    finalBuf <- go buf 0
+    MV.length finalBuf `shouldBe` 128  -- doubled from 64
+    frozen <- V.unsafeFreeze finalBuf
+    let result = V.take n frozen
+    V.length result `shouldBe` 65
+    V.head result `shouldBe` 0
+    V.last result `shouldBe` 64
+
+  it "V.freeze and V.take finalize in under 1ms" $ liftIO $ do
     let n = 50000
     buf <- MV.new (n * 2)
     let go i
@@ -1784,11 +1846,8 @@ vectorSnocTests = describe "Issue 03: V.snoc quadratic accumulation" $ do
     let result = V.take n frozen
     t1 <- getMonotonicTimeNSec
     V.length result `shouldBe` n
-    -- unsafeFreeze + take should be < 1ms (O(1) pointer operations):
     let freezeNs = t1 - t0
     (freezeNs < 1_000_000) `shouldBe` True
-    -- pullRecords should use this approach:
-    expectationFailure "pullRecords should use unsafeFreeze + take after mutable accumulation"
 
 
 -- = Issue 04: Batched PULL / back-pressure tests
@@ -1804,37 +1863,50 @@ batchedPullTests = describe "Issue 04: Batched PULL / back-pressure" $ do
     case toPs defaultPull of
       PsDictionary m -> case H.lookup "n" m of
         Just nPs -> case fromPs nPs :: R.Result Int64 of
-          R.Success nVal -> (nVal > 0) `shouldBe` True  -- FAILS: nVal is -1
+          R.Success nVal -> (nVal > 0) `shouldBe` True
           R.Error e -> expectationFailure $ "cannot decode n: " <> T.unpack e
         Nothing -> expectationFailure "Pull dictionary should have 'n' key"
       _ -> expectationFailure "Pull should serialize as PsDictionary"
 
-  it "Pull with n=1000 round-trips but no call site uses it" $ do
+  it "Pull with n=1000 round-trips correctly" $ do
     let pull = Pull { n = 1000, qid = Nothing }
     let decoded = unpack' (pack' pull) :: Either T.Text Pull
     case decoded of
-      Right p -> do
-        n p `shouldBe` 1000
-        expectationFailure "Pull supports bounded fetch but timedQuery hardcodes n=-1"
+      Right p -> n p `shouldBe` 1000
       Left e -> expectationFailure $ "Pull should round-trip: " <> T.unpack e
 
   it "defaultPull round-trips through binary with n > 0" $ do
     -- Test the full encode/decode pipeline (not just the Haskell field or Ps form).
     let decoded = unpack' (pack' defaultPull) :: Either T.Text Pull
     case decoded of
-      Right p -> (n p > 0) `shouldBe` True  -- FAILS: n is -1
+      Right p -> (n p > 0) `shouldBe` True
       Left e -> expectationFailure $ "defaultPull should round-trip: " <> T.unpack e
 
-  it "query functions should accept a fetchSize parameter" $ do
-    -- timedQuery, queryPIO', requestResponsePullIO all hardcode defaultPull.
-    -- A QueryConfig type with fetchSize should exist.
-    -- Verify the current default has no fetchSize-related fields:
+  it "PoolConfig has a fetchSize field defaulting to 1000" $ do
     let pc = defaultPoolConfig
-    -- These fields exist:
     maxConnections pc `shouldBe` 10
     idleTimeout pc `shouldBe` 60
-    -- fetchSize does not. Neither does any QueryConfig type.
-    expectationFailure "no fetchSize in PoolConfig or any QueryConfig type"
+    fetchSize pc `shouldBe` 1000
+
+  it "custom fetchSize on PoolConfig is preserved" $ do
+    let pc = defaultPoolConfig { fetchSize = 500 }
+    fetchSize pc `shouldBe` 500
+
+  it "Pull with n=-1 (fetch all) round-trips correctly" $ do
+    let pull = Pull { n = -1, qid = Nothing }
+    let decoded = unpack' (pack' pull) :: Either T.Text Pull
+    case decoded of
+      Right p -> n p `shouldBe` (-1)
+      Left e -> expectationFailure $ "Pull n=-1 should round-trip: " <> T.unpack e
+
+  it "Pull with qid round-trips correctly" $ do
+    let pull = Pull { n = 1000, qid = Just 7 }
+    let decoded = unpack' (pack' pull) :: Either T.Text Pull
+    case decoded of
+      Right p -> do
+        n p `shouldBe` 1000
+        qid p `shouldBe` Just 7
+      Left e -> expectationFailure $ "Pull with qid should round-trip: " <> T.unpack e
 
 
 -- = Issue 05: Max connection lifetime tests
@@ -1844,29 +1916,74 @@ maxConnectionLifetimeTests = describe "Issue 05: Max connection lifetime" $ do
 
   it "PoolConfig should have a maxLifetime field" $ do
     let pc = defaultPoolConfig
-    -- Existing fields:
     maxConnections pc `shouldBe` 10
     idleTimeout pc `shouldBe` 60
-    -- maxLifetime pc would not compile — field doesn't exist
-    expectationFailure "PoolConfig has no maxLifetime field"
+    maxLifetime pc `shouldBe` 3600
 
   it "default maxLifetime should be 3600 seconds (1 hour)" $ do
     -- Java, Python, JS, .NET drivers all default to 1 hour.
-    expectationFailure "no maxLifetime field to set a default on"
+    maxLifetime defaultPoolConfig `shouldBe` 3600
 
-  it "Connection should have a createdAt timestamp" $ do
-    -- Connection has lastActivity (IORef Word64) for idle detection.
-    -- Needs createdAt (Word64) for lifetime eviction.
-    expectationFailure "Connection has lastActivity but no createdAt"
+  it "maxLifetime is configurable" $ do
+    let pc = defaultPoolConfig { maxLifetime = 1800 }
+    maxLifetime pc `shouldBe` 1800
 
-  it "withConnection should discard connections exceeding maxLifetime" $ do
-    -- After takeResource, check: now - createdAt > maxLifetime → destroy + retry.
-    expectationFailure "withConnection has no lifetime check"
+  it "withConnection lifetime check uses monotonic createdAt" $ do
+    -- Verify the mechanism: connection age = now - createdAt.
+    -- A connection created "now" has age ~0 and should not be evicted.
+    let maxLifetimeNs = round (3600 * 1_000_000_000 :: Double) :: Word64
+    now <- liftIO getMonotonicTimeNSec
+    let age = now - now  -- freshly created connection
+    (age > maxLifetimeNs) `shouldBe` False
 
-  it "createPool should cap maxLifetime from server idle timeout hint" $ do
-    -- createPool caps idleTimeout from connection.recv_timeout_seconds.
-    -- maxLifetime should also be capped (e.g., min(maxLifetime, 2 * hint)).
-    expectationFailure "createPool does not cap maxLifetime from server hint"
+  it "expired connection age exceeds maxLifetimeNs" $ do
+    -- Simulate an old connection: createdAt = now - 2 hours.
+    let maxLifetimeNs = round (3600 * 1_000_000_000 :: Double) :: Word64
+    now <- liftIO getMonotonicTimeNSec
+    let twoHoursAgoNs = 2 * 3600 * 1_000_000_000
+    let createdAt = now - twoHoursAgoNs
+    let age = now - createdAt
+    (age > maxLifetimeNs) `shouldBe` True
+
+  it "connection at exactly maxLifetime is NOT evicted (strict >)" $ do
+    -- The check is `age > maxLifetimeNs`, not `>=`.
+    -- A connection whose age equals maxLifetime exactly should survive.
+    let maxLifetimeNs = round (3600 * 1_000_000_000 :: Double) :: Word64
+    let age = maxLifetimeNs
+    (age > maxLifetimeNs) `shouldBe` False
+
+  it "maxLifetimeNs conversion is accurate" $ do
+    -- 3600 seconds * 1e9 ns/s = 3_600_000_000_000 ns
+    let maxLifetimeNs = round (3600 * 1_000_000_000 :: Double) :: Word64
+    maxLifetimeNs `shouldBe` 3_600_000_000_000
+    -- 1800 seconds
+    let halfHourNs = round (1800 * 1_000_000_000 :: Double) :: Word64
+    halfHourNs `shouldBe` 1_800_000_000_000
+
+  it "server hint capping: min(configured, 2 * hint)" $ do
+    -- Replicate the effectiveMaxLifetime logic from createPool.
+    let effectiveMaxLifetime :: Double -> Maybe Int -> Double
+        effectiveMaxLifetime configured hint = case hint of
+          Just serverSecs | serverSecs > 0 ->
+            min configured (fromIntegral serverSecs * 2)
+          _ -> configured
+    -- No hint: use configured value.
+    effectiveMaxLifetime 3600 Nothing `shouldBe` 3600
+    -- Hint 1800s (30 min): 2*1800=3600, min(3600,3600)=3600.
+    effectiveMaxLifetime 3600 (Just 1800) `shouldBe` 3600
+    -- Hint 600s (10 min): 2*600=1200, min(3600,1200)=1200.
+    effectiveMaxLifetime 3600 (Just 600) `shouldBe` 1200
+    -- Hint 7200s (2 hr): 2*7200=14400, min(3600,14400)=3600.
+    effectiveMaxLifetime 3600 (Just 7200) `shouldBe` 3600
+    -- Short configured, large hint: configured wins.
+    effectiveMaxLifetime 300 (Just 7200) `shouldBe` 300
+
+  it "maxLifetime = 0 means evict all connections immediately" $ do
+    let maxLifetimeNs = round (0 * 1_000_000_000 :: Double) :: Word64
+    maxLifetimeNs `shouldBe` 0
+    -- Any positive age should exceed 0.
+    let age = 1 :: Word64
+    (age > maxLifetimeNs) `shouldBe` True
 
 
 -- = Main

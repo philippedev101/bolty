@@ -23,6 +23,7 @@ module Database.Bolty.Connection.Pipe
   , connectionServerIdleTimeout
   , touchConnection
   , connectionLastActivity
+  , connectionCreatedAt
   -- * Transaction primitives (plain IO)
   , beginTx
   , commitTx
@@ -91,7 +92,9 @@ connect ValidatedConfig{..} = do
                     , server_agent = agent, connection_id = conn_id, lastActivity = actRef
                     , telemetry_enabled = telem, serverIdleTimeout = idleTimeout
                     , queryLogger = queryLogger
-                    , notificationHandler = notificationHandler }
+                    , notificationHandler = notificationHandler
+                    , fetchSize = fetchSize
+                    , createdAt = now }
 
 
 -- | Send GOODBYE (if supported) and close the connection.
@@ -357,6 +360,10 @@ touchConnection Connection{lastActivity} = liftIO $ do
 -- | Get the monotonic timestamp (in nanoseconds) of the last connection activity.
 connectionLastActivity :: MonadIO m => Connection -> m Word64
 connectionLastActivity Connection{lastActivity} = liftIO $ readIORef lastActivity
+
+-- | Get the monotonic timestamp (in nanoseconds) when this connection was created.
+connectionCreatedAt :: Connection -> Word64
+connectionCreatedAt Connection{createdAt} = createdAt
 
 
 -- ---------------------------------------------------------------------------

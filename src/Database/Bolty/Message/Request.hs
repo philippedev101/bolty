@@ -278,9 +278,11 @@ fromPsToRoute fields
       extra     <- fromPs (fields V.! 2)
       Success $ RRoute Route{routing, bookmarks, extra}
 
--- | Default 'Pull' requesting all records (@n = -1@) with no explicit query ID.
+-- | Default 'Pull' requesting up to 1000 records per batch, with no explicit query ID.
+-- Matches the default fetch size used by the official Neo4j drivers (Java, Python, JS, .NET).
+-- Use @n = -1@ to request all records in a single batch (no back-pressure).
 defaultPull :: Pull
-defaultPull = Pull{n = -1, qid = Nothing}
+defaultPull = Pull{n = 1000, qid = Nothing}
 
 -- | PULL message payload with record count and optional query ID.
 type Pull :: Type

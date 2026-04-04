@@ -17,7 +17,8 @@ module Database.Bolty.Pool
   , poolCounters
   ) where
 
-import           Control.Exception                (SomeException, mask, try, fromException, throwIO)
+import           Control.Exception                (IOException, SomeException, mask, try, fromException, throwIO)
+import           Data.Int                         (Int64)
 import           Data.IORef                       (IORef, newIORef, readIORef, atomicModifyIORef')
 import           Data.Pool                        (Pool)
 import qualified Data.Pool                        as Pool
@@ -26,10 +27,10 @@ import           GHC.Clock                        (getMonotonicTimeNSec)
 import           GHC.Stack                        (HasCallStack)
 
 import           Data.Kind                        (Type)
-import           Database.Bolty.Connection.Type   (Connection, ValidatedConfig, Error(..))
+import           Database.Bolty.Connection.Type   (Connection, ValidatedConfig(..), Error(..))
 import qualified Database.Bolty.Connection.Pipe   as P
 import           Database.Bolty.Connection.Pipe   (touchConnection, connectionLastActivity,
-                                                   connectionServerIdleTimeout)
+                                                   connectionServerIdleTimeout, connectionCreatedAt)
 
 
 -- | Configuration for retry logic on transient failures.
@@ -79,9 +80,17 @@ data PoolConfig = PoolConfig
   -- ^ Retry configuration for transient failures. Default: 'defaultRetryConfig'.
   , validationStrategy :: ValidationStrategy
   -- ^ How to validate connections on checkout. Default: 'AlwaysPing'.
+  , fetchSize          :: Int64
+  -- ^ Maximum number of records per PULL batch. Default: 1000.
+  -- Official Neo4j drivers (Java, Python, JS, .NET) default to 1000.
+  -- Use @-1@ to request all records in a single batch (no back-pressure).
+  , maxLifetime        :: Double
+  -- ^ Maximum lifetime of a connection in seconds. Default: 3600 (1 hour).
+  -- Connections older than this are discarded on checkout and replaced with fresh ones.
+  -- Official Neo4j drivers default to 1 hour.
   }
 
--- | Default pool configuration: 10 max connections, 60 second idle timeout, 1 ping retry.
+-- | Default pool configuration: 10 max connections, 60 second idle timeout, 1 ping retry, 1000 fetch size, 1 hour max lifetime.
 defaultPoolConfig :: PoolConfig
 defaultPoolConfig = PoolConfig
   { maxConnections     = 10
@@ -89,18 +98,21 @@ defaultPoolConfig = PoolConfig
   , maxPingRetries     = 1
   , retryConfig        = defaultRetryConfig
   , validationStrategy = PingIfIdle 30
+  , fetchSize          = 1000
+  , maxLifetime        = 3600
   }
 
 
 -- | A pool of Neo4j connections with health-check and retry configuration.
 type BoltPool :: Type
 data BoltPool = BoltPool
-  { bpPool        :: !(Pool Connection)
-  , bpMaxRetries  :: !Int
-  , bpRetryConfig :: !RetryConfig
-  , bpValidation  :: !ValidationStrategy
-  , bpActiveConns :: !(IORef Int)
-  , bpTotalAcqs   :: !(IORef Int)
+  { bpPool           :: !(Pool Connection)
+  , bpMaxRetries     :: !Int
+  , bpRetryConfig    :: !RetryConfig
+  , bpValidation     :: !ValidationStrategy
+  , bpMaxLifetimeNs  :: !Word64
+  , bpActiveConns    :: !(IORef Int)
+  , bpTotalAcqs      :: !(IORef Int)
   , bpTotalWaitNs :: !(IORef Word64)
   }
 
@@ -122,13 +134,23 @@ data PoolCounters = PoolCounters
 -- idle timeout is capped to @min(configured, hint - 5)@ so connections
 -- are recycled before the server closes them.
 createPool :: HasCallStack => ValidatedConfig -> PoolConfig -> IO BoltPool
-createPool cfg PoolConfig{..} = do
+createPool cfg0 pc = do
+  let PoolConfig{maxConnections, idleTimeout, maxPingRetries, retryConfig, validationStrategy, fetchSize = fs, maxLifetime} = pc
+  let cfg = cfg0 { Database.Bolty.Connection.Type.fetchSize = fs }
   -- Probe a connection to discover the server's idle timeout hint.
   probe <- P.connect cfg
-  let effectiveIdle = case connectionServerIdleTimeout probe of
+  let serverHint = connectionServerIdleTimeout probe
+  let effectiveIdle = case serverHint of
         Just serverSecs | serverSecs > 5 ->
           min idleTimeout (fromIntegral (serverSecs - 5))
         _ -> idleTimeout
+  -- Cap maxLifetime from server hint: use min(configured, 2 * hint) so
+  -- connections are recycled before the server considers them stale.
+  let effectiveMaxLifetime = case serverHint of
+        Just serverSecs | serverSecs > 0 ->
+          min maxLifetime (fromIntegral serverSecs * 2)
+        _ -> maxLifetime
+  let maxLifetimeNs = round (effectiveMaxLifetime * 1_000_000_000) :: Word64
   P.close probe
   let poolCfg = Pool.setNumStripes (Just 1)
               $ Pool.defaultPoolConfig
@@ -142,6 +164,7 @@ createPool cfg PoolConfig{..} = do
   waitRef   <- newIORef 0
   pure BoltPool { bpPool = pool, bpMaxRetries = maxPingRetries
                 , bpRetryConfig = retryConfig, bpValidation = validationStrategy
+                , bpMaxLifetimeNs = maxLifetimeNs
                 , bpActiveConns = activeRef, bpTotalAcqs = acqRef, bpTotalWaitNs = waitRef }
 
 
@@ -155,7 +178,7 @@ destroyPool BoltPool{bpPool} = Pool.destroyAllResources bpPool
 -- On connection failure during the action, discards the dead connection and
 -- retries once with a fresh one.
 withConnection :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
-withConnection BoltPool{bpPool, bpMaxRetries, bpValidation, bpActiveConns, bpTotalAcqs, bpTotalWaitNs} action =
+withConnection BoltPool{bpPool, bpMaxRetries, bpValidation, bpMaxLifetimeNs, bpActiveConns, bpTotalAcqs, bpTotalWaitNs} action =
     go (bpMaxRetries + 1) True
   where
     go 0 _ = fail "withConnection: no healthy connection available"
@@ -167,30 +190,39 @@ withConnection BoltPool{bpPool, bpMaxRetries, bpValidation, bpActiveConns, bpTot
       atomicModifyIORef' bpTotalAcqs $ \x -> (x + 1, ())
       atomicModifyIORef' bpTotalWaitNs $ \x -> (x + (t1 - t0), ())
       let decActive = atomicModifyIORef' bpActiveConns $ \x -> (x - 1, ())
-      shouldPing <- needsPing bpValidation conn
-      healthy <- if shouldPing then P.ping conn else pure True
-      if healthy
+      -- Check max lifetime: discard connections that have been alive too long.
+      -- Does not consume a retry — the replacement from the pool will be fresh.
+      let age = t1 - connectionCreatedAt conn
+      if age > bpMaxLifetimeNs
         then do
-          result <- try $ restore (action conn)
-          case result of
-            Right x -> do
-              touchConnection conn
-              Pool.putResource localPool conn
-              decActive
-              pure x
-            Left (e :: SomeException)
-              | canRetryDead, isConnectionError e -> do
-                  Pool.destroyResource bpPool localPool conn
-                  decActive
-                  restore $ go n False   -- retry with fresh connection, no more retries
-              | otherwise -> do
-                  Pool.destroyResource bpPool localPool conn
-                  decActive
-                  restore $ throwIOSome e
-        else do
           Pool.destroyResource bpPool localPool conn
           decActive
-          restore $ go (n - 1) canRetryDead
+          restore $ go n canRetryDead
+        else do
+          shouldPing <- needsPing bpValidation conn
+          healthy <- if shouldPing then P.ping conn else pure True
+          if healthy
+            then do
+              result <- try $ restore (action conn)
+              case result of
+                Right x -> do
+                  touchConnection conn
+                  Pool.putResource localPool conn
+                  decActive
+                  pure x
+                Left (e :: SomeException)
+                  | canRetryDead, isConnectionError e -> do
+                      Pool.destroyResource bpPool localPool conn
+                      decActive
+                      restore $ go n False   -- retry with fresh connection, no more retries
+                  | otherwise -> do
+                      Pool.destroyResource bpPool localPool conn
+                      decActive
+                      restore $ throwIOSome e
+            else do
+              Pool.destroyResource bpPool localPool conn
+              decActive
+              restore $ go (n - 1) canRetryDead
 
     throwIOSome :: SomeException -> IO a
     throwIOSome = throwIO' where
@@ -198,9 +230,10 @@ withConnection BoltPool{bpPool, bpMaxRetries, bpValidation, bpActiveConns, bpTot
       throwIO' = Control.Exception.throwIO
 
     isConnectionError :: SomeException -> Bool
-    isConnectionError e = case fromException e :: Maybe Error of
-      Just (NonboltyError _) -> True
-      _                      -> False
+    isConnectionError e
+      | Just (_ :: IOException) <- fromException e = True
+      | Just (NonboltyError _)  <- fromException e = True
+      | otherwise = False
 
 
 -- | Check if a connection needs a ping based on the validation strategy.
@@ -233,7 +266,7 @@ data CheckedOutConnection = CheckedOutConnection
 -- Use 'acquireConnection' when you need the connection to outlive a callback
 -- (e.g. for streaming with @bracketIO@).
 acquireConnection :: BoltPool -> IO CheckedOutConnection
-acquireConnection bp@BoltPool{bpPool, bpMaxRetries, bpValidation, bpActiveConns, bpTotalAcqs, bpTotalWaitNs} =
+acquireConnection bp@BoltPool{bpPool, bpMaxRetries, bpValidation, bpMaxLifetimeNs, bpActiveConns, bpTotalAcqs, bpTotalWaitNs} =
     go (bpMaxRetries + 1)
   where
     go 0 = fail "acquireConnection: no healthy connection available"
@@ -244,15 +277,24 @@ acquireConnection bp@BoltPool{bpPool, bpMaxRetries, bpValidation, bpActiveConns,
       atomicModifyIORef' bpActiveConns $ \x -> (x + 1, ())
       atomicModifyIORef' bpTotalAcqs $ \x -> (x + 1, ())
       atomicModifyIORef' bpTotalWaitNs $ \x -> (x + (t1 - t0), ())
-      shouldPing <- needsPing bpValidation conn
-      healthy <- if shouldPing then P.ping conn else pure True
-      if healthy
-        then pure CheckedOutConnection
-              { cocConnection = conn, cocLocalPool = localPool, cocBoltPool = bp }
-        else do
+      -- Check max lifetime: discard connections that have been alive too long.
+      -- Does not consume a retry — the replacement from the pool will be fresh.
+      let age = t1 - connectionCreatedAt conn
+      if age > bpMaxLifetimeNs
+        then do
           Pool.destroyResource bpPool localPool conn
           atomicModifyIORef' bpActiveConns $ \x -> (x - 1, ())
-          go (n - 1)
+          go n
+        else do
+          shouldPing <- needsPing bpValidation conn
+          healthy <- if shouldPing then P.ping conn else pure True
+          if healthy
+            then pure CheckedOutConnection
+                  { cocConnection = conn, cocLocalPool = localPool, cocBoltPool = bp }
+            else do
+              Pool.destroyResource bpPool localPool conn
+              atomicModifyIORef' bpActiveConns $ \x -> (x - 1, ())
+              go (n - 1)
 
 
 -- | Release a connection back to the pool after successful use.

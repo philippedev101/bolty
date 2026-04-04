@@ -20,7 +20,7 @@ validateConfig Config{host, port, scheme, use_tls, versions, timeout, user_agent
   s <- validateScheme scheme
   validated_versions <- boltVersionsToSpec versions
   ua <- validateUserAgent user_agent
-  pure $ ValidatedConfig {host = h, port, scheme = s, use_tls, versions = validated_versions, timeout, user_agent = ua, routing, queryLogger, notificationHandler}
+  pure $ ValidatedConfig {host = h, port, scheme = s, use_tls, versions = validated_versions, timeout, user_agent = ua, routing, queryLogger, notificationHandler, fetchSize = 1000}
 
 validateScheme :: Scheme -> V.Validation [T.Text] Scheme
 validateScheme s@(Basic principal credentials) = do

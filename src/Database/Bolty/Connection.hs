@@ -19,6 +19,8 @@ import           Database.Bolty.Logging
 import           Database.Bolty.Record
 
 import           Control.Exception             (SomeException, throwIO, try)
+import           Data.IORef                    (IORef, newIORef, readIORef, writeIORef)
+import           Data.Kind                     (Type)
 import           Data.Text                     (Text)
 import           Data.Word                     (Word64)
 import           Debug.Trace                   (traceEventIO)
@@ -30,8 +32,43 @@ import           Database.Bolty.Message.Request
 import qualified Data.HashMap.Lazy as H
 import qualified Data.Text as T
 import qualified Data.Vector as V
+import qualified Data.Vector.Mutable as MV
 import           Data.PackStream.Ps (Ps, fromPs)
 import           Data.PackStream.Result (Result(..))
+
+
+-- ---------------------------------------------------------------------------
+-- Growable vector (O(n) amortized appends via mutable IOVector + doubling)
+-- ---------------------------------------------------------------------------
+
+type GrowVec :: Type -> Type
+type role GrowVec representational
+data GrowVec a = GrowVec
+  { gvBuf  :: !(IORef (MV.IOVector a))
+  , gvLen  :: !(IORef Int)
+  }
+
+newGrowVec :: IO (GrowVec a)
+newGrowVec = do
+  buf <- MV.new 64
+  GrowVec <$> newIORef buf <*> newIORef 0
+
+pushGrowVec :: GrowVec a -> a -> IO ()
+pushGrowVec GrowVec{gvBuf, gvLen} x = do
+  i <- readIORef gvLen
+  buf <- readIORef gvBuf
+  buf' <- if i >= MV.length buf
+          then MV.unsafeGrow buf (MV.length buf)
+          else pure buf
+  MV.write buf' i x
+  writeIORef gvBuf buf'
+  writeIORef gvLen (i + 1)
+
+freezeGrowVec :: GrowVec a -> IO (V.Vector a)
+freezeGrowVec GrowVec{gvBuf, gvLen} = do
+  n <- readIORef gvLen
+  buf <- readIORef gvBuf
+  V.unsafeFreeze (MV.take n buf)
 
 
 -- | Run a query, return only records.
@@ -87,10 +124,12 @@ requestResponseRunIO conn cypher params = do
 requestResponsePullIO :: HasCallStack => Connection -> IO SuccessPull
 requestResponsePullIO conn = do
   P.requireStateIO conn [Streaming, TXstreaming] "PULL"
-  P.flushIO conn $ RPull defaultPull
-  go V.empty
+  let pull = Pull { n = conn.fetchSize, qid = Nothing }
+  P.flushIO conn $ RPull pull
+  gv <- newGrowVec
+  go gv
   where
-    go records = do
+    go gv = do
       response <- P.fetchIO conn
       case response of
         RSuccess meta -> do
@@ -100,14 +139,16 @@ requestResponsePullIO conn = do
                              _            -> False
                            Nothing -> False
           if has_more then do
-            P.flushIO conn $ RPull defaultPull
-            go records
+            let pull = Pull { n = conn.fetchSize, qid = Nothing }
+            P.flushIO conn $ RPull pull
+            go gv
           else do
+            recs <- freezeGrowVec gv
             st <- P.getState conn
             P.setState conn $ case st of
               TXstreaming -> TXready
               _           -> Ready
-            case makeSuccessPull records meta of
+            case makeSuccessPull recs meta of
               Left err -> throwIO $ WrongMessageFormat err
               Right v  -> pure v
         RIgnored -> do
@@ -117,7 +158,9 @@ requestResponsePullIO conn = do
           P.setState conn Failed
           P.reset conn
           throwIO $ ResponseErrorFailure code message
-        RRecord record -> go $ V.snoc records record
+        RRecord record -> do
+          pushGrowVec gv record
+          go gv
 
 -- | Run a parameterized query, returning column names alongside records.
 queryPWithFieldsIO :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record)
@@ -161,8 +204,9 @@ timedQuery conn cypher params = do
         _       -> RRunAutoCommitTransaction $ mkRunAutoCommit cypher params
 
   -- Pipeline: send RUN + PULL before receiving either response
+  let pull = Pull { n = conn.fetchSize, qid = Nothing }
   P.flushIO conn runRequest
-  P.flushIO conn (RPull defaultPull)
+  P.flushIO conn (RPull pull)
 
   -- Receive RUN response
   runResult <- try @SomeException $ do
@@ -191,15 +235,16 @@ timedQuery conn cypher params = do
       throwIO err
     Right runResp -> do
       -- Receive PULL responses
-      pullResp <- pullRecords conn V.empty
+      gv <- newGrowVec
+      pullResp <- pullRecords conn gv
       t1 <- getMonotonicTimeNSec
       traceEventIO "STOP boltWireIO"
       pure (runResp, pullResp, t1 - t0)
 
 -- | Pull all records from an in-progress pipelined query.
 -- The initial PULL has already been sent; this receives responses and handles has_more pagination.
-pullRecords :: HasCallStack => Connection -> V.Vector Record -> IO SuccessPull
-pullRecords conn recs = do
+pullRecords :: HasCallStack => Connection -> GrowVec Record -> IO SuccessPull
+pullRecords conn gv = do
   response <- P.fetchIO conn
   case response of
     RSuccess meta -> do
@@ -209,9 +254,11 @@ pullRecords conn recs = do
                          _            -> False
                        Nothing -> False
       if has_more then do
-        P.flushIO conn $ RPull defaultPull
-        pullRecords conn recs
+        let pull = Pull { n = conn.fetchSize, qid = Nothing }
+        P.flushIO conn $ RPull pull
+        pullRecords conn gv
       else do
+        recs <- freezeGrowVec gv
         st <- P.getState conn
         P.setState conn $ case st of
           TXstreaming -> TXready
@@ -226,7 +273,9 @@ pullRecords conn recs = do
       P.setState conn Failed
       P.reset conn
       throwIO $ ResponseErrorFailure code message
-    RRecord record -> pullRecords conn $ V.snoc recs record
+    RRecord record -> do
+      pushGrowVec gv record
+      pullRecords conn gv
 
 -- | Fire the query logger callback if configured.
 fireLogger :: Connection -> T.Text -> H.HashMap T.Text Ps -> SuccessRun -> SuccessPull -> Word64 -> IO ()

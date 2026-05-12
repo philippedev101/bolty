@@ -252,6 +252,33 @@ coreTestSuite label mkConfig = do
         Nothing -> expectationFailure "Expected 'alice'"
       liftIO $ wp $ \p -> queryIO p "MATCH (n:TestTxParam) DELETE n" >> pure ()
 
+    it "withReadTransaction runs a read query" $ do
+      -- The un-gated read tx primitive: just opens BEGIN with mode='r',
+      -- runs the action, commits. No post-hoc stats inspection.
+      result <- liftIO $ wp $ \p ->
+        withReadTransaction p $ \conn ->
+          queryIO conn "RETURN 42 AS n"
+      case asInt (V.head $ V.head result) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+
+    it "withReadTransaction rejects writes upfront (AccessMode)" $ do
+      -- mode='r' makes the server reject any write attempt before it
+      -- runs. The exception type varies by Neo4j version; we just check
+      -- that an exception was thrown and no row landed.
+      r :: Either SomeException () <- liftIO $ try $
+        wp $ \p ->
+          withReadTransaction p $ \conn ->
+            queryIO conn "CREATE (:TestReadTxReject {tag: 'nope'})" >> pure ()
+      case r of
+        Left _  -> pure ()
+        Right _ -> expectationFailure "Expected an AccessMode error from server"
+      count <- liftIO $ wp $ \p ->
+        queryIO p "MATCH (n:TestReadTxReject) RETURN count(n) AS c"
+      case asInt (V.head $ V.head count) of
+        Just n  -> n `shouldBe` 0
+        Nothing -> expectationFailure "Expected 0"
+
 
   describe (label ++ " - Graph type queries") $ do
 
@@ -1373,6 +1400,173 @@ statsTestSuite = do
 
 
 -- ================================================================
+-- Admin / sandbox transaction integration tests (Database.Bolty.Admin)
+--
+-- The whole point of these wrappers is the tx-rollback behaviour, which
+-- only the bolt server can verify -- a unit test that mocks the
+-- connection can't observe whether the writes actually became durable.
+-- These cases set up a graph fixture, run the gated tx, then poll the
+-- database to assert state.
+-- ================================================================
+
+adminTestSuite :: TopSpec
+adminTestSuite = do
+  let wp :: (Connection -> IO a) -> IO a
+      wp = mkWithConn neo4j5Config
+      -- Unique label so this suite doesn't trip over other tests' fixtures.
+      lbl = "BoltyTxTest"
+      cleanup = liftIO $ wp $ \p ->
+        queryIO p ("MATCH (n:" <> lbl <> ") DETACH DELETE n") >> pure ()
+      countNodes = liftIO $ wp $ \p -> do
+        r <- queryIO p ("MATCH (n:" <> lbl <> ") RETURN count(n) AS c")
+        case asInt (V.head $ V.head r) of
+          Just n  -> pure n
+          Nothing -> error "expected an int"
+
+  describe "Database.Bolty.Admin (real Neo4j)" $ do
+
+    it "withReadOnlyTransaction returns ReadOK for read-only Cypher" $ do
+      cleanup
+      outcome <- liftIO $ wp $ \conn ->
+        withReadOnlyTransaction conn "RETURN 1 AS x" H.empty
+      case outcome of
+        Right (ReadOK _ _) -> pure ()
+        Right other        -> expectationFailure $
+          "expected ReadOK, got " <> T.unpack (describeReadOutcome other)
+        Left e             -> expectationFailure $ "tx error: " <> show e
+
+    -- A read tx that attempts a write must never commit. With mode='r',
+    -- Neo4j 5 rejects the write upfront with an AccessMode error
+    -- ('Left'). Older versions, or procedure-style writes that bypass
+    -- access-mode enforcement, would surface as 'ReadAbortedByWrite'.
+    -- Both outcomes are correct; only an accidental commit would be a bug.
+    it "CREATE inside read tx never commits" $ do
+      cleanup
+      before <- countNodes
+      before `shouldBe` 0
+      outcome <- liftIO $ wp $ \conn ->
+        withReadOnlyTransaction conn
+          ("CREATE (:" <> lbl <> " {tag: 'should-not-persist'}) RETURN 1") H.empty
+      assertReadDidNotCommit outcome
+      after <- countNodes
+      after `shouldBe` 0
+
+    it "DELETE inside read tx leaves the row intact" $ do
+      cleanup
+      liftIO $ wp $ \p -> queryIO p ("CREATE (:" <> lbl <> " {a: 1})") >> pure ()
+      before <- countNodes
+      before `shouldBe` 1
+      outcome <- liftIO $ wp $ \conn ->
+        withReadOnlyTransaction conn
+          ("MATCH (n:" <> lbl <> ") DELETE n RETURN count(n)") H.empty
+      assertReadDidNotCommit outcome
+      after <- countNodes
+      after `shouldBe` 1
+      cleanup
+
+    it "withConfirmedWriteTransaction commits when the count matches" $ do
+      cleanup
+      -- CREATE (:X {a:1}) reports affected = node + property + label = 3.
+      outcome <- liftIO $ wp $ \conn ->
+        withConfirmedWriteTransaction conn
+          ("CREATE (:" <> lbl <> " {a: 1})") H.empty 3
+      case outcome of
+        Right (WriteCommitted _ _) -> pure ()
+        Right other                -> expectationFailure $
+          "expected WriteCommitted, got " <> T.unpack (describeWriteOutcome other)
+        Left e                     -> expectationFailure $ show e
+      after <- countNodes
+      after `shouldBe` 1
+      cleanup
+
+    it "withConfirmedWriteTransaction rolls back on count mismatch" $ do
+      cleanup
+      outcome <- liftIO $ wp $ \conn ->
+        withConfirmedWriteTransaction conn
+          ("CREATE (:" <> lbl <> " {a: 99})") H.empty 99
+      case outcome of
+        Right (WriteAbortedMismatch ex actual _) -> do
+          ex `shouldBe` 99
+          actual `shouldBe` 3
+        Right other                              -> expectationFailure $
+          "expected WriteAbortedMismatch, got " <> T.unpack (describeWriteOutcome other)
+        Left e                                   -> expectationFailure $ show e
+      after <- countNodes
+      after `shouldBe` 0
+
+    it "pool variant returns a ReadOK for a simple read" $ do
+      cleanup
+      cfg <- liftIO $ mkGetConfig neo4j5Config
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      outcome <- liftIO $ withReadOnlyTransaction' pool "RETURN 1 AS x" H.empty
+      liftIO $ destroyPool pool
+      case outcome of
+        Right (ReadOK _ _) -> pure ()
+        Right other        -> expectationFailure $
+          "expected ReadOK, got " <> T.unpack (describeReadOutcome other)
+        Left e             -> expectationFailure $ show e
+
+    it "pool variant of confirmed write commits when count matches" $ do
+      cleanup
+      cfg <- liftIO $ mkGetConfig neo4j5Config
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      outcome <- liftIO $ withConfirmedWriteTransaction' pool
+        ("CREATE (:" <> lbl <> " {a: 1})") H.empty 3
+      liftIO $ destroyPool pool
+      case outcome of
+        Right (WriteCommitted _ _) -> pure ()
+        Right other                -> expectationFailure $
+          "expected WriteCommitted, got " <> T.unpack (describeWriteOutcome other)
+        Left e                     -> expectationFailure $ show e
+      after <- countNodes
+      after `shouldBe` 1
+      cleanup
+
+    it "pool variant captures pool acquire failures in Left" $ do
+      -- Build a pool pointing at a port nothing's listening on. The
+      -- subsequent withReadOnlyTransaction' must surface the connect error
+      -- as Left, not throw -- this is the contract added by the try-wrap.
+      let badConfig = pure def
+            { host = "127.0.0.1"
+            , port = 65500  -- unprivileged port; nothing listening here
+            , scheme = None
+            , use_tls = False
+            }
+      cfg <- liftIO $ mkGetConfig badConfig
+      pool <- liftIO $ createPool cfg defaultPoolConfig
+      outcome <- liftIO $ withReadOnlyTransaction' pool "RETURN 1" H.empty
+      liftIO $ destroyPool pool
+      case outcome of
+        Left _ -> pure ()  -- expected: pool/connect error captured
+        Right res -> expectationFailure $
+          "expected Left from broken pool, got " <> T.unpack (describeReadOutcome res)
+
+    it "confirm=0 commits a no-op MATCH that affects nothing" $ do
+      cleanup
+      -- Boundary case: a query that matches no rows reports affected=0.
+      -- confirm=0 must commit cleanly rather than rolling back as a mismatch.
+      outcome <- liftIO $ wp $ \conn ->
+        withConfirmedWriteTransaction conn
+          ("MATCH (n:" <> lbl <> "Nonexistent) DETACH DELETE n") H.empty 0
+      case outcome of
+        Right (WriteCommitted _ _) -> pure ()
+        Right other                -> expectationFailure $
+          "expected WriteCommitted, got " <> T.unpack (describeWriteOutcome other)
+        Left e                     -> expectationFailure $ show e
+
+
+-- | Either path that signals "this read tx didn't commit any writes":
+-- the post-hoc stats gate (ReadAbortedByWrite) or the server's upfront
+-- mode='r' enforcement (Left _).
+assertReadDidNotCommit :: Either SomeException ReadOutcome -> ExampleT context IO ()
+assertReadDidNotCommit outcome = case outcome of
+  Right (ReadAbortedByWrite _) -> pure ()
+  Left _                       -> pure ()
+  Right other                  -> expectationFailure $
+    "expected ReadAbortedByWrite or Left _, got " <> T.unpack (describeReadOutcome other)
+
+
+-- ================================================================
 -- Server hints integration tests
 -- ================================================================
 
@@ -1704,6 +1898,8 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   notificationTestSuite
   -- Query stats tests (Neo4j 5)
   statsTestSuite
+  -- Gated transactions (Neo4j 5; covers the rollback semantics)
+  adminTestSuite
   -- Server hints tests (Neo4j 5)
   serverHintTestSuite
   -- Decode tests (Neo4j 5)

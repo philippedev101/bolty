@@ -9,6 +9,7 @@ import           Data.Int                          (Int64)
 import           Data.Word                         (Word32, Word64)
 import qualified Data.HashMap.Lazy                 as H
 import qualified Data.Text                         as T
+import qualified Data.Text.Encoding                as TE
 import qualified Data.Vector                       as V
 import qualified Validation                        as Val
 
@@ -22,16 +23,21 @@ import           Database.Bolty.Record            (lookupField)
 import qualified Database.Bolty.ResultSet        as RS
 import           Database.Bolty.Logging           (QueryLog(..))
 import           Database.Bolty.Notification     (Notification(..), Severity(..), Position(..), parseNotifications)
-import           Database.Bolty.Plan            (PlanNode(..), ProfileNode(..), parsePlan, parseProfile)
-import           Database.Bolty.Stats           (QueryStats(..), parseStats)
+import           Database.Bolty.Plan            (PlanNode(..), ProfileNode(..), parsePlan, parseProfile, renderPlan)
+import           Database.Bolty.Stats           (QueryStats(..), parseStats, formatStatsLine)
+import           Database.Bolty.Admin           (totalAffected)
 import           Database.Bolty.Value.Type        (Node(..), Relationship(..), UnboundRelationship(..)
                                                   , Path(..), Date(..), Time(..), LocalTime(..)
                                                   , DateTime(..), DateTimeZoneId(..), LocalDateTime(..)
                                                   , Duration(..), Point2D(..), Point3D(..))
 import           Database.Bolty.Message.Request    (Request(..), Hello(..), Route(..), RouteExtra(..)
+                                                  , Begin(..), RunExtra(..)
+                                                  , RunAutoCommitTransaction(..)
                                                   , Logon(..), TelemetryApi(..)
                                                   , Pull(..), defaultPull)
-import           Database.Bolty.Message.Response   (Response(..), RoutingTable(..), parseRoutingTable, extractBookmark)
+import           Database.Bolty.Message.Response   (Response(..), RoutingTable(..), parseRoutingTable, extractBookmark, QueryMeta(..))
+import qualified Database.Bolty.Message.Response   as Resp
+import qualified Data.Aeson.KeyMap                 as KM
 import           Database.Bolty.Routing            (parseAddress)
 import           Database.Bolty.Session            (newBookmarkManager, getBookmarks, updateBookmark)
 import           Database.Bolty.Decode            (psToBolt, boltToPs)
@@ -40,7 +46,7 @@ import           Database.Bolty.Value.Helpers      (sigLocalDateTime, supportsLo
 import           Control.Exception                 (IOException, SomeException, fromException, toException)
 import qualified Data.Aeson                        as Aeson
 import           Data.Aeson                        (fromJSON, toJSON)
-import qualified Data.Aeson.Types                  as Aeson (Result(..))
+import qualified Data.Aeson.Types                  as Aeson (Result(..), parseEither)
 import qualified Data.ByteString                   as BS
 import qualified Data.Vector.Mutable               as MV
 import           Test.QuickCheck                   (Arbitrary(..), Gen, Result, oneof, listOf,
@@ -339,6 +345,127 @@ structureRoundTripTests = describe "Structure round-trips" $ do
     case (fromPs ps :: R.Result Bolt) of
       R.Success (BoltPoint2D p') -> p' `shouldBe` p
       other -> expectationFailure $ "Expected BoltPoint2D, got: " <> show other
+
+
+-- = AccessMode tests
+
+accessModeTests :: TopSpec
+accessModeTests = describe "AccessMode" $ do
+  it "ReadAccess encodes to PsString \"r\"" $
+    toPs ReadAccess `shouldBe` PsString "r"
+
+  it "WriteAccess encodes to PsString \"w\"" $
+    toPs WriteAccess `shouldBe` PsString "w"
+
+  it "round-trips ReadAccess" $
+    (fromPs (toPs ReadAccess) :: R.Result AccessMode) `shouldBe` R.Success ReadAccess
+
+  it "round-trips WriteAccess" $
+    (fromPs (toPs WriteAccess) :: R.Result AccessMode) `shouldBe` R.Success WriteAccess
+
+  it "rejects an unknown single-char string" $
+    case (fromPs (PsString "x") :: R.Result AccessMode) of
+      R.Error _   -> pure ()
+      R.Success a -> expectationFailure $ "Expected Error, got: " <> show a
+
+  it "rejects the empty string" $
+    case (fromPs (PsString "") :: R.Result AccessMode) of
+      R.Error _   -> pure ()
+      R.Success a -> expectationFailure $ "Expected Error, got: " <> show a
+
+  it "rejects a non-string Ps" $
+    case (fromPs (PsInteger 1) :: R.Result AccessMode) of
+      R.Error _   -> pure ()
+      R.Success a -> expectationFailure $ "Expected Error, got: " <> show a
+
+  it "enumerates exhaustively via Bounded + Enum" $
+    [minBound .. maxBound] `shouldBe` [ReadAccess, WriteAccess]
+
+  -- Per Bolt spec, "mode" in BEGIN/RUN extra is optional with default "w".
+  -- A spec-compliant peer may omit it on write transactions.
+  it "Begin.fromPs accepts absent \"mode\" key and defaults to WriteAccess" $ do
+    -- Mirror a spec-compliant peer's BEGIN extra dict: required keys
+    -- present, optional keys (mode, tx_timeout, db, imp_user) omitted.
+    let dict = PsDictionary $ H.fromList
+          [ ("bookmarks", toPs (V.empty :: V.Vector T.Text))
+          , ("tx_metadata", PsDictionary H.empty)
+          ]
+    case (fromPs dict :: R.Result Begin) of
+      R.Success b -> b.mode `shouldBe` WriteAccess
+      R.Error e   -> expectationFailure $ "Expected Success, got: " <> T.unpack e
+
+  it "Begin.fromPs accepts explicit \"mode\" = \"r\"" $ do
+    let dict = PsDictionary $ H.fromList
+          [ ("bookmarks", toPs (V.empty :: V.Vector T.Text))
+          , ("tx_metadata", PsDictionary H.empty)
+          , ("mode", PsString "r")
+          ]
+    case (fromPs dict :: R.Result Begin) of
+      R.Success b -> b.mode `shouldBe` ReadAccess
+      R.Error e   -> expectationFailure $ "Expected Success, got: " <> T.unpack e
+
+  it "RunExtra.fromPs accepts absent \"mode\" key and defaults to WriteAccess" $ do
+    let dict = PsDictionary $ H.fromList
+          [ ("bookmarks", toPs (V.empty :: V.Vector T.Text))
+          , ("tx_metadata", PsDictionary H.empty)
+          ]
+    case (fromPs dict :: R.Result RunExtra) of
+      R.Success r -> (r :: RunExtra).mode `shouldBe` WriteAccess
+      R.Error e   -> expectationFailure $ "Expected Success, got: " <> T.unpack e
+
+  it "RunExtra.fromPs accepts explicit \"mode\" = \"r\"" $ do
+    let dict = PsDictionary $ H.fromList
+          [ ("bookmarks", toPs (V.empty :: V.Vector T.Text))
+          , ("tx_metadata", PsDictionary H.empty)
+          , ("mode", PsString "r")
+          ]
+    case (fromPs dict :: R.Result RunExtra) of
+      R.Success r -> (r :: RunExtra).mode `shouldBe` ReadAccess
+      R.Error e   -> expectationFailure $ "Expected Success, got: " <> T.unpack e
+
+  -- Invalid mode values must surface as an Error from the parent decoder,
+  -- not silently fall back to WriteAccess (which is the absent-key default).
+  it "Begin.fromPs rejects invalid \"mode\" value" $ do
+    let dict = PsDictionary $ H.fromList
+          [ ("bookmarks", toPs (V.empty :: V.Vector T.Text))
+          , ("tx_metadata", PsDictionary H.empty)
+          , ("mode", PsString "x")
+          ]
+    case (fromPs dict :: R.Result Begin) of
+      R.Error _    -> pure ()
+      R.Success b  -> expectationFailure $ "Expected Error, got mode=" <> show b.mode
+
+  it "RunExtra.fromPs rejects invalid \"mode\" value" $ do
+    let dict = PsDictionary $ H.fromList
+          [ ("bookmarks", toPs (V.empty :: V.Vector T.Text))
+          , ("tx_metadata", PsDictionary H.empty)
+          , ("mode", PsString "X")  -- uppercase: a likely human-typo case
+          ]
+    case (fromPs dict :: R.Result RunExtra) of
+      R.Error _    -> pure ()
+      R.Success r  -> expectationFailure $ "Expected Error, got mode=" <> show ((r :: RunExtra).mode)
+
+  -- Third lookupMode callsite: the autocommit RUN decoder (fromPsToRunRequest).
+  -- Routes through PsStructure 0x10 + the metadata-keys gate that picks the
+  -- autocommit branch over the explicit-tx branch.
+  it "Autocommit RUN decoder accepts absent \"mode\" and defaults to WriteAccess" $ do
+    let runDict = PsDictionary $ H.fromList
+          [ ("query", PsString "RETURN 1")
+          , ("parameters", PsDictionary H.empty)
+          , ("extra", PsDictionary $ H.fromList
+              [ ("bookmarks", toPs (V.empty :: V.Vector T.Text))
+              , ("tx_metadata", PsDictionary H.empty)
+              ])
+          , ("bookmarks", toPs (V.empty :: V.Vector T.Text))  -- forces autocommit branch
+          , ("tx_metadata", PsDictionary H.empty)
+          ]
+    case (fromPs (PsStructure 0x10 (V.singleton runDict)) :: R.Result Request) of
+      R.Success (RRunAutoCommitTransaction rac) ->
+        (rac :: RunAutoCommitTransaction).mode `shouldBe` WriteAccess
+      R.Success _ ->
+        expectationFailure "Expected RRunAutoCommitTransaction, got a different Request constructor"
+      R.Error e ->
+        expectationFailure $ "Expected Success, got: " <> T.unpack e
 
 
 -- = Pool config tests
@@ -959,6 +1086,58 @@ statsTests = describe "Query stats parsing" $ do
         nodesCreated qs `shouldBe` 0
         containsUpdates qs `shouldBe` False
 
+  -- = totalAffected
+
+  it "totalAffected Nothing returns 0" $
+    totalAffected Nothing `shouldBe` 0
+
+  it "totalAffected of zeros is 0" $
+    totalAffected (Just zeroStats) `shouldBe` 0
+
+  it "totalAffected counts CREATE side effects (1 node + 1 prop + 1 label = 3)" $
+    totalAffected (Just zeroStats { nodesCreated = 1, propertiesSet = 1, labelsAdded = 1 })
+      `shouldBe` 3
+
+  it "totalAffected counts a DETACH DELETE as 1" $
+    totalAffected (Just zeroStats { nodesDeleted = 1 }) `shouldBe` 1
+
+  it "totalAffected sums create + delete (no cancellation)" $
+    totalAffected (Just zeroStats { nodesCreated = 5, nodesDeleted = 5 }) `shouldBe` 10
+
+  it "totalAffected counts indexes and constraints" $
+    totalAffected (Just zeroStats
+      { constraintsAdded = 1, indexesAdded = 2, indexesRemoved = 1 })
+      `shouldBe` 4
+
+  it "totalAffected ignores containsUpdates and systemUpdates" $
+    -- System updates are tracked separately and shouldn't bleed into the
+    -- schema-update tally.
+    totalAffected (Just zeroStats { containsUpdates = True, systemUpdates = 99 })
+      `shouldBe` 0
+
+  -- = formatStatsLine
+
+  it "formatStatsLine renders every counter for an all-zero stat" $
+    formatStatsLine zeroStats `shouldBe`
+      "Stats: +nodes=0 -nodes=0 +rels=0 -rels=0 props=0 \
+      \+labels=0 -labels=0 +idx=0 -idx=0 +constr=0 -constr=0"
+
+  it "formatStatsLine renders a CREATE-style breakdown" $
+    formatStatsLine zeroStats { nodesCreated = 1, propertiesSet = 1, labelsAdded = 1 }
+      `shouldBe` "Stats: +nodes=1 -nodes=0 +rels=0 -rels=0 props=1 \
+                 \+labels=1 -labels=0 +idx=0 -idx=0 +constr=0 -constr=0"
+
+  it "formatStatsLine renders every field with a non-zero value" $
+    let allOnes = QueryStats 1 1 1 1 1 1 1 1 1 1 1 False False 0
+    in formatStatsLine allOnes `shouldBe`
+         "Stats: +nodes=1 -nodes=1 +rels=1 -rels=1 props=1 \
+         \+labels=1 -labels=1 +idx=1 -idx=1 +constr=1 -constr=1"
+
+
+-- | Helper used by the totalAffected/formatStatsLine cases above.
+zeroStats :: QueryStats
+zeroStats = QueryStats 0 0 0 0 0 0 0 0 0 0 0 False False 0
+
 
 -- = Plan/Profile parsing tests
 
@@ -1040,6 +1219,52 @@ planTests = describe "Plan parsing" $ do
     case parsePlan (Just root) of
       Nothing -> expectationFailure "Expected Just PlanNode"
       Just pn -> V.length (pnChildren pn) `shouldBe` 2
+
+  -- = renderPlan
+
+  it "renderPlan emits operator + estimated rows for a leaf" $
+    renderPlan 0 (leafPlan "AllNodesScan" 100.0 [])
+      `shouldBe` "+ AllNodesScan  (~100.0 rows)\n"
+
+  it "renderPlan emits a vars: line when identifiers are present" $
+    renderPlan 0 (leafPlan "NodeByLabelScan" 5.0 ["u"])
+      `shouldBe` "+ NodeByLabelScan  (~5.0 rows)\n    vars: u\n"
+
+  it "renderPlan indents two spaces per depth level" $
+    renderPlan 2 (leafPlan "Limit" 1.0 [])
+      `shouldBe` "    + Limit  (~1.0 rows)\n"
+
+  it "renderPlan walks a parent->child tree" $
+    let child  = leafPlan "Scan" 10.0 ["n"]
+        parent = (leafPlan "Projection" 10.0 ["n", "x"])
+                   { pnChildren = V.singleton child }
+    in renderPlan 0 parent `shouldBe`
+         "+ Projection  (~10.0 rows)\n\
+         \    vars: n, x\n\
+         \  + Scan  (~10.0 rows)\n\
+         \      vars: n\n"
+
+  it "renderPlan keeps multiple children in source order" $
+    let c1 = leafPlan "L" 1.0 []
+        c2 = leafPlan "R" 2.0 []
+        parent = (leafPlan "Join" 3.0 [])
+                   { pnChildren = V.fromList [c1, c2] }
+    in renderPlan 0 parent `shouldBe`
+         "+ Join  (~3.0 rows)\n\
+         \  + L  (~1.0 rows)\n\
+         \  + R  (~2.0 rows)\n"
+
+
+-- | Helper: build a childless 'PlanNode' from operator + estimated rows
+-- + identifiers. Used by the renderPlan tests.
+leafPlan :: T.Text -> Double -> [T.Text] -> PlanNode
+leafPlan op est idents = PlanNode
+  { pnOperatorType  = op
+  , pnArguments     = H.empty
+  , pnIdentifiers   = V.fromList idents
+  , pnEstimatedRows = est
+  , pnChildren      = V.empty
+  }
 
 
 profileTests :: TopSpec
@@ -2218,6 +2443,143 @@ aesonTests = describe "ToJSON / FromJSON instances" $ do
         fromJSON (toJSON p) == Aeson.Success p
       assertQC r
 
+  describe "parsePs / psToAeson (public Aeson interop)" $ do
+
+    it "parsePs handles every JSON scalar type" $ do
+      let parse v = Aeson.parseEither parsePs v
+      parse Aeson.Null            `shouldBe` Right PsNull
+      parse (Aeson.Bool True)     `shouldBe` Right (PsBoolean True)
+      parse (Aeson.String "hi")   `shouldBe` Right (PsString "hi")
+      parse (Aeson.Number 42)     `shouldBe` Right (PsInteger (toPSInteger (42 :: Int)))
+      parse (Aeson.Number 1.5)    `shouldBe` Right (PsFloat 1.5)
+
+    it "parsePs handles arrays and nested objects" $ do
+      let parse v = Aeson.parseEither parsePs v
+      parse (Aeson.Array (V.fromList [Aeson.Number 1, Aeson.String "two"])) `shouldBe`
+        Right (PsList (V.fromList [PsInteger (toPSInteger (1 :: Int)), PsString "two"]))
+
+    it "parsePs decodes the {bytes: <base64>} shape into PsBytes" $ do
+      let v = Aeson.Object (KM.fromList [("bytes", Aeson.String "aGVsbG8=")])  -- "hello"
+      case Aeson.parseEither parsePs v of
+        Right (PsBytes bs) -> bs `shouldBe` "hello"
+        Right other        -> expectationFailure $ "expected PsBytes, got " <> show other
+        Left err           -> expectationFailure err
+
+    it "parsePs falls back to dictionary when {bytes: ...} value isn't valid base64" $ do
+      let v = Aeson.Object (KM.fromList [("bytes", Aeson.String "not base 64!!!")])
+      case Aeson.parseEither parsePs v of
+        Right (PsDictionary _) -> pure ()
+        other                  -> expectationFailure $ "expected PsDictionary fallback, got " <> show other
+
+    it "psToAeson is the inverse of parsePs for plain values" $ do
+      let original = PsList (V.fromList
+            [ PsNull
+            , PsBoolean True
+            , PsString "x"
+            , PsInteger (toPSInteger (7 :: Int))
+            , PsFloat 1.5
+            ])
+      let json = psToAeson original
+      Aeson.parseEither parsePs json `shouldBe` Right original
+
+    it "parsePs handles negative integers" $ do
+      Aeson.parseEither parsePs (Aeson.Number (-7))
+        `shouldBe` Right (PsInteger (toPSInteger (-7 :: Int)))
+
+    it "parsePs falls back to dictionary when {bytes: ...} has extra keys" $ do
+      -- The bytes shape is a single-key match: {"bytes": "<base64>"}.
+      -- Adding any other key turns the value back into a regular dictionary.
+      let v = Aeson.Object (KM.fromList
+                [ ("bytes", Aeson.String "aGVsbG8=")
+                , ("extra", Aeson.String "noise")
+                ])
+      case Aeson.parseEither parsePs v of
+        Right (PsDictionary d) -> H.size d `shouldBe` 2
+        other -> expectationFailure $ "expected PsDictionary, got " <> show other
+
+    it "parsePs falls back to PsFloat for integers above PSInteger range" $ do
+      -- PSInteger covers [-2^63, 2^64-1]. 2^64 = 18446744073709551616.
+      -- Larger than that exceeds the range and must round-trip through PsFloat
+      -- rather than silently truncate.
+      let huge = "18446744073709551617"  -- 2^64 + 1
+      case Aeson.eitherDecodeStrict (TE.encodeUtf8 (T.pack huge)) of
+        Left err -> expectationFailure $ "JSON parse failed: " <> err
+        Right v  -> case Aeson.parseEither parsePs v of
+          Right (PsFloat _) -> pure ()
+          Right other       -> expectationFailure $
+            "expected PsFloat fallback for huge integer, got " <> show other
+          Left err          -> expectationFailure err
+
+  describe "Show QueryMeta (smoke)" $ do
+
+    it "Show QueryMeta produces a non-empty string" $
+      -- The data constructor has 13 fields; this just pins that the
+      -- standalone Show derive landed and doesn't fail at runtime.
+      let m = QueryMeta
+            { Resp.bookmark = Nothing
+            , Resp.t_last = 0
+            , Resp.type_ = "r"
+            , Resp.stats = Nothing
+            , Resp.parsedStats = Nothing
+            , Resp.plan = Nothing
+            , Resp.profile = Nothing
+            , Resp.notifications = Nothing
+            , Resp.parsedNotifications = V.empty
+            , Resp.parsedPlan = Nothing
+            , Resp.parsedProfile = Nothing
+            , Resp.db = "neo4j"
+            }
+      in (length (show m) > 0) `shouldBe` True
+
+
+adminHelperTests :: TopSpec
+adminHelperTests = describe "Database.Bolty.Admin outcome helpers" $ do
+
+  it "describeReadOutcome prints ReadOK without inspecting fields" $
+    -- Build a fully-zeroed ReadOK; the helper should not need to print it.
+    let stub = ReadOK emptyResultSet emptyMeta
+    in describeReadOutcome stub `shouldBe` "ReadOK"
+
+  it "describeReadOutcome includes the stats line for ReadAbortedByWrite" $
+    describeReadOutcome (ReadAbortedByWrite zeroStats) `shouldBe`
+      "ReadAbortedByWrite (Stats: +nodes=0 -nodes=0 +rels=0 -rels=0 props=0 \
+      \+labels=0 -labels=0 +idx=0 -idx=0 +constr=0 -constr=0)"
+
+  it "describeWriteOutcome prints WriteCommitted without inspecting fields" $
+    describeWriteOutcome (WriteCommitted emptyResultSet emptyMeta) `shouldBe` "WriteCommitted"
+
+  it "describeWriteOutcome shows expected/actual when stats are absent" $
+    describeWriteOutcome (WriteAbortedMismatch 5 3 Nothing) `shouldBe`
+      "WriteAbortedMismatch expected=5 actual=3"
+
+  it "describeWriteOutcome appends the stats line when present" $
+    describeWriteOutcome (WriteAbortedMismatch 5 3 (Just zeroStats)) `shouldBe`
+      "WriteAbortedMismatch expected=5 actual=3 (Stats: +nodes=0 -nodes=0 +rels=0 -rels=0 props=0 \
+      \+labels=0 -labels=0 +idx=0 -idx=0 +constr=0 -constr=0)"
+
+
+-- Helpers for the Tx-helper tests above.
+
+emptyResultSet :: RS.ResultSet
+emptyResultSet = RS.ResultSet V.empty V.empty
+
+emptyMeta :: QueryMeta
+emptyMeta = QueryMeta
+  { Resp.bookmark = Nothing
+  , Resp.t_last = 0
+  , Resp.type_ = "r"
+  , Resp.stats = Nothing
+  , Resp.parsedStats = Nothing
+  , Resp.plan = Nothing
+  , Resp.profile = Nothing
+  , Resp.notifications = Nothing
+  , Resp.parsedNotifications = V.empty
+  , Resp.parsedPlan = Nothing
+  , Resp.parsedProfile = Nothing
+  , Resp.db = "neo4j"
+  }
+
+
 -- | Assert a QuickCheck result, failing the sandwich test on property failure.
 assertQC r
   | isSuccess r = pure ()
@@ -2236,6 +2598,7 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   messageTests
   logonLogoffTests
   structureRoundTripTests
+  accessModeTests
   poolConfigTests
   retryTests
   routeTests
@@ -2265,3 +2628,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   batchedPullTests
   maxConnectionLifetimeTests
   aesonTests
+  adminHelperTests

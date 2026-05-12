@@ -2,6 +2,7 @@
 module Database.Bolty.Stats
   ( QueryStats(..)
   , parseStats
+  , formatStatsLine
   ) where
 
 import           Prelude
@@ -73,3 +74,26 @@ boolField :: T.Text -> H.HashMap T.Text Ps -> Bool
 boolField key m = case H.lookup key m of
   Just (PsBoolean b) -> b
   _                  -> False
+
+
+-- | One-line summary of every counter on a 'QueryStats' record. Format:
+--
+-- > Stats: +nodes=1 -nodes=0 +rels=0 -rels=0 props=1 +labels=1 -labels=0 +idx=0 -idx=0 +constr=0 -constr=0
+--
+-- Useful for diagnostic logging and CLI rollback messages where you want
+-- the whole counter set on one line for terse comparison across runs.
+formatStatsLine :: QueryStats -> T.Text
+formatStatsLine s = T.concat
+  [ "Stats: "
+  , "+nodes=", T.pack (show (nodesCreated s))
+  , " -nodes=", T.pack (show (nodesDeleted s))
+  , " +rels=", T.pack (show (relationshipsCreated s))
+  , " -rels=", T.pack (show (relationshipsDeleted s))
+  , " props=", T.pack (show (propertiesSet s))
+  , " +labels=", T.pack (show (labelsAdded s))
+  , " -labels=", T.pack (show (labelsRemoved s))
+  , " +idx=", T.pack (show (indexesAdded s))
+  , " -idx=", T.pack (show (indexesRemoved s))
+  , " +constr=", T.pack (show (constraintsAdded s))
+  , " -constr=", T.pack (show (constraintsRemoved s))
+  ]

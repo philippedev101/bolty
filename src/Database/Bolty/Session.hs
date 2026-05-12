@@ -30,11 +30,12 @@ import           Data.Text                      (Text)
 import qualified Data.Vector                    as V
 import           GHC.Stack                      (HasCallStack)
 
+import           Database.Bolty.AccessMode      (AccessMode(..))
 import           Database.Bolty.Connection.Type
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Message.Request (Begin(Begin), TelemetryApi(..))
 import           Database.Bolty.Pool
-import           Database.Bolty.Routing (AccessMode(..), RoutingPool(..), withRoutingConnection,
+import           Database.Bolty.Routing (RoutingPool(..), withRoutingConnection,
                                         invalidateRoutingTable)
 
 
@@ -183,15 +184,11 @@ managedTransaction Session{sPool, sBookmarks, sConfig, sRetry, sTelemetrySent} m
                 go (n - 1) (min maxD (delay * 2)) maxD
           _ -> throwIO e
 
-    modeChar = case mode of
-      ReadAccess  -> 'r'
-      WriteAccess -> 'w'
-
     attempt =
       withSessionConnection sPool mode $ \conn -> do
         -- Get current bookmarks and begin the transaction
         bms <- getBookmarks sBookmarks
-        P.beginTx conn $ Begin (V.fromList bms) Nothing H.empty modeChar (database sConfig) Nothing
+        P.beginTx conn $ Begin (V.fromList bms) Nothing H.empty mode (database sConfig) Nothing
         -- Run the user's action, rollback on error
         result <- action conn `onException` P.tryRollback conn
         -- Commit and extract bookmark

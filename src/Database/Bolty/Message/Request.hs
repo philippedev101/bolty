@@ -16,9 +16,9 @@ module Database.Bolty.Message.Request
   , RunExtra(..), defaultRunExtra
   ) where
 
-import           Data.HashMap.Lazy              (HashMap)
 import           Data.Int                      (Int64)
 import           Data.Kind                     (Type)
+import           Data.Maybe                    (fromMaybe)
 import           GHC.Generics                  (Generic)
 import qualified Data.HashMap.Lazy             as H
 import qualified Data.Text                     as T
@@ -26,6 +26,7 @@ import qualified Data.Vector                   as V
 
 import           Data.PackStream
 import           Data.PackStream.Integer       (toPSInteger, fromPSInteger)
+import           Database.Bolty.AccessMode     (AccessMode(..))
 import           Database.Bolty.Connection.Instances ()
 import           Database.Bolty.Connection.Type (UserAgent(..), Scheme(..), Routing(..))
 
@@ -96,7 +97,7 @@ fromPsToRunRequest fields =
                   bookmarks   :: V.Vector T.Text     <- lookupWithError "bookmarks" map "\"bookmarks\" not found in Run Request"
                   tx_timeout  :: Maybe Int64         <- lookupMaybe "tx_timeout" map
                   tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in Run Request"
-                  mode        :: Char                <- fromPsMode map
+                  mode        :: AccessMode          <- lookupMode map
                   db          :: Maybe T.Text        <- lookupMaybe "db" map
                   imp_user    :: Maybe T.Text        <- lookupMaybe "imp_user" map
                   pure $ RRunAutoCommitTransaction RunAutoCommitTransaction{query, parameters, extra, bookmarks, tx_timeout, tx_metadata, mode, db, imp_user}
@@ -150,7 +151,7 @@ defaultRunAutoCommitTransaction = RunAutoCommitTransaction
   , bookmarks   = V.empty
   , tx_timeout  = Nothing
   , tx_metadata = H.empty
-  , mode        = 'w'
+  , mode        = WriteAccess
   , db          = Nothing
   , imp_user    = Nothing
   }
@@ -164,7 +165,7 @@ mkRunAutoCommit q p = RunAutoCommitTransaction
   , bookmarks   = V.empty
   , tx_timeout  = Nothing
   , tx_metadata = H.empty
-  , mode        = 'w'
+  , mode        = WriteAccess
   , db          = Nothing
   , imp_user    = Nothing
   }
@@ -178,7 +179,7 @@ data RunAutoCommitTransaction = RunAutoCommitTransaction
   , bookmarks   :: V.Vector T.Text
   , tx_timeout  :: !(Maybe Int64)
   , tx_metadata :: !(H.HashMap T.Text Ps)
-  , mode        :: !Char
+  , mode        :: !AccessMode
   , db          :: !(Maybe T.Text)
   , imp_user    :: !(Maybe T.Text)
   }
@@ -198,7 +199,7 @@ runAutoCommitTransactiontoPs RunAutoCommitTransaction{query, parameters, bookmar
                               Just i  -> [("imp_user", toPs i)]
         in  [ ("bookmarks", toPs bookmarks)
             , ("tx_metadata", toPs tx_metadata)
-            , ("mode", toPs $ T.singleton mode)
+            , ("mode", toPs mode)
             , ("db", toPs db)
             ] <> tx_timeout_list <> imp_user_list
     ]
@@ -226,7 +227,7 @@ data Begin = Begin
   { bookmarks   :: !(V.Vector T.Text)
   , tx_timeout  :: !(Maybe Int64)
   , tx_metadata :: !(H.HashMap T.Text Ps)
-  , mode        :: !Char
+  , mode        :: !AccessMode
   , db          :: !(Maybe T.Text)
   , imp_user    :: !(Maybe T.Text)
   }
@@ -236,7 +237,7 @@ instance PackStream Begin where
     [ ("bookmarks", toPs bookmarks)
     , ("tx_timeout", toPs tx_timeout)
     , ("tx_metadata", toPs tx_metadata)
-    , ("mode", toPs $ T.singleton mode)
+    , ("mode", toPs mode)
     , ("db", toPs db)
     , ("imp_user", toPs imp_user)
     ]
@@ -246,7 +247,7 @@ instance PackStream Begin where
             bookmarks :: V.Vector T.Text <- lookupWithError "bookmarks" map "\"bookmarks\" not found in Begin"
             tx_timeout :: Maybe Int64 <- lookupMaybe "tx_timeout" map
             tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in Begin"
-            mode :: Char <- fromPsMode map
+            mode :: AccessMode <- lookupMode map
             db :: (Maybe T.Text) <- lookupMaybe "db" map
             imp_user :: Maybe T.Text <- lookupMaybe "imp_user" map
             pure $ Begin{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user}
@@ -326,7 +327,7 @@ data RunExtra = RunExtra
   { bookmarks   :: !(V.Vector T.Text)
   , tx_timeout  :: !(Maybe Int64)
   , tx_metadata :: !(H.HashMap T.Text Ps)
-  , mode        :: !Char
+  , mode        :: !AccessMode
   , db          :: !(Maybe T.Text)
   , imp_user    :: !(Maybe T.Text)
   }
@@ -337,7 +338,7 @@ defaultRunExtra = RunExtra
   { bookmarks   = V.empty
   , tx_timeout  = Nothing
   , tx_metadata = H.empty
-  , mode        = 'w'
+  , mode        = WriteAccess
   , db          = Nothing
   , imp_user    = Nothing
   }
@@ -347,7 +348,7 @@ instance PackStream RunExtra where
     [ ("bookmarks", toPs bookmarks)
     , ("tx_timeout", toPs tx_timeout)
     , ("tx_metadata", toPs tx_metadata)
-    , ("mode", toPs $ T.singleton mode)
+    , ("mode", toPs mode)
     , ("db", toPs db)
     , ("imp_user", toPs imp_user)
     ]
@@ -357,19 +358,10 @@ instance PackStream RunExtra where
             bookmarks :: V.Vector T.Text <- lookupWithError "bookmarks" map "\"bookmarks\" not found in RunExtra"
             tx_timeout :: Maybe Int64 <- lookupMaybe "tx_timeout" map
             tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in RunExtra"
-            mode :: Char <- fromPsMode map
+            mode :: AccessMode <- lookupMode map
             db :: Maybe T.Text <- lookupMaybe "db" map
             imp_user :: Maybe T.Text <- lookupMaybe "imp_user" map
             pure $ RunExtra{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user}
-
-
-fromPsMode :: HashMap T.Text Ps -> Result Char
-fromPsMode map = do
-  mode :: T.Text <- lookupWithError "mode" map "\"mode\" not found in RunExtra"
-  if T.length mode == 1 then
-    Success $ T.head mode
-  else
-    Error "\"mode\" in RunExtra should be a single character of either 'r' or 'w'"
 
 
 helloToPs :: Hello -> Ps
@@ -524,3 +516,11 @@ fromPsToTelemetry fields
         Just i  -> fmap RTelemetry $ telemetryApiFromInt i
         Nothing -> Error "telemetry api integer out of Int64 range"
       _           -> Error "expected integer field for Telemetry"
+
+
+-- | Look up the BEGIN\/RUN @mode@ field, defaulting to 'WriteAccess' when
+-- absent. Per the Bolt protocol, @mode@ is an optional field with default
+-- @"w"@; spec-compliant peers may omit it on write transactions to save
+-- bytes. A bare @lookupWithError@ would reject those messages.
+lookupMode :: H.HashMap T.Text Ps -> Result AccessMode
+lookupMode m = fromMaybe WriteAccess <$> lookupMaybe "mode" m

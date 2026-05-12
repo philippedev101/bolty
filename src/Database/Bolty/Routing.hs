@@ -3,8 +3,6 @@ module Database.Bolty.Routing
   ( -- * Routing table
     getRoutingTable
   , RoutingTable(..)
-    -- * Access mode
-  , AccessMode(..)
     -- * Routing pool
   , RoutingPool(..)
   , RoutingPoolConfig(..)
@@ -36,17 +34,12 @@ import           Data.Word                      (Word16, Word64)
 import           GHC.Clock                      (getMonotonicTimeNSec)
 import           GHC.Stack                      (HasCallStack)
 
+import           Database.Bolty.AccessMode      (AccessMode(..))
 import           Database.Bolty.Connection.Type
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Message.Request (Request(..), Route(..), RouteExtra(..), Begin(..))
 import           Database.Bolty.Message.Response (Response(..), Failure(..), RoutingTable(..), parseRoutingTable)
 import           Database.Bolty.Pool
-
-
--- | Access mode for routing: determines whether to use reader or writer servers.
-type AccessMode :: Type
-data AccessMode = ReadAccess | WriteAccess
-  deriving stock (Show, Eq)
 
 
 -- | Fetch a routing table from the server. The connection must be in Ready state.
@@ -258,10 +251,6 @@ withRoutingTransaction rp mode action =
                 go (n - 1) (min maxD (delay * 2)) maxD
           _ -> throwIO e
 
-    modeChar = case mode of
-      ReadAccess  -> 'r'
-      WriteAccess -> 'w'
-
     attempt = do
       rt <- getOrRefreshTable rp
       let addrs = case mode of
@@ -272,7 +261,7 @@ withRoutingTransaction rp mode action =
       addr <- roundRobin rp addrs
       pool <- getOrCreatePool rp addr
       withConnection pool $ \conn -> do
-        P.beginTx conn $ Begin V.empty Nothing H.empty modeChar Nothing Nothing
+        P.beginTx conn $ Begin V.empty Nothing H.empty mode Nothing Nothing
         result <- action conn `onException` P.tryRollback conn
         _ <- P.commitTx conn
         pure result

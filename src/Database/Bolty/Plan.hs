@@ -4,6 +4,7 @@ module Database.Bolty.Plan
   , ProfileNode(..)
   , parsePlan
   , parseProfile
+  , renderPlan
   ) where
 
 import           Prelude
@@ -152,3 +153,35 @@ lookupInt64OrZero key m = case H.lookup key m of
     Just i  -> i
     Nothing -> 0
   _ -> 0
+
+
+-- | Render a 'PlanNode' tree as an indented text block. Each child is
+-- indented two spaces deeper than its parent. Identifier vectors (the
+-- @vars:@ line) are shown when non-empty so a reader can match
+-- variables to operators.
+--
+-- Operator arguments ('pnArguments') are intentionally dropped for
+-- terseness -- the operator name + estimated rows + identifiers are
+-- enough to read most plans, and the args dictionary is verbose.
+--
+-- Pass @0@ for the initial @depth@. Suitable for printing the result
+-- of 'queryExplain'.
+--
+-- Example output:
+--
+-- > + ProduceResults  (~1.0 rows)
+-- >     vars: u, name
+-- >   + Projection  (~1.0 rows)
+-- >       vars: u, name
+-- >     + NodeUniqueIndexSeek  (~1.0 rows)
+-- >         vars: u
+renderPlan :: Int -> PlanNode -> T.Text
+renderPlan depth (PlanNode op _args idents est children) =
+  let indent = T.replicate depth "  "
+      header = indent <> "+ " <> op
+             <> "  (~" <> T.pack (show est) <> " rows)"
+      idLine = if V.null idents
+                 then ""
+                 else indent <> "    vars: " <> T.intercalate ", " (V.toList idents) <> "\n"
+      kids   = T.concat $ V.toList $ V.map (renderPlan (depth + 1)) children
+  in header <> "\n" <> idLine <> kids

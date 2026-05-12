@@ -227,6 +227,7 @@ data QueryMeta = QueryMeta
   , db :: !T.Text
   -- ^ the database name where the query was executed (v4.0+).
   }
+  deriving stock (Show)
 
 -- | Parsed COMMIT SUCCESS metadata.
 type SuccessCommit :: Type

@@ -9,16 +9,19 @@ module Database.Bolty.Connection
   , queryPMetaIO
   , requestResponseRunIO
   , requestResponsePullIO
+  , withTxMode
   ) where
 
 import Prelude
 
+import           Database.Bolty.AccessMode        (AccessMode)
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Connection.Type
 import           Database.Bolty.Logging
+import           Database.Bolty.Message.Request   (Begin(Begin))
 import           Database.Bolty.Record
 
-import           Control.Exception             (SomeException, throwIO, try)
+import           Control.Exception             (SomeException, onException, throwIO, try)
 import           Data.IORef                    (IORef, newIORef, readIORef, writeIORef)
 import           Data.Kind                     (Type)
 import           Data.Text                     (Text)
@@ -297,3 +300,20 @@ fireNotifications Connection{notificationHandler} SuccessPull{infos = QueryMeta{
   case notificationHandler of
     Nothing      -> pure ()
     Just handler -> V.mapM_ handler parsedNotifications
+
+
+-- | Run an action inside an explicit transaction opened with the given
+-- 'AccessMode'. Automatically commits on success and attempts a rollback
+-- on failure.
+--
+-- The mode controls cluster routing: 'ReadAccess' routes to a follower
+-- and engages the server's read-only enforcement; 'WriteAccess' routes
+-- to the leader. Higher-level helpers in "Database.Bolty"
+-- ('Database.Bolty.withTransaction' / 'Database.Bolty.withReadTransaction')
+-- are thin wrappers over this primitive.
+withTxMode :: HasCallStack => AccessMode -> Connection -> (Connection -> IO a) -> IO a
+withTxMode mode conn action = do
+  P.beginTx conn (Begin V.empty Nothing H.empty mode Nothing Nothing)
+  result <- action conn `onException` P.tryRollback conn
+  _ <- P.commitTx conn
+  pure result

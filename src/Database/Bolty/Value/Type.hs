@@ -1,6 +1,8 @@
--- | Internal module. Not part of the public API.
+-- | Bolt value types: the Haskell representation of Neo4j values returned by queries.
 --
--- Bolt value types: the Haskell representation of Neo4j values returned by queries.
+-- The Aeson interop helpers ('parsePs', 'psToAeson', 'propsToAeson',
+-- 'propsFromAeson') are part of the stable public API; everything else
+-- is the internal value-type machinery surfaced via 'Database.Bolty'.
 module Database.Bolty.Value.Type
   ( Bolt(..)
     -- * Bolt value extractors
@@ -22,6 +24,13 @@ module Database.Bolty.Value.Type
     -- * Spatial types
   , Point2D(..)
   , Point3D(..)
+    -- * Aeson interop
+    --
+    -- $aesonInterop
+  , parsePs
+  , psToAeson
+  , propsToAeson
+  , propsFromAeson
   ) where
 
 import           Control.Applicative    ((<|>), empty)
@@ -384,6 +393,17 @@ instance PackStream Point3D where
 
 
 -- = Aeson (ToJSON / FromJSON) instances
+--
+-- $aesonInterop
+--
+-- Helpers for moving values between PackStream's 'Ps' and Aeson's 'Aeson.Value'.
+-- Useful when binding query parameters from JSON input (e.g. a CLI) or when
+-- rendering query results as JSON.
+--
+-- 'parsePs' handles the @{"bytes": "<base64>"}@ shape so binary values can
+-- round-trip through JSON. Both functions use 'scientificToPs', which falls
+-- back to 'PsFloat' when an integer literal exceeds the @[-2^63, 2^64-1]@
+-- range supported by 'PSInteger' rather than silently truncating.
 
 -- | Convert a PackStream property value to JSON.
 psToAeson :: Ps -> Aeson.Value

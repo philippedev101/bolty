@@ -43,8 +43,12 @@ module Database.Bolty
   , sendTelemetry
     -- * Transactions
   , withTransaction
-  , withRetryTransaction
   , withTransaction'
+  , withReadTransaction
+  , withReadTransaction'
+  , withTxMode
+  , withRetryTransaction
+  , withRetryTransactionMode
     -- * Retry configuration
   , RetryConfig(..)
   , defaultRetryConfig
@@ -102,6 +106,7 @@ module Database.Bolty
   , ProfileNode(..)
   , queryExplain
   , queryProfile
+  , renderPlan
     -- * Query logging
   , QueryLog(..)
     -- * Notifications
@@ -110,6 +115,7 @@ module Database.Bolty
   , Position(..)
     -- * Query statistics
   , QueryStats(..)
+  , formatStatsLine
     -- * BoltM monad
   , BoltM
   , runBolt
@@ -149,13 +155,30 @@ module Database.Bolty
   , groupByField
     -- * PackStream re-exports
   , Ps(..)
+    -- * Aeson interop
+  , parsePs
+  , psToAeson
+  , propsToAeson
+  , propsFromAeson
+    -- * Admin / sandbox helpers (Database.Bolty.Admin)
+  , ReadOutcome(..)
+  , WriteOutcome(..)
+  , ReadModeViolation(..)
+  , WriteCountMismatch(..)
+  , describeReadOutcome
+  , describeWriteOutcome
+  , withReadOnlyTransaction
+  , withReadOnlyTransaction'
+  , withConfirmedWriteTransaction
+  , withConfirmedWriteTransaction'
+  , totalAffected
   ) where
 
-import           Database.Bolty.Connection          (queryPWithFieldsIO, queryPMetaIO)
+import           Database.Bolty.Connection          (queryPWithFieldsIO, queryPMetaIO, withTxMode)
 import           Database.Bolty.Logging            (QueryLog(..))
-import           Database.Bolty.Plan              (PlanNode(..), ProfileNode(..))
+import           Database.Bolty.Plan              (PlanNode(..), ProfileNode(..), renderPlan)
 import           Database.Bolty.Notification      (Notification(..), Severity(..), Position(..))
-import           Database.Bolty.Stats             (QueryStats(..))
+import           Database.Bolty.Stats             (QueryStats(..), formatStatsLine)
 import           Database.Bolty.Decode
 import           Database.Bolty.Connection.Config   (validateConfig)
 import qualified Database.Bolty.Connection.Pipe     as P
@@ -168,7 +191,8 @@ import           Database.Bolty.Message.Response
 import           Database.Bolty.Pool
 import           Database.Bolty.Record
 import           Database.Bolty.ResultSet
-import           Database.Bolty.Routing (AccessMode(..), RoutingPool, RoutingPoolConfig(..),
+import           Database.Bolty.AccessMode          (AccessMode(..))
+import           Database.Bolty.Routing (RoutingPool, RoutingPoolConfig(..),
                                         defaultRoutingPoolConfig, createRoutingPool,
                                         destroyRoutingPool, withRoutingConnection,
                                         acquireRoutingConnection,
@@ -179,7 +203,17 @@ import           Database.Bolty.Session (Session, SessionConfig(..), defaultSess
                                         readTransaction, writeTransaction, getLastBookmarks)
 import           Database.Bolty.Value.Type          (Bolt(..), asNull, asBool, asInt, asFloat
                                                     , asBytes, asText, asList, asDict
-                                                    , asNode, asRelationship, asPath)
+                                                    , asNode, asRelationship, asPath
+                                                    , parsePs, psToAeson
+                                                    , propsToAeson, propsFromAeson)
+import           Database.Bolty.Admin               (ReadOutcome(..), WriteOutcome(..)
+                                                    , ReadModeViolation(..)
+                                                    , WriteCountMismatch(..)
+                                                    , describeReadOutcome, describeWriteOutcome
+                                                    , withReadOnlyTransaction, withReadOnlyTransaction'
+                                                    , withConfirmedWriteTransaction
+                                                    , withConfirmedWriteTransaction'
+                                                    , totalAffected)
 import           Database.Bolty.Connection.Version  (Version(..))
 
 import           Data.Kind                           (Type)
@@ -320,28 +354,53 @@ queryProfile cypher params = do
     Nothing   -> error "queryProfile: no profile in response"
 
 
--- | Run an action inside an explicit transaction. Automatically commits on success
--- and rolls back on failure.
+-- | Run an action inside an explicit /write/ transaction. Automatically
+-- commits on success and rolls back on failure.
+--
+-- Equivalent to @'withTxMode' 'WriteAccess'@. Use 'withReadTransaction'
+-- for a read-only transaction that can be cluster-routed to a follower
+-- and has the server enforce no writes.
 withTransaction :: HasCallStack => Connection -> (Connection -> IO a) -> IO a
-withTransaction conn action = do
-  P.beginTx conn defaultBegin
-  result <- action conn `onException` P.tryRollback conn
-  _ <- P.commitTx conn
-  pure result
-  where
-    defaultBegin = Begin V.empty Nothing H.empty 'w' Nothing Nothing
+withTransaction = withTxMode WriteAccess
+
+
+-- | Run an action inside an explicit /read/ transaction. Automatically
+-- commits on success and rolls back on failure.
+--
+-- The transaction is opened with 'ReadAccess': in cluster setups the
+-- server routes to a follower, and any direct write attempt is rejected
+-- upfront with an @AccessMode@ error (a Neo4j 5+ feature). For application
+-- code this is the right pair to 'withTransaction'.
+--
+-- For an admin-tool variant that additionally inspects 'parsedStats'
+-- post-hoc and reports a rollback as a typed 'ReadOutcome' instead of
+-- a thrown exception, see 'Database.Bolty.Admin.withReadOnlyTransaction'.
+--
+-- /Not the same as/ 'Database.Bolty.Session.readTransaction', which runs
+-- a multi-step action against a session with bookmarks.
+withReadTransaction :: HasCallStack => Connection -> (Connection -> IO a) -> IO a
+withReadTransaction = withTxMode ReadAccess
 
 
 -- | Run a transaction with automatic retry on transient failures.
 -- Uses exponential backoff between retries.
 withRetryTransaction :: HasCallStack
                      => RetryConfig -> Connection -> (Connection -> IO a) -> IO a
-withRetryTransaction RetryConfig{maxRetries, initialDelay, maxDelay} conn action =
+withRetryTransaction = withRetryTransactionMode WriteAccess
+
+
+-- | Like 'withRetryTransaction' but parameterised on the 'AccessMode',
+-- so the same retry machinery serves both 'withTransaction'' and
+-- 'withReadTransaction''.
+withRetryTransactionMode
+  :: HasCallStack
+  => AccessMode -> RetryConfig -> Connection -> (Connection -> IO a) -> IO a
+withRetryTransactionMode mode RetryConfig{maxRetries, initialDelay, maxDelay} conn action =
     go maxRetries initialDelay
   where
-    go 0 _     = withTransaction conn action
+    go 0 _     = withTxMode mode conn action
     go n delay = do
-      result <- try $ withTransaction conn action
+      result <- try $ withTxMode mode conn action
       case result of
         Right x -> pure x
         Left (e :: SomeException) -> case fromException e :: Maybe Error of
@@ -351,10 +410,19 @@ withRetryTransaction RetryConfig{maxRetries, initialDelay, maxDelay} conn action
           _ -> throwIO e
 
 
--- | Convenience: acquire a pooled connection, run a retrying transaction, and release.
+-- | Convenience: acquire a pooled connection, run a retrying write
+-- transaction, and release.
 withTransaction' :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
 withTransaction' pool@BoltPool{bpRetryConfig} action =
   withConnection pool $ \conn ->
-    withRetryTransaction bpRetryConfig conn action
+    withRetryTransactionMode WriteAccess bpRetryConfig conn action
+
+
+-- | Convenience: acquire a pooled connection, run a retrying read
+-- transaction, and release.
+withReadTransaction' :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
+withReadTransaction' pool@BoltPool{bpRetryConfig} action =
+  withConnection pool $ \conn ->
+    withRetryTransactionMode ReadAccess bpRetryConfig conn action
 
 

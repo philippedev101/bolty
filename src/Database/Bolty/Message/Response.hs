@@ -5,7 +5,7 @@ module Database.Bolty.Message.Response
   ( Response(..)
   , Failure(..)
   , SuccessHello(..)
-  , SuccessRun(..), successFields, successTFirst
+  , SuccessRun(..), successFields, successTFirst, successQid
   , SuccessRunAutoCommitTransaction(..)
   , SuccessRunExplicitTransaction(..)
   , makeResponseRunAutoCommitTransaction
@@ -151,6 +151,13 @@ successFields (ExplicitTransaction (SuccessRunExplicitTransaction fields _ _)) =
 successTFirst :: SuccessRun -> Int64
 successTFirst (AutoCommitTransaction (SuccessRunAutoCommitTransaction _ tf)) = tf
 successTFirst (ExplicitTransaction (SuccessRunExplicitTransaction _ tf _)) = tf
+
+-- | Extract the optional statement ID (@qid@) from a 'SuccessRun'.
+-- Present for queries executed inside an explicit transaction (Bolt 4+),
+-- 'Nothing' for auto-commit queries.
+successQid :: SuccessRun -> Maybe Int64
+successQid (AutoCommitTransaction _) = Nothing
+successQid (ExplicitTransaction (SuccessRunExplicitTransaction _ _ q)) = Just q
 
 -- | RUN SUCCESS metadata for an auto-commit transaction.
 type SuccessRunAutoCommitTransaction :: Type

@@ -35,7 +35,8 @@ import           Database.Bolty.Message.Request    (Request(..), Hello(..), Rout
                                                   , RunAutoCommitTransaction(..), mkRunAutoCommit
                                                   , RunExplicitTransaction(..)
                                                   , Logon(..), TelemetryApi(..)
-                                                  , Pull(..), defaultPull)
+                                                  , Pull(..), defaultPull
+                                                  , Discard(Discard))
 import           Database.Bolty.Message.Response   (Response(..), RoutingTable(..), parseRoutingTable, extractBookmark, QueryMeta(..))
 import qualified Database.Bolty.Message.Response   as Resp
 import qualified Data.Aeson.KeyMap                 as KM
@@ -2840,7 +2841,31 @@ protocolAuditTests = describe "Protocol & audit regressions" $ do
         Right (Resp.ExplicitTransaction r) -> do
           r.qid     `shouldBe` 7
           r.t_first `shouldBe` 5
+          Resp.successQid (Resp.ExplicitTransaction r) `shouldBe` Just 7
         _ -> expectationFailure "Expected ExplicitTransaction with qid=7"
+      case Resp.makeResponseRunAutoCommitTransaction H.empty of
+        Right sr -> Resp.successQid sr `shouldBe` Nothing
+        Left err -> expectationFailure $ "Unexpected error: " <> T.unpack err
+
+    it "Discard omits Nothing qid and round-trips with and without qid" $ do
+      let dAuto = Discard (-1) Nothing
+          dTx   = Discard (-1) (Just 4)
+      case toPs dAuto of
+        PsDictionary m -> do
+          H.lookup "n" m `shouldBe` Just (PsInteger (-1))
+          H.member "qid" m `shouldBe` False
+        other -> expectationFailure $ "Expected PsDictionary, got: " <> show other
+      case toPs dTx of
+        PsDictionary m -> do
+          H.lookup "n" m `shouldBe` Just (PsInteger (-1))
+          H.lookup "qid" m `shouldBe` Just (PsInteger 4)
+        other -> expectationFailure $ "Expected PsDictionary, got: " <> show other
+      case (unpack' (pack' (RDiscard dAuto)) :: Either T.Text Request) of
+        Right (RDiscard (Discard dn dqid)) -> (dn, dqid) `shouldBe` (-1, Nothing)
+        _ -> expectationFailure "Expected RDiscard (auto)"
+      case (unpack' (pack' (RDiscard dTx)) :: Either T.Text Request) of
+        Right (RDiscard (Discard dn dqid)) -> (dn, dqid) `shouldBe` (-1, Just 4)
+        _ -> expectationFailure "Expected RDiscard (explicit tx)"
 
 
 -- = Main

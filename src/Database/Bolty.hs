@@ -119,6 +119,8 @@ module Database.Bolty
     -- * BoltM monad
   , BoltM
   , runBolt
+  , askConnection
+  , withBoltConnection
     -- * Queries
   , query
   , queryWith
@@ -221,6 +223,7 @@ import           Control.Concurrent                  (threadDelay)
 import           Control.Exception                  (SomeException, fromException, onException,
                                                      throwIO, try)
 import           Control.Monad                      (void)
+import           Control.Monad.Catch                (MonadCatch, MonadMask, MonadThrow)
 import           Control.Monad.Reader               (ReaderT(..))
 import           Control.Monad.Trans                (MonadIO(..))
 import           Data.Text                          (Text)
@@ -278,11 +281,19 @@ sendTelemetry = P.sendTelemetry
 type BoltM :: Type -> Type
 type role BoltM nominal
 newtype BoltM a = BoltM (ReaderT Connection IO a)
-  deriving newtype (Functor, Applicative, Monad, MonadIO)
+  deriving newtype (Functor, Applicative, Monad, MonadIO, MonadThrow, MonadCatch, MonadMask)
 
 -- | Run a 'BoltM' action with a 'Connection'.
 runBolt :: Connection -> BoltM a -> IO a
 runBolt conn (BoltM m) = runReaderT m conn
+
+-- | Access the underlying 'Connection' inside 'BoltM'.
+askConnection :: BoltM Connection
+askConnection = BoltM $ ReaderT pure
+
+-- | Run an 'IO' action that needs the underlying 'Connection' inside 'BoltM'.
+withBoltConnection :: (Connection -> IO a) -> BoltM a
+withBoltConnection = BoltM . ReaderT
 
 
 -- ---------------------------------------------------------------------------

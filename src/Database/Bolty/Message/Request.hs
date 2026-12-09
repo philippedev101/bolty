@@ -8,7 +8,7 @@ module Database.Bolty.Message.Request
   , TelemetryApi(..)
   , RunExplicitTransaction(..)
   , RunAutoCommitTransaction(..), defaultRunAutoCommitTransaction, mkRunAutoCommit
-  , Discard(..)
+  , Discard(..), defaultDiscard
   , Begin(..)
   , Pull(..), defaultPull
   , Route(..)
@@ -218,19 +218,26 @@ encodeTxExtra bookmarks tx_timeout tx_metadata mode db imp_user =
 
 
 
--- | DISCARD message payload with record count and query ID.
+-- | Default 'Discard' discarding all remaining records with no explicit query ID.
+defaultDiscard :: Discard
+defaultDiscard = Discard{n = -1, qid = Nothing}
+
+-- | DISCARD message payload with record count and optional query ID.
 type Discard :: Type
 data Discard = Discard
   { n   :: Int64
-  , qid :: Int64
+  , qid :: Maybe Int64
   }
   deriving stock (Generic)
 instance PackStream Discard where
-  toPs Discard{n, qid} = PsDictionary $ H.fromList
-    [("n", toPs n), ("qid", toPs qid)]
+  toPs Discard{n, qid} = PsDictionary $ H.fromList $
+    [("n", toPs n)] <>
+    case qid of
+      Nothing -> []
+      Just q  -> [("qid", toPs q)]
   fromPs = withDictionary "Discard" $ \m -> do
     n' <- lookupWithError "n" m "\"n\" not found in Discard"
-    qid' <- lookupWithError "qid" m "\"qid\" not found in Discard"
+    qid' <- lookupMaybe "qid" m
     pure $ Discard{n = n', qid = qid'}
 
 -- | BEGIN message payload for starting an explicit transaction.

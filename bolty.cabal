@@ -95,6 +95,7 @@ library
     , bytestring >=0.11 && <0.13
     , crypton-connection >=0.3 && <0.5
     , data-default >=0.7 && <0.9
+    , exceptions ==0.10.*
     , extra >=1.7 && <1.9
     , mtl >=2.2 && <2.4
     , network >=3.1 && <3.3
@@ -150,6 +151,7 @@ test-suite bolty-integration
     , bytestring >=0.11 && <0.13
     , crypton-connection >=0.3 && <0.5
     , data-default >=0.7 && <0.9
+    , exceptions ==0.10.*
     , extra >=1.7 && <1.9
     , mtl >=2.2 && <2.4
     , network >=3.1 && <3.3
@@ -204,6 +206,7 @@ test-suite bolty-test
     , bytestring
     , crypton-connection >=0.3 && <0.5
     , data-default >=0.7 && <0.9
+    , exceptions ==0.10.*
     , extra >=1.7 && <1.9
     , mtl >=2.2 && <2.4
     , network >=3.1 && <3.3

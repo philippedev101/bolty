@@ -17,7 +17,7 @@ module Database.Bolty.Pool
   , poolCounters
   ) where
 
-import           Control.Exception                (IOException, SomeException, bracket, mask, onException, try, fromException, throwIO)
+import           Control.Exception                (IOException, SomeException, bracket, mask, mask_, onException, try, fromException, throwIO)
 import           Data.Int                         (Int64)
 import           Data.IORef                       (IORef, newIORef, readIORef, atomicModifyIORef')
 import           Data.Pool                        (Pool)
@@ -27,7 +27,7 @@ import           GHC.Clock                        (getMonotonicTimeNSec)
 import           GHC.Stack                        (HasCallStack)
 
 import           Data.Kind                        (Type)
-import           Database.Bolty.Connection.Type   (Connection, ServerState(..), ValidatedConfig(..), Error(..))
+import           Database.Bolty.Connection.Type   (Connection(server_state), ServerState(..), ValidatedConfig(..), Error(..))
 import qualified Database.Bolty.Connection.Pipe   as P
 import           Database.Bolty.Connection.Pipe   (touchConnection, connectionLastActivity,
                                                    connectionServerIdleTimeout, connectionCreatedAt)
@@ -113,7 +113,12 @@ data BoltPool = BoltPool
   , bpMaxLifetimeNs  :: !Word64
   , bpActiveConns    :: !(IORef Int)
   , bpTotalAcqs      :: !(IORef Int)
-  , bpTotalWaitNs :: !(IORef Word64)
+  , bpTotalWaitNs    :: !(IORef Word64)
+  , bpCheckedOut     :: !(IORef [Connection])
+  -- ^ Strong references to connections checked out via 'acquireConnection',
+  -- preventing GHC GC from running underlying Socket finalizers in the same
+  -- GC cycle as a caller's stream/bracket finalizer before 'releaseConnection'
+  -- returns the connection to the pool.
   }
 
 
@@ -163,18 +168,22 @@ createPool cfg0 pc = do
                   effectiveIdle             -- idle timeout (seconds)
                   maxConnections            -- max resources
   pool <- Pool.newPool poolCfg
-  activeRef <- newIORef 0
-  acqRef    <- newIORef 0
-  waitRef   <- newIORef 0
+  activeRef     <- newIORef 0
+  acqRef        <- newIORef 0
+  waitRef       <- newIORef 0
+  checkedOutRef <- newIORef []
   pure BoltPool { bpPool = pool, bpMaxRetries = maxPingRetries
                 , bpRetryConfig = retryConfig, bpValidation = validationStrategy
                 , bpMaxLifetimeNs = maxLifetimeNs
-                , bpActiveConns = activeRef, bpTotalAcqs = acqRef, bpTotalWaitNs = waitRef }
+                , bpActiveConns = activeRef, bpTotalAcqs = acqRef, bpTotalWaitNs = waitRef
+                , bpCheckedOut = checkedOutRef }
 
 
 -- | Destroy the pool, closing all connections.
 destroyPool :: BoltPool -> IO ()
-destroyPool BoltPool{bpPool} = Pool.destroyAllResources bpPool
+destroyPool BoltPool{bpPool, bpCheckedOut} = do
+  atomicModifyIORef' bpCheckedOut $ \_ -> ([], ())
+  Pool.destroyAllResources bpPool
 
 
 -- | Acquire a healthy connection from the pool, run an action, then release it.
@@ -306,23 +315,39 @@ acquireConnection bp@BoltPool{bpPool, bpMaxRetries, bpValidation, bpMaxLifetimeN
             shouldPing <- needsPing bpValidation conn
             if shouldPing then P.ping conn else pure True) `onException` destroyAndDec
           if healthy
-            then pure CheckedOutConnection
-                  { cocConnection = conn, cocLocalPool = localPool, cocBoltPool = bp }
+            then do
+              atomicModifyIORef' (bpCheckedOut bp) $ \cs -> (conn : cs, ())
+              pure CheckedOutConnection
+                { cocConnection = conn, cocLocalPool = localPool, cocBoltPool = bp }
             else do
               destroyAndDec
               restore $ go (n - 1)
+
+
+-- | Strictly remove the first matching connection (by 'server_state' IORef
+-- pointer identity) so no thunk retains a reference to the removed connection.
+removeCheckedOut :: Connection -> [Connection] -> [Connection]
+removeCheckedOut target = go
+  where
+    targetRef = server_state target
+    go [] = []
+    go (c:cs)
+      | server_state c == targetRef = cs
+      | otherwise                   = let !rest = go cs in c : rest
 
 
 -- | Release a connection back to the pool after successful use.
 -- If the connection is no longer in 'Ready' state, it is destroyed instead
 -- so a broken or in-flight connection cannot poison the pool.
 releaseConnection :: CheckedOutConnection -> IO ()
-releaseConnection coc@CheckedOutConnection{cocConnection, cocLocalPool, cocBoltPool} = do
+releaseConnection coc@CheckedOutConnection{cocConnection, cocLocalPool, cocBoltPool} = mask_ $ do
   st <- P.getState cocConnection
   if st == Ready
     then do
       touchConnection cocConnection
       Pool.putResource cocLocalPool cocConnection
+      atomicModifyIORef' (bpCheckedOut cocBoltPool) $ \cs ->
+        let !cs' = removeCheckedOut cocConnection cs in (cs', ())
       atomicModifyIORef' (bpActiveConns cocBoltPool) $ \x -> (x - 1, ())
     else
       releaseConnectionOnError coc
@@ -331,7 +356,9 @@ releaseConnection coc@CheckedOutConnection{cocConnection, cocLocalPool, cocBoltP
 -- | Release a connection after an error, destroying it instead of returning
 -- it to the pool (since it may be in a bad state).
 releaseConnectionOnError :: CheckedOutConnection -> IO ()
-releaseConnectionOnError CheckedOutConnection{cocConnection, cocLocalPool, cocBoltPool} = do
+releaseConnectionOnError CheckedOutConnection{cocConnection, cocLocalPool, cocBoltPool} = mask_ $ do
+  atomicModifyIORef' (bpCheckedOut cocBoltPool) $ \cs ->
+    let !cs' = removeCheckedOut cocConnection cs in (cs', ())
   Pool.destroyResource (bpPool cocBoltPool) cocLocalPool cocConnection
   atomicModifyIORef' (bpActiveConns cocBoltPool) $ \x -> (x - 1, ())
 

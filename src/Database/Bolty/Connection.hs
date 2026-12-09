@@ -9,6 +9,10 @@ module Database.Bolty.Connection
   , queryPMetaIO
   , requestResponseRunIO
   , requestResponsePullIO
+  , requestRunStreamIO
+  , requestPullBatchIO
+  , requestDiscardIO
+  , fireStreamLogger
   , withTxMode
   ) where
 
@@ -18,10 +22,10 @@ import           Database.Bolty.AccessMode        (AccessMode)
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Connection.Type
 import           Database.Bolty.Logging
-import           Database.Bolty.Message.Request   (Begin(Begin))
 import           Database.Bolty.Record
 
 import           Control.Exception             (SomeException, onException, throwIO, try)
+import           Data.Int                      (Int64)
 import           Data.IORef                    (IORef, newIORef, readIORef, writeIORef)
 import           Data.Kind                     (Type)
 import           Data.Text                     (Text)
@@ -173,6 +177,151 @@ requestResponsePullIO conn = do
           pushGrowVec gv record
           go gv
 
+-- | Send RUN for a streaming query and receive the RUN response.
+-- Unlike 'requestResponseRunIO', inside an explicit transaction (@TXready@)
+-- the connection stays in @TXready@ once RUN completes because the wire is
+-- idle and Bolt 4+ allows interleaving statements via @qid@. For auto-commit
+-- queries (@Ready@), the connection transitions to @Streaming@.
+-- Returns @(runResponse, isExplicitTransaction)@.
+requestRunStreamIO :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO (SuccessRun, Bool)
+requestRunStreamIO conn cypher params = do
+  st <- P.getState conn
+  P.requireStateIO conn [Ready, TXready] "RUN"
+  let isExplicit = st == TXready
+      request = if isExplicit
+        then RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
+        else RRunAutoCommitTransaction $ mkRunAutoCommit cypher params
+  P.flushIO conn request
+  response <- P.fetchIO conn
+  case response of
+    RSuccess meta -> do
+      P.setState conn $ if isExplicit then TXready else Streaming
+      case makeResponseRunAutoCommitTransaction meta of
+        Left err -> throwIO $ WrongMessageFormat err
+        Right v  -> pure (v, isExplicit)
+    RIgnored -> do
+      P.safeReset conn
+      throwIO ResponseErrorIgnored
+    RFailure Failure{code, message} -> do
+      P.setState conn Failed
+      if isExplicit
+        then pure ()
+        else P.safeReset conn
+      throwIO $ ResponseErrorFailure code message
+    RRecord _ -> do
+      P.safeReset conn
+      throwIO ResponseErrorRecords
+
+-- | Pull a single batch of up to @batchSize@ records for an open stream cursor.
+-- @batchSize@ must be @> 0@ or @-1@ (pull all remaining records).
+--
+-- Once the batch's terminating @SUCCESS@ arrives, all wire frames for this
+-- @PULL@ are drained:
+--
+-- * Inside an explicit transaction (@isExplicit = True@), the connection
+--   returns to @TXready@ even when @has_more = true@, allowing interleaved
+--   secondary queries on the same connection via Bolt 4+ @qid@.
+-- * For auto-commit queries (@isExplicit = False@), the connection stays in
+--   @Streaming@ while @has_more = true@ and transitions to @Ready@ on the
+--   final batch.
+--
+-- Returns @(records, hasMore, finalMeta)@.
+requestPullBatchIO
+  :: HasCallStack
+  => Connection
+  -> Int64
+  -> Maybe Int64
+  -> Bool
+  -> IO (V.Vector Record, Bool, Maybe QueryMeta)
+requestPullBatchIO conn batchSize mQid isExplicit = do
+  if batchSize == 0 || batchSize < -1
+    then throwIO $ WrongMessageFormat "PULL fetchSize must be > 0 or -1"
+    else pure ()
+  if isExplicit
+    then do
+      P.requireStateIO conn [TXready] "PULL"
+      P.setState conn TXstreaming
+    else P.requireStateIO conn [Streaming] "PULL"
+  P.flushIO conn $ RPull Pull { n = batchSize, qid = mQid }
+  gv <- newGrowVec
+  go gv
+  where
+    go gv = do
+      response <- P.fetchIO conn
+      case response of
+        RRecord record -> do
+          pushGrowVec gv record
+          go gv
+        RSuccess meta -> do
+          let hasMore = case H.lookup "has_more" meta of
+                          Just hm -> case fromPs hm of
+                            Success True -> True
+                            _            -> False
+                          Nothing -> False
+          recs <- freezeGrowVec gv
+          if isExplicit
+            then P.setState conn TXready
+            else if hasMore
+              then pure ()
+              else P.setState conn Ready
+          if hasMore
+            then pure (recs, True, Nothing)
+            else case makeSuccessPull V.empty meta of
+              Left err                 -> throwIO $ WrongMessageFormat err
+              Right SuccessPull{infos} -> pure (recs, False, Just infos)
+        RIgnored -> do
+          P.safeReset conn
+          throwIO ResponseErrorIgnored
+        RFailure Failure{code, message} -> do
+          P.setState conn Failed
+          if isExplicit
+            then pure ()
+            else P.safeReset conn
+          throwIO $ ResponseErrorFailure code message
+
+-- | Discard all remaining records for an open stream cursor via Bolt @DISCARD@.
+-- Requires a clean wire boundary: @TXready@ for explicit transactions (since
+-- 'requestPullBatchIO' always returns to @TXready@ once a batch finishes) or
+-- @Streaming@ for auto-commit queries.
+-- Returns the final 'QueryMeta' and leaves the connection in @Ready@
+-- (auto-commit) or @TXready@ (explicit transaction).
+requestDiscardIO :: HasCallStack => Connection -> Maybe Int64 -> Bool -> IO QueryMeta
+requestDiscardIO conn mQid isExplicit = do
+  if isExplicit
+    then P.requireStateIO conn [TXready] "DISCARD"
+    else P.requireStateIO conn [Streaming] "DISCARD"
+  go
+  where
+    go = do
+      P.flushIO conn $ RDiscard Discard { n = -1, qid = mQid }
+      response <- P.fetchIO conn
+      case response of
+        RSuccess meta -> do
+          let hasMore = case H.lookup "has_more" meta of
+                          Just hm -> case fromPs hm of
+                            Success True -> True
+                            _            -> False
+                          Nothing -> False
+          if hasMore
+            then go
+            else do
+              P.setState conn $ if isExplicit then TXready else Ready
+              case makeSuccessPull V.empty meta of
+                Left err                 -> throwIO $ WrongMessageFormat err
+                Right SuccessPull{infos} -> pure infos
+        RIgnored -> do
+          P.safeReset conn
+          throwIO ResponseErrorIgnored
+        RFailure Failure{code, message} -> do
+          P.setState conn Failed
+          if isExplicit
+            then pure ()
+            else P.safeReset conn
+          throwIO $ ResponseErrorFailure code message
+        RRecord _ -> do
+          P.safeReset conn
+          throwIO ResponseErrorRecords
+
 -- | Run a parameterized query, returning column names alongside records.
 queryPWithFieldsIO :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record)
 queryPWithFieldsIO conn cypher params = do
@@ -263,15 +412,15 @@ timedQuery conn cypher params = do
 
   -- Receive PULL responses
   gv <- newGrowVec
-  pullResp <- pullRecords conn gv
+  pullResp <- pullRecords conn (successQid runResp) gv
   t1 <- getMonotonicTimeNSec
   traceEventIO "STOP boltWireIO"
   pure (runResp, pullResp, t1 - t0)
 
 -- | Pull all records from an in-progress pipelined query.
 -- The initial PULL has already been sent; this receives responses and handles has_more pagination.
-pullRecords :: HasCallStack => Connection -> GrowVec Record -> IO SuccessPull
-pullRecords conn gv = do
+pullRecords :: HasCallStack => Connection -> Maybe Int64 -> GrowVec Record -> IO SuccessPull
+pullRecords conn mQid gv = do
   response <- P.fetchIO conn
   case response of
     RSuccess meta -> do
@@ -281,9 +430,9 @@ pullRecords conn gv = do
                          _            -> False
                        Nothing -> False
       if has_more then do
-        let pull = Pull { n = conn.fetchSize, qid = Nothing }
+        let pull = Pull { n = conn.fetchSize, qid = mQid }
         P.flushIO conn $ RPull pull
-        pullRecords conn gv
+        pullRecords conn mQid gv
       else do
         recs <- freezeGrowVec gv
         st <- P.getState conn
@@ -305,7 +454,7 @@ pullRecords conn gv = do
       throwIO $ ResponseErrorFailure code message
     RRecord record -> do
       pushGrowVec gv record
-      pullRecords conn gv
+      pullRecords conn mQid gv
 
 -- | Fire the query logger callback if configured.
 fireLogger :: Connection -> T.Text -> H.HashMap T.Text Ps -> SuccessRun -> SuccessPull -> Word64 -> IO ()
@@ -321,9 +470,35 @@ fireLogger Connection{queryLogger} cypher params runResp SuccessPull{records, in
       , qlClientTime  = fromIntegral clientNs / 1_000_000
       } infos
 
+-- | Fire the query logger and notification handler for a streaming query.
+fireStreamLogger
+  :: Connection
+  -> T.Text
+  -> H.HashMap T.Text Ps
+  -> SuccessRun
+  -> Int
+  -> QueryMeta
+  -> Word64
+  -> IO ()
+fireStreamLogger conn@Connection{queryLogger} cypher params runResp rowCount infos clientNs = do
+  case queryLogger of
+    Nothing -> pure ()
+    Just logger -> logger QueryLog
+      { qlCypher      = cypher
+      , qlParameters  = params
+      , qlRowCount    = rowCount
+      , qlServerFirst = successTFirst runResp
+      , qlServerLast  = t_last infos
+      , qlClientTime  = fromIntegral clientNs / 1_000_000
+      } infos
+  fireNotificationsMeta conn infos
+
 -- | Fire the notification handler for each parsed notification, if configured.
 fireNotifications :: Connection -> SuccessPull -> IO ()
-fireNotifications Connection{notificationHandler} SuccessPull{infos = QueryMeta{parsedNotifications}} =
+fireNotifications conn SuccessPull{infos} = fireNotificationsMeta conn infos
+
+fireNotificationsMeta :: Connection -> QueryMeta -> IO ()
+fireNotificationsMeta Connection{notificationHandler} QueryMeta{parsedNotifications} =
   case notificationHandler of
     Nothing      -> pure ()
     Just handler -> V.mapM_ handler parsedNotifications

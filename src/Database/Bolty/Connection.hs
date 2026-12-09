@@ -10,6 +10,7 @@ module Database.Bolty.Connection
   , requestResponseRunIO
   , requestResponsePullIO
   , requestRunStreamIO
+  , requestRunStreamWithModeIO
   , requestPullBatchIO
   , requestDiscardIO
   , fireStreamLogger
@@ -18,7 +19,7 @@ module Database.Bolty.Connection
 
 import Prelude
 
-import           Database.Bolty.AccessMode        (AccessMode)
+import           Database.Bolty.AccessMode        (AccessMode(..))
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Connection.Type
 import           Database.Bolty.Logging
@@ -177,20 +178,30 @@ requestResponsePullIO conn = do
           pushGrowVec gv record
           go gv
 
--- | Send RUN for a streaming query and receive the RUN response.
+-- | Send RUN for a streaming query and receive the RUN response (defaulting to
+-- 'WriteAccess' for auto-commit queries).
+requestRunStreamIO :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO (SuccessRun, Bool)
+requestRunStreamIO conn = requestRunStreamWithModeIO conn WriteAccess
+
+-- | Send RUN for a streaming query with an explicit 'AccessMode' (used for
+-- auto-commit queries; inside an explicit transaction, the transaction's own
+-- @BEGIN@ mode applies).
+--
 -- Unlike 'requestResponseRunIO', inside an explicit transaction (@TXready@)
 -- the connection stays in @TXready@ once RUN completes because the wire is
 -- idle and Bolt 4+ allows interleaving statements via @qid@. For auto-commit
 -- queries (@Ready@), the connection transitions to @Streaming@.
 -- Returns @(runResponse, isExplicitTransaction)@.
-requestRunStreamIO :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO (SuccessRun, Bool)
-requestRunStreamIO conn cypher params = do
+requestRunStreamWithModeIO
+  :: HasCallStack
+  => Connection -> AccessMode -> Text -> H.HashMap Text Ps -> IO (SuccessRun, Bool)
+requestRunStreamWithModeIO conn accessMode cypher params = do
   st <- P.getState conn
   P.requireStateIO conn [Ready, TXready] "RUN"
   let isExplicit = st == TXready
       request = if isExplicit
         then RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
-        else RRunAutoCommitTransaction $ mkRunAutoCommit cypher params
+        else RRunAutoCommitTransaction $ mkRunAutoCommitWithMode accessMode cypher params
   P.flushIO conn request
   response <- P.fetchIO conn
   case response of

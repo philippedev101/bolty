@@ -7,7 +7,7 @@ module Database.Bolty.Message.Request
   , Logon(..)
   , TelemetryApi(..)
   , RunExplicitTransaction(..)
-  , RunAutoCommitTransaction(..), defaultRunAutoCommitTransaction, mkRunAutoCommit
+  , RunAutoCommitTransaction(..), defaultRunAutoCommitTransaction, mkRunAutoCommit, mkRunAutoCommitWithMode
   , Discard(..), defaultDiscard
   , Begin(..)
   , Pull(..), defaultPull
@@ -158,16 +158,21 @@ defaultRunAutoCommitTransaction = RunAutoCommitTransaction
   , imp_user    = Nothing
   }
 
--- | Build a 'RunAutoCommitTransaction' with the given query and parameters.
+-- | Build a 'RunAutoCommitTransaction' with the given query and parameters
+-- (defaulting to 'WriteAccess').
 mkRunAutoCommit :: T.Text -> H.HashMap T.Text Ps -> RunAutoCommitTransaction
-mkRunAutoCommit q p = RunAutoCommitTransaction
+mkRunAutoCommit = mkRunAutoCommitWithMode WriteAccess
+
+-- | Build a 'RunAutoCommitTransaction' with an explicit 'AccessMode'.
+mkRunAutoCommitWithMode :: AccessMode -> T.Text -> H.HashMap T.Text Ps -> RunAutoCommitTransaction
+mkRunAutoCommitWithMode m q p = RunAutoCommitTransaction
   { query       = q
   , parameters  = p
   , extra       = defaultRunExtra
   , bookmarks   = V.empty
   , tx_timeout  = Nothing
   , tx_metadata = H.empty
-  , mode        = WriteAccess
+  , mode        = m
   , db          = Nothing
   , imp_user    = Nothing
   }

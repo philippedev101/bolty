@@ -17,7 +17,7 @@ module Database.Bolty.Pool
   , poolCounters
   ) where
 
-import           Control.Exception                (IOException, SomeException, mask, try, fromException, throwIO)
+import           Control.Exception                (IOException, SomeException, bracket, mask, onException, try, fromException, throwIO)
 import           Data.Int                         (Int64)
 import           Data.IORef                       (IORef, newIORef, readIORef, atomicModifyIORef')
 import           Data.Pool                        (Pool)
@@ -27,7 +27,7 @@ import           GHC.Clock                        (getMonotonicTimeNSec)
 import           GHC.Stack                        (HasCallStack)
 
 import           Data.Kind                        (Type)
-import           Database.Bolty.Connection.Type   (Connection, ValidatedConfig(..), Error(..))
+import           Database.Bolty.Connection.Type   (Connection, ServerState(..), ValidatedConfig(..), Error(..))
 import qualified Database.Bolty.Connection.Pipe   as P
 import           Database.Bolty.Connection.Pipe   (touchConnection, connectionLastActivity,
                                                    connectionServerIdleTimeout, connectionCreatedAt)
@@ -138,8 +138,13 @@ createPool cfg0 pc = do
   let PoolConfig{maxConnections, idleTimeout, maxPingRetries, retryConfig, validationStrategy, fetchSize = fs, maxLifetime} = pc
   let cfg = cfg0 { Database.Bolty.Connection.Type.fetchSize = fs }
   -- Probe a connection to discover the server's idle timeout hint.
-  probe <- P.connect cfg
-  let serverHint = connectionServerIdleTimeout probe
+  -- If the server is unreachable at pool creation time, fall back to the
+  -- configured timeouts so checkout callers can observe/handle connect errors.
+  probeRes <- try @SomeException $
+    bracket (P.connect cfg) P.close (pure . connectionServerIdleTimeout)
+  let serverHint = case probeRes of
+        Right hint -> hint
+        Left _     -> Nothing
   let effectiveIdle = case serverHint of
         Just serverSecs | serverSecs > 5 ->
           min idleTimeout (fromIntegral (serverSecs - 5))
@@ -151,7 +156,6 @@ createPool cfg0 pc = do
           min maxLifetime (fromIntegral serverSecs * 2)
         _ -> maxLifetime
   let maxLifetimeNs = round (effectiveMaxLifetime * 1_000_000_000) :: Word64
-  P.close probe
   let poolCfg = Pool.setNumStripes (Just 1)
               $ Pool.defaultPoolConfig
                   (P.connect cfg)           -- create
@@ -206,8 +210,17 @@ withConnection BoltPool{bpPool, bpMaxRetries, bpValidation, bpMaxLifetimeNs, bpA
               result <- try $ restore (action conn)
               case result of
                 Right x -> do
-                  touchConnection conn
-                  Pool.putResource localPool conn
+                  st <- P.getState conn
+                  if st == Ready
+                    then do
+                      touchConnection conn
+                      Pool.putResource localPool conn
+                    else
+                      -- Action returned normally (e.g. caught an error via try)
+                      -- but left the connection in a non-Ready state (Defunct,
+                      -- Failed, Streaming, TXready, etc.). Discard it rather
+                      -- than poisoning the pool.
+                      Pool.destroyResource bpPool localPool conn
                   decActive
                   pure x
                 Left (e :: SomeException)
@@ -233,6 +246,7 @@ withConnection BoltPool{bpPool, bpMaxRetries, bpValidation, bpMaxLifetimeNs, bpA
     isConnectionError e
       | Just (_ :: IOException) <- fromException e = True
       | Just (NonboltyError _)  <- fromException e = True
+      | Just (TimeOut _)        <- fromException e = True
       | otherwise = False
 
 
@@ -270,39 +284,48 @@ acquireConnection bp@BoltPool{bpPool, bpMaxRetries, bpValidation, bpMaxLifetimeN
     go (bpMaxRetries + 1)
   where
     go 0 = fail "acquireConnection: no healthy connection available"
-    go n = do
+    go n = mask $ \restore -> do
       t0 <- getMonotonicTimeNSec
       (conn, localPool) <- Pool.takeResource bpPool
       t1 <- getMonotonicTimeNSec
       atomicModifyIORef' bpActiveConns $ \x -> (x + 1, ())
       atomicModifyIORef' bpTotalAcqs $ \x -> (x + 1, ())
       atomicModifyIORef' bpTotalWaitNs $ \x -> (x + (t1 - t0), ())
+      let destroyAndDec = do
+            Pool.destroyResource bpPool localPool conn
+            atomicModifyIORef' bpActiveConns $ \x -> (x - 1, ())
       -- Check max lifetime: discard connections that have been alive too long.
       -- Does not consume a retry — the replacement from the pool will be fresh.
       let age = t1 - connectionCreatedAt conn
       if age > bpMaxLifetimeNs
         then do
-          Pool.destroyResource bpPool localPool conn
-          atomicModifyIORef' bpActiveConns $ \x -> (x - 1, ())
-          go n
+          destroyAndDec
+          restore $ go n
         else do
-          shouldPing <- needsPing bpValidation conn
-          healthy <- if shouldPing then P.ping conn else pure True
+          healthy <- (restore $ do
+            shouldPing <- needsPing bpValidation conn
+            if shouldPing then P.ping conn else pure True) `onException` destroyAndDec
           if healthy
             then pure CheckedOutConnection
                   { cocConnection = conn, cocLocalPool = localPool, cocBoltPool = bp }
             else do
-              Pool.destroyResource bpPool localPool conn
-              atomicModifyIORef' bpActiveConns $ \x -> (x - 1, ())
-              go (n - 1)
+              destroyAndDec
+              restore $ go (n - 1)
 
 
 -- | Release a connection back to the pool after successful use.
+-- If the connection is no longer in 'Ready' state, it is destroyed instead
+-- so a broken or in-flight connection cannot poison the pool.
 releaseConnection :: CheckedOutConnection -> IO ()
-releaseConnection CheckedOutConnection{cocConnection, cocLocalPool, cocBoltPool} = do
-  touchConnection cocConnection
-  Pool.putResource cocLocalPool cocConnection
-  atomicModifyIORef' (bpActiveConns cocBoltPool) $ \x -> (x - 1, ())
+releaseConnection coc@CheckedOutConnection{cocConnection, cocLocalPool, cocBoltPool} = do
+  st <- P.getState cocConnection
+  if st == Ready
+    then do
+      touchConnection cocConnection
+      Pool.putResource cocLocalPool cocConnection
+      atomicModifyIORef' (bpActiveConns cocBoltPool) $ \x -> (x - 1, ())
+    else
+      releaseConnectionOnError coc
 
 
 -- | Release a connection after an error, destroying it instead of returning

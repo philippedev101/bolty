@@ -22,9 +22,9 @@ module Database.Bolty.Session
 import           Control.Concurrent             (threadDelay)
 import           Control.Exception              (SomeException, fromException, onException,
                                                  throwIO, try)
-import           Control.Monad                  (when)
+import           Control.Monad                  (unless, void)
 import qualified Data.HashMap.Lazy              as H
-import           Data.IORef                     (IORef, newIORef, readIORef, writeIORef)
+import           Data.IORef                     (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import           Data.Kind                      (Type)
 import           Data.Text                      (Text)
 import qualified Data.Vector                    as V
@@ -168,7 +168,7 @@ managedTransaction Session{sPool, sBookmarks, sConfig, sRetry, sTelemetrySent} m
       maxD = maxDelay sRetry
   in go maxR initD maxD
   where
-    go 0 _ _    = attempt
+    go n _ _ | n <= 0 = attempt
     go n delay maxD = do
       result <- try attempt
       case result of
@@ -192,15 +192,15 @@ managedTransaction Session{sPool, sBookmarks, sConfig, sRetry, sTelemetrySent} m
         -- Run the user's action, rollback on error
         result <- action conn `onException` P.tryRollback conn
         -- Commit and extract bookmark
-        mbBookmark <- P.commitTx conn
+        mbBookmark <- P.commitTx conn `onException` P.tryRollback conn
         case mbBookmark of
           Just bm -> updateBookmark sBookmarks bm
           Nothing -> pure ()
-        -- Send telemetry after first successful managed transaction
-        sent <- readIORef sTelemetrySent
-        when (not sent) $ do
-          writeIORef sTelemetrySent True
-          P.sendTelemetry conn ManagedTransactions
+        -- Send best-effort telemetry after first successful managed transaction;
+        -- never fail or retry an already-committed transaction if telemetry errors.
+        alreadySent <- atomicModifyIORef' sTelemetrySent (\s -> (True, s))
+        unless alreadySent $
+          void $ try @SomeException (P.sendTelemetry conn ManagedTransactions)
         pure result
 
     invalidatePool (RoutedPool rp) = invalidateRoutingTable rp

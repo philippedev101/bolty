@@ -31,23 +31,27 @@ import           Database.Bolty.Value.Type        (Node(..), Relationship(..), U
                                                   , DateTime(..), DateTimeZoneId(..), LocalDateTime(..)
                                                   , Duration(..), Point2D(..), Point3D(..))
 import           Database.Bolty.Message.Request    (Request(..), Hello(..), Route(..), RouteExtra(..)
-                                                  , Begin(..), RunExtra(..)
-                                                  , RunAutoCommitTransaction(..)
+                                                  , Begin(..), RunExtra(..), defaultRunExtra
+                                                  , RunAutoCommitTransaction(..), mkRunAutoCommit
+                                                  , RunExplicitTransaction(..)
                                                   , Logon(..), TelemetryApi(..)
                                                   , Pull(..), defaultPull)
 import           Database.Bolty.Message.Response   (Response(..), RoutingTable(..), parseRoutingTable, extractBookmark, QueryMeta(..))
 import qualified Database.Bolty.Message.Response   as Resp
 import qualified Data.Aeson.KeyMap                 as KM
+import           Database.Bolty.Connection.Pipe    (versionAccepted, chunkMessage)
+import           Database.Bolty.Connection.Version (boltVersionsToSpec)
 import           Database.Bolty.Routing            (parseAddress)
 import           Database.Bolty.Session            (newBookmarkManager, getBookmarks, updateBookmark)
 import           Database.Bolty.Decode            (psToBolt, boltToPs)
-import           Database.Bolty.Value.Helpers      (sigLocalDateTime, supportsLogonLogoff, supportsTelemetry)
+import           Database.Bolty.Value.Helpers      (sigLocalDateTime, supportsLogonLogoff, supportsTelemetry, isTinyInt, isIntX)
 
 import           Control.Exception                 (IOException, SomeException, fromException, toException)
 import qualified Data.Aeson                        as Aeson
 import           Data.Aeson                        (fromJSON, toJSON)
 import qualified Data.Aeson.Types                  as Aeson (Result(..), parseEither)
 import qualified Data.ByteString                   as BS
+import qualified Data.ByteString.Lazy              as BSL
 import qualified Data.Vector.Mutable               as MV
 import           Test.QuickCheck                   (Arbitrary(..), Gen, Result, oneof, listOf,
                                                     quickCheckResult, isSuccess, property,
@@ -446,20 +450,14 @@ accessModeTests = describe "AccessMode" $ do
       R.Success r  -> expectationFailure $ "Expected Error, got mode=" <> show ((r :: RunExtra).mode)
 
   -- Third lookupMode callsite: the autocommit RUN decoder (fromPsToRunRequest).
-  -- Routes through PsStructure 0x10 + the metadata-keys gate that picks the
-  -- autocommit branch over the explicit-tx branch.
+  -- Bolt wire format for RUN (0x10) is a 3-field structure: [query, params, extra].
   it "Autocommit RUN decoder accepts absent \"mode\" and defaults to WriteAccess" $ do
-    let runDict = PsDictionary $ H.fromList
-          [ ("query", PsString "RETURN 1")
-          , ("parameters", PsDictionary H.empty)
-          , ("extra", PsDictionary $ H.fromList
-              [ ("bookmarks", toPs (V.empty :: V.Vector T.Text))
-              , ("tx_metadata", PsDictionary H.empty)
-              ])
-          , ("bookmarks", toPs (V.empty :: V.Vector T.Text))  -- forces autocommit branch
+    let extraDict = PsDictionary $ H.fromList
+          [ ("bookmarks", toPs (V.empty :: V.Vector T.Text))
           , ("tx_metadata", PsDictionary H.empty)
           ]
-    case (fromPs (PsStructure 0x10 (V.singleton runDict)) :: R.Result Request) of
+        runFields = V.fromList [PsString "RETURN 1", PsDictionary H.empty, extraDict]
+    case (fromPs (PsStructure 0x10 runFields) :: R.Result Request) of
       R.Success (RRunAutoCommitTransaction rac) ->
         (rac :: RunAutoCommitTransaction).mode `shouldBe` WriteAccess
       R.Success _ ->
@@ -2586,6 +2584,265 @@ assertQC r
   | otherwise   = expectationFailure $ "QuickCheck: " <> show r
 
 
+-- = Protocol, encoding, chunking, and decoding audit regression tests
+
+protocolAuditTests :: TopSpec
+protocolAuditTests = describe "Protocol & audit regressions" $ do
+
+  describe "Handshake versionAccepted" $ do
+    let specs = case boltVersionsToSpec [Version 4 5, Version 3 5, Version 2 5, Version 1 5, Version 0 5, Version 4 4] of
+                  Val.Success ws -> ws
+                  Val.Failure e  -> error (show e)
+
+    it "rejects 0x00000000 (server handshake rejection) even when specs are zero-padded" $ do
+      versionAccepted 0 specs `shouldBe` False
+
+    it "rejects responses with non-zero upper 16 bits (e.g. HTTP response)" $ do
+      -- 0x48545450 = "HTTP", and also upper garbage over valid major/minor 5.4
+      versionAccepted 0x48545450 specs `shouldBe` False
+      versionAccepted 0x00010405 specs `shouldBe` False
+      versionAccepted 0x01000405 specs `shouldBe` False
+
+    it "accepts negotiated versions inside offered ranges and rejects outside" $ do
+      versionAccepted 0x00000405 specs `shouldBe` True   -- 5.4
+      versionAccepted 0x00000005 specs `shouldBe` True   -- 5.0
+      versionAccepted 0x00000404 specs `shouldBe` True   -- 4.4
+      versionAccepted 0x00000304 specs `shouldBe` False  -- 4.3 (not offered)
+      versionAccepted 0x00000505 specs `shouldBe` False  -- 5.5 (not offered)
+
+    it "handles range > minor without Word8 underflow" $ do
+      -- Malformed spec with major=5, minor=1, range=5
+      versionAccepted 0x00000005 [0x00050105] `shouldBe` True
+      versionAccepted 0x00000205 [0x00050105] `shouldBe` False
+
+  describe "Version error formatting and deduplication" $ do
+    it "formats rejected version numerically (not raw byte string)" $ do
+      case boltVersionsToSpec [Version 0 3] of
+        Val.Failure [err] -> T.isPrefixOf "3.0:" err `shouldBe` True
+        other             -> expectationFailure $ "Expected single Failure, got: " <> show other
+
+    it "deduplicates repeated versions in boltVersionsToSpec" $ do
+      let v1 = boltVersionsToSpec [Version 4 5, Version 4 5, Version 3 5, Version 3 5]
+          v2 = boltVersionsToSpec [Version 4 5, Version 3 5]
+      v1 `shouldBe` v2
+
+  describe "Bolt chunk framing (chunkMessage)" $ do
+    let unchunk :: BS.ByteString -> Either String BS.ByteString
+        unchunk bs0 = go [] bs0
+          where
+            go acc bs
+              | BS.length bs < 2 = Left "truncated chunk header"
+              | otherwise =
+                  let hi = fromIntegral (BS.index bs 0) :: Int
+                      lo = fromIntegral (BS.index bs 1) :: Int
+                      sz = hi * 256 + lo
+                      rest = BS.drop 2 bs
+                  in if sz == 0
+                       then if BS.null rest
+                              then Right (BS.concat (reverse acc))
+                              else Left "trailing bytes after 0x0000 terminator"
+                       else if BS.length rest < sz
+                              then Left "truncated chunk body"
+                              else go (BS.take sz rest : acc) (BS.drop sz rest)
+
+    it "frames single-chunk payload (< 65,535 bytes) with header + 0x0000" $ do
+      let payload = BS.replicate 100 0x41
+          framed = chunkMessage (BSL.fromStrict payload)
+      BS.take 2 framed `shouldBe` BS.pack [0x00, 0x64]
+      BS.drop (BS.length framed - 2) framed `shouldBe` BS.pack [0x00, 0x00]
+      unchunk framed `shouldBe` Right payload
+
+    it "frames exact 65,535-byte boundary as 1 full chunk + 0x0000" $ do
+      let payload = BS.replicate 65535 0x42
+          framed = chunkMessage (BSL.fromStrict payload)
+      BS.length framed `shouldBe` (2 + 65535 + 2)
+      BS.take 2 framed `shouldBe` BS.pack [0xFF, 0xFF]
+      BS.drop (BS.length framed - 2) framed `shouldBe` BS.pack [0x00, 0x00]
+      unchunk framed `shouldBe` Right payload
+
+    it "frames 65,536-byte payload as 2 chunks (0xFFFF + 0x0001 + 0x0000)" $ do
+      let payload = BS.replicate 65536 0x43
+          framed = chunkMessage (BSL.fromStrict payload)
+      BS.length framed `shouldBe` (2 + 65535 + 2 + 1 + 2)
+      BS.take 2 framed `shouldBe` BS.pack [0xFF, 0xFF]
+      BS.take 2 (BS.drop (2 + 65535) framed) `shouldBe` BS.pack [0x00, 0x01]
+      BS.drop (BS.length framed - 2) framed `shouldBe` BS.pack [0x00, 0x00]
+      unchunk framed `shouldBe` Right payload
+
+    it "frames 150,000-byte payload as 3 chunks and unchunks losslessly" $ do
+      let payload = BS.pack [fromIntegral (i `mod` 251) | i <- [0 .. 149999 :: Int]]
+          framed = chunkMessage (BSL.fromStrict payload)
+      -- 150000 = 65535 + 65535 + 18930
+      BS.length framed `shouldBe` (2 + 65535 + 2 + 65535 + 2 + 18930 + 2)
+      unchunk framed `shouldBe` Right payload
+
+  describe "PackStream instances for UserAgent, Routing, Begin, and RUN" $ do
+    it "UserAgent pack'/unpack' round-trips as valid PackStream string" $ do
+      let ua = UserAgent "bolty" "2.0"
+          enc = pack' ua
+      BS.head enc `shouldBe` 0x89  -- TINY_STRING length 9 ("bolty/2.0")
+      (unpack' enc == Right ua) `shouldBe` True
+
+    it "Routing round-trips for NoRouting, Routing, and RoutingSpec" $ do
+      let r0 = NoRouting
+          r1 = Routing
+          r2 = RoutingSpec "core1:7687" H.empty
+          r3 = RoutingSpec "core1:7687" (H.singleton "region" "eu")
+      ((fromPs (toPs r0) :: R.Result Routing) == R.Success r0) `shouldBe` True
+      ((fromPs (toPs r1) :: R.Result Routing) == R.Success r1) `shouldBe` True
+      ((fromPs (toPs r2) :: R.Result Routing) == R.Success r2) `shouldBe` True
+      ((fromPs (toPs r3) :: R.Result Routing) == R.Success r3) `shouldBe` True
+
+    it "Begin omits Nothing optional fields instead of sending PsNull" $ do
+      let b = Begin V.empty Nothing H.empty WriteAccess Nothing Nothing
+      case toPs b of
+        PsDictionary m -> do
+          H.member "tx_timeout" m `shouldBe` False
+          H.member "db" m `shouldBe` False
+          H.member "imp_user" m `shouldBe` False
+          H.lookup "mode" m `shouldBe` Just (PsString "w")
+        other -> expectationFailure $ "Expected PsDictionary, got: " <> show other
+      unpack' (pack' b) `shouldBe` Right (toPs b)
+
+    it "RunAutoCommitTransaction omits Nothing db/tx_timeout/imp_user and round-trips as 3-field 0x10" $ do
+      let req = RRunAutoCommitTransaction (mkRunAutoCommit "RETURN 1" H.empty)
+      case toPs req of
+        PsStructure 0x10 fs -> do
+          V.length fs `shouldBe` 3
+          case fs V.! 2 of
+            PsDictionary extra -> do
+              H.member "db" extra `shouldBe` False
+              H.member "tx_timeout" extra `shouldBe` False
+              H.member "imp_user" extra `shouldBe` False
+            other -> expectationFailure $ "Expected extra dict, got: " <> show other
+        other -> expectationFailure $ "Expected 3-field 0x10 structure, got: " <> show other
+      case (unpack' (pack' req) :: Either T.Text Request) of
+        Right (RRunAutoCommitTransaction rac) -> do
+          rac.query `shouldBe` "RETURN 1"
+          rac.mode `shouldBe` WriteAccess
+        other -> expectationFailure $ "Expected RRunAutoCommitTransaction, got other"
+
+    it "RunExplicitTransaction emits empty extra dict {} and round-trips" $ do
+      let req = RRunExplicitTransaction (RunExplicitTransaction "RETURN 1" H.empty defaultRunExtra)
+      case toPs req of
+        PsStructure 0x10 fs -> do
+          V.length fs `shouldBe` 3
+          fs V.! 2 `shouldBe` PsDictionary H.empty
+        other -> expectationFailure $ "Expected 3-field 0x10 structure, got: " <> show other
+      case (unpack' (pack' req) :: Either T.Text Request) of
+        Right (RRunExplicitTransaction rx) -> rx.query `shouldBe` "RETURN 1"
+        _ -> expectationFailure "Expected RRunExplicitTransaction"
+
+  describe "IPv6 parseAddress" $ do
+    it "parses bracketed IPv6 with and without port" $ do
+      parseAddress "[::1]:7687" `shouldBe` ("::1", 7687)
+      parseAddress "[::1]:9999" `shouldBe` ("::1", 9999)
+      parseAddress "[::1]"      `shouldBe` ("::1", 7687)
+      parseAddress "[2001:db8::1]:7688" `shouldBe` ("2001:db8::1", 7688)
+
+  describe "Temporal & field decoders" $ do
+    it "utcTime preserves nanoseconds on BoltDateTime, BoltDateTimeZoneId, BoltLocalDateTime" $ do
+      (show <$> runDecode utcTime (BoltDateTime (DateTime 1705321800 123456789 3600)))
+        `shouldBe` Right "2024-01-15 12:30:00.123456789 UTC"
+      (show <$> runDecode utcTime (BoltDateTimeZoneId (DateTimeZoneId 1705321800 500000000 "Europe/Paris")))
+        `shouldBe` Right "2024-01-15 12:30:00.5 UTC"
+      (show <$> runDecode utcTime (BoltLocalDateTime (LocalDateTime 1705321800 1000)))
+        `shouldBe` Right "2024-01-15 12:30:00.000001 UTC"
+
+    it "day decodes native BoltDate" $ do
+      (show <$> runDecode day (BoltDate (Date 19737))) `shouldBe` Right "2024-01-15"
+
+    it "timeOfDay decodes native BoltLocalTime and BoltTime" $ do
+      (show <$> runDecode timeOfDay (BoltLocalTime (LocalTime 45000123456789)))
+        `shouldBe` Right "12:30:00.123456789"
+      (show <$> runDecode timeOfDay (BoltTime (Time 45000000000000 3600)))
+        `shouldBe` Right "12:30:00"
+
+    it "field returns IndexOutOfBounds when record is shorter than columns" $ do
+      let cols = V.fromList ["a", "b"]
+          shortRec = V.fromList [BoltInteger 1]
+      decodeRow (field "b" int64) cols shortRec `shouldBe` Left (IndexOutOfBounds 1 1)
+
+  describe "Stats implicit containsUpdates" $ do
+    it "derives containsUpdates=True when counters > 0 and contains-updates key is omitted" $ do
+      let statsPs = PsDictionary (H.singleton "nodes-created" (PsInteger 1))
+      case parseStats (Just statsPs) of
+        Just qs -> do
+          nodesCreated qs `shouldBe` 1
+          containsUpdates qs `shouldBe` True
+        Nothing -> expectationFailure "Expected Just QueryStats"
+
+    it "derives containsSystemUpdates=True when system-updates > 0 and flag is omitted" $ do
+      let statsPs = PsDictionary (H.singleton "system-updates" (PsInteger 1))
+      case parseStats (Just statsPs) of
+        Just qs -> containsSystemUpdates qs `shouldBe` True
+        Nothing -> expectationFailure "Expected Just QueryStats"
+
+  describe "Value.Helpers range checks" $ do
+    it "isTinyInt includes 127 and -16, excludes 128 and -17" $ do
+      isTinyInt (127 :: Int)   `shouldBe` True
+      isTinyInt (-16 :: Int)   `shouldBe` True
+      isTinyInt (128 :: Int)   `shouldBe` False
+      isTinyInt (-17 :: Int)   `shouldBe` False
+
+    it "isIntX includes 2^(p-1)-1 and -2^(p-1), excludes 2^(p-1)" $ do
+      isIntX (8 :: Int) 127    `shouldBe` True
+      isIntX (8 :: Int) (-128) `shouldBe` True
+      isIntX (8 :: Int) 128    `shouldBe` False
+      isIntX (8 :: Int) (-129) `shouldBe` False
+
+  describe "parsePs signed 64-bit boundary (2^63) and huge exponent safety" $ do
+    it "falls back to PsFloat for 2^63 instead of silently wrapping negative" $ do
+      let twoTo63 = "9223372036854775808"  -- 2^63 = Int64 maxBound + 1
+      case Aeson.eitherDecodeStrict (TE.encodeUtf8 (T.pack twoTo63)) of
+        Left err -> expectationFailure $ "JSON parse failed: " <> err
+        Right v  -> case Aeson.parseEither parsePs v of
+          Right (PsFloat d) -> (d > 0) `shouldBe` True
+          Right other       -> expectationFailure $ "Expected positive PsFloat, got: " <> show other
+          Left err          -> expectationFailure err
+
+    it "handles huge JSON exponent (1e100000000) in O(1) without OOM" $ do
+      case Aeson.eitherDecodeStrict (TE.encodeUtf8 "1e100000000") of
+        Left err -> expectationFailure $ "JSON parse failed: " <> err
+        Right v  -> do
+          case Aeson.parseEither parsePs v of
+            Right (PsFloat d) -> isInfinite d `shouldBe` True
+            other             -> expectationFailure $ "Expected PsFloat Infinity, got: " <> show other
+          case fromJSON v :: Aeson.Result Bolt of
+            Aeson.Success (BoltFloat d) -> isInfinite d `shouldBe` True
+            other                       -> expectationFailure $ "Expected BoltFloat Infinity, got: " <> show other
+
+  describe "Response metadata optional fields" $ do
+    it "makeSuccessPull accepts absent optional t_last/type/db and rejects mistyped fields" $ do
+      case Resp.makeSuccessPull V.empty H.empty of
+        Right sp -> do
+          let qi = Resp.infos sp
+          qi.t_last `shouldBe` 0
+          qi.type_  `shouldBe` ""
+          qi.db     `shouldBe` ""
+        Left e -> expectationFailure $ "Expected Right, got: " <> T.unpack e
+      case Resp.makeSuccessPull V.empty (H.singleton "t_last" (PsString "bad")) of
+        Left _  -> pure ()
+        Right _ -> expectationFailure "Expected Left for mistyped t_last"
+
+    it "makeResponseRunAutoCommitTransaction parses qid into ExplicitTransaction and defaults absent fields" $ do
+      case Resp.makeResponseRunAutoCommitTransaction H.empty of
+        Right (Resp.AutoCommitTransaction r) -> do
+          r.fields  `shouldBe` V.empty
+          r.t_first `shouldBe` 0
+        _ -> expectationFailure "Expected AutoCommitTransaction with defaults"
+      let meta = H.fromList
+            [ ("fields", PsList (V.singleton (PsString "x")))
+            , ("t_first", PsInteger 5)
+            , ("qid", PsInteger 7)
+            ]
+      case Resp.makeResponseRunAutoCommitTransaction meta of
+        Right (Resp.ExplicitTransaction r) -> do
+          r.qid     `shouldBe` 7
+          r.t_first `shouldBe` 5
+        _ -> expectationFailure "Expected ExplicitTransaction with qid=7"
+
+
 -- = Main
 
 main :: IO ()
@@ -2629,3 +2886,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   maxConnectionLifetimeTests
   aesonTests
   adminHelperTests
+  protocolAuditTests

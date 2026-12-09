@@ -9,7 +9,6 @@ import           Data.Kind           (Type)
 import           Data.List           (foldl', sort)
 import           Data.Maybe          (catMaybes)
 import           Data.Word           (Word8, Word32)
-import qualified Data.ByteString     as BS
 import qualified Data.Text           as T
 import qualified Validation          as V
 import           TextShow            (showt)
@@ -48,7 +47,7 @@ boltVersionsToSpec versions =
   let errors :: [(Version, T.Text)]
       errors = catMaybes $ map (\x -> fmap (\e -> (x, e)) $ validateVersion x) versions
       version_error_to_string :: (Version, T.Text) -> T.Text
-      version_error_to_string (Version{minor, major}, err) = showt (BS.singleton major) <> "." <> showt (BS.singleton minor) <> ": " <> err
+      version_error_to_string (Version{minor, major}, err) = showt major <> "." <> showt minor <> ": " <> err
   in if not (null errors) then
         V.Failure $ map version_error_to_string errors
       else
@@ -68,9 +67,17 @@ word8ToWord32 a b c d
 
 compactVersions :: [Version] -> [Word32]
 compactVersions versions =
-  let (trailing, acc) = foldl' f (Nothing, []) $ reverse $ sort versions
+  let dedupDesc = reverse $ dedupSorted $ sort versions
+      (trailing, acc) = foldl' f (Nothing, []) dedupDesc
   in acc <> maybe [] (\p -> [versionAndBelowToWord p]) trailing
-  where versionAndBelowToWord :: (Version, Word8) -> Word32
+  where dedupSorted :: Eq a => [a] -> [a]
+        dedupSorted []       = []
+        dedupSorted [x]      = [x]
+        dedupSorted (x:y:xs)
+          | x == y           = dedupSorted (y:xs)
+          | otherwise        = x : dedupSorted (y:xs)
+
+        versionAndBelowToWord :: (Version, Word8) -> Word32
         versionAndBelowToWord (Version{minor, major}, versions_below) = word8ToWord32 0 versions_below minor major
 
         f :: (Maybe (Version, Word8), [Word32]) -> Version -> (Maybe (Version, Word8), [Word32])

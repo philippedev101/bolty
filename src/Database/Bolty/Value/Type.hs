@@ -44,7 +44,7 @@ import qualified Data.Vector           as V
 
 import           Data.PackStream.Ps hiding ((.=), (.:))
 import           Data.PackStream.Result  (Result(..))
-import           Data.PackStream.Integer (PSInteger, fromIntegerTry)
+import           Data.PackStream.Integer (PSInteger, toPSInteger)
 import           Database.Bolty.Value.Helpers (sigNode, sigRel, sigURel, sigPath
                                               , sigDate, sigTime, sigLocalTime, sigDateTime
                                               , sigDateTimeZoneId, sigLocalDateTime, sigDuration
@@ -58,7 +58,7 @@ import           Data.Aeson              (ToJSON(..), FromJSON(..), (.=), (.:))
 import           Data.Aeson.Types        (Parser)
 import qualified Data.ByteString.Base64  as B64
 import qualified Data.Text.Encoding      as TE
-import           Data.Scientific         (Scientific, fromFloatDigits, floatingOrInteger, toRealFloat)
+import           Data.Scientific         (Scientific, fromFloatDigits, toBoundedInteger, toRealFloat)
 
 
 -- | A typed Neo4j value. Every field in a query result record is a 'Bolt'.
@@ -402,7 +402,7 @@ instance PackStream Point3D where
 --
 -- 'parsePs' handles the @{"bytes": "<base64>"}@ shape so binary values can
 -- round-trip through JSON. Both functions use 'scientificToPs', which falls
--- back to 'PsFloat' when an integer literal exceeds the @[-2^63, 2^64-1]@
+-- back to 'PsFloat' when an integer literal exceeds the @[-2^63, 2^63-1]@
 -- range supported by 'PSInteger' rather than silently truncating.
 
 -- | Convert a PackStream property value to JSON.
@@ -437,21 +437,19 @@ parsePs (Aeson.Object obj) = case KM.toList obj of
     parsePsDictionary = PsDictionary . H.fromList <$>
       traverse (\(k, v) -> (,) (Key.toText k) <$> parsePs v) (KM.toList obj)
 
--- | Convert a Scientific to a PackStream value.
+-- | Convert a Scientific to a PackStream value without materializing arbitrary
+-- bignums (safe against huge exponents like @1e100000000@).
 scientificToPs :: Scientific -> Ps
-scientificToPs n = case floatingOrInteger n :: Either Double Integer of
-  Right i -> case fromIntegerTry i of
-    Right psi -> PsInteger psi
-    Left _    -> PsFloat (toRealFloat n)
-  Left d    -> PsFloat d
+scientificToPs n = case toBoundedInteger n :: Maybe Int64 of
+  Just i  -> PsInteger (toPSInteger i)
+  Nothing -> PsFloat (toRealFloat n)
 
--- | Convert a Scientific to a Bolt value.
+-- | Convert a Scientific to a Bolt value without materializing arbitrary
+-- bignums (safe against huge exponents like @1e100000000@).
 scientificToBolt :: Scientific -> Bolt
-scientificToBolt n = case floatingOrInteger n :: Either Double Integer of
-  Right i -> case fromIntegerTry i of
-    Right psi -> BoltInteger psi
-    Left _    -> BoltFloat (toRealFloat n)
-  Left d    -> BoltFloat d
+scientificToBolt n = case toBoundedInteger n :: Maybe Int64 of
+  Just i  -> BoltInteger (toPSInteger i)
+  Nothing -> BoltFloat (toRealFloat n)
 
 -- | Encode a property map to JSON.
 propsToAeson :: H.HashMap T.Text Ps -> Aeson.Value

@@ -83,29 +83,24 @@ instance PackStream Request where
 
 
 fromPsToRunRequest :: V.Vector Ps -> Result Request
-fromPsToRunRequest fields =
-    if V.length fields /= 1 then
-      Error "expected exactly one field for Run"
-    else do
-      arg <- fromPs $ V.unsafeHead fields
-      f arg
-  where f :: H.HashMap T.Text Ps -> Result Request
-        f map = if any (\f -> H.member f map) ["bookmarks", "tx_timeout", "tx_metadata", "mode", "db", "imp_user"] then do
-                  query       :: T.Text              <- lookupWithError "query" map "\"query\" not found in Run Request"
-                  parameters  :: H.HashMap T.Text Ps <- lookupWithError "parameters" map "\"parameters\" not found in Run Request"
-                  extra       :: RunExtra            <- lookupWithError "extra" map "\"extra\" not found in Run Request"
-                  bookmarks   :: V.Vector T.Text     <- lookupWithError "bookmarks" map "\"bookmarks\" not found in Run Request"
-                  tx_timeout  :: Maybe Int64         <- lookupMaybe "tx_timeout" map
-                  tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in Run Request"
-                  mode        :: AccessMode          <- lookupMode map
-                  db          :: Maybe T.Text        <- lookupMaybe "db" map
-                  imp_user    :: Maybe T.Text        <- lookupMaybe "imp_user" map
-                  pure $ RRunAutoCommitTransaction RunAutoCommitTransaction{query, parameters, extra, bookmarks, tx_timeout, tx_metadata, mode, db, imp_user}
-                else do
-                  query       :: T.Text              <- lookupWithError "query" map "\"query\" not found in Run Request"
-                  parameters  :: H.HashMap T.Text Ps <- lookupWithError "parameters" map "\"parameters\" not found in Run Request"
-                  extra       :: RunExtra            <- lookupWithError "extra" map "\"extra\" not found in Run Request"
-                  pure $ RRunExplicitTransaction RunExplicitTransaction{query, parameters, extra}
+fromPsToRunRequest fields
+  | V.length fields /= 3 = Error "expected exactly 3 fields for Run"
+  | otherwise = do
+      query      :: T.Text              <- fromPs (fields V.! 0)
+      parameters :: H.HashMap T.Text Ps <- fromPs (fields V.! 1)
+      extraMap   :: H.HashMap T.Text Ps <- fromPs (fields V.! 2)
+      if H.null extraMap
+        then pure $ RRunExplicitTransaction RunExplicitTransaction{query, parameters, extra = defaultRunExtra}
+        else do
+          bookmarks   :: V.Vector T.Text     <- fromMaybe V.empty <$> lookupMaybe "bookmarks" extraMap
+          tx_timeout  :: Maybe Int64         <- lookupMaybe "tx_timeout" extraMap
+          tx_metadata :: H.HashMap T.Text Ps <- fromMaybe H.empty <$> lookupMaybe "tx_metadata" extraMap
+          mode        :: AccessMode          <- lookupMode extraMap
+          db          :: Maybe T.Text        <- lookupMaybe "db" extraMap
+          imp_user    :: Maybe T.Text        <- lookupMaybe "imp_user" extraMap
+          let runExtra = RunExtra{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user}
+          pure $ RRunAutoCommitTransaction RunAutoCommitTransaction
+            {query, parameters, extra = runExtra, bookmarks, tx_timeout, tx_metadata, mode, db, imp_user}
 
 
 
@@ -136,11 +131,18 @@ data RunExplicitTransaction = RunExplicitTransaction
 
 runExplicitTransactionToPs :: RunExplicitTransaction -> Ps
 runExplicitTransactionToPs RunExplicitTransaction{query, parameters, extra} =
-  PsStructure 0x10 $ V.fromList
-    [ toPs query
-    , toPs parameters
-    , toPs extra
-    ]
+  -- Per the Bolt specification, RUN inside an explicit transaction takes an
+  -- empty extra dictionary when no extra parameters are specified.
+  let extraPs = if isDefaultRunExtra extra then PsDictionary H.empty else toPs extra
+  in PsStructure 0x10 $ V.fromList
+       [ toPs query
+       , toPs parameters
+       , extraPs
+       ]
+  where
+    isDefaultRunExtra RunExtra{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} =
+      V.null bookmarks && tx_timeout == Nothing && H.null tx_metadata
+      && mode == WriteAccess && db == Nothing && imp_user == Nothing
 
 -- | Default 'RunAutoCommitTransaction' with empty query, parameters, and bookmarks.
 defaultRunAutoCommitTransaction :: RunAutoCommitTransaction
@@ -190,19 +192,29 @@ runAutoCommitTransactiontoPs RunAutoCommitTransaction{query, parameters, bookmar
   PsStructure 0x10 $ V.fromList
     [ toPs query
     , toPs parameters
-    , PsDictionary $ H.fromList $
-        let tx_timeout_list = case tx_timeout of
-                                Nothing -> []
-                                Just t  -> [("tx_timeout", toPs t)]
-            imp_user_list = case imp_user of
-                              Nothing -> []
-                              Just i  -> [("imp_user", toPs i)]
-        in  [ ("bookmarks", toPs bookmarks)
-            , ("tx_metadata", toPs tx_metadata)
-            , ("mode", toPs mode)
-            , ("db", toPs db)
-            ] <> tx_timeout_list <> imp_user_list
+    , encodeTxExtra bookmarks tx_timeout tx_metadata mode db imp_user
     ]
+
+-- | Encode the optional extra dictionary shared by BEGIN and auto-commit RUN.
+-- Optional fields ('tx_timeout', 'db', 'imp_user') are omitted when 'Nothing'
+-- rather than serialized as PackStream null, matching the Bolt specification.
+encodeTxExtra
+  :: V.Vector T.Text
+  -> Maybe Int64
+  -> H.HashMap T.Text Ps
+  -> AccessMode
+  -> Maybe T.Text
+  -> Maybe T.Text
+  -> Ps
+encodeTxExtra bookmarks tx_timeout tx_metadata mode db imp_user =
+  PsDictionary $ H.fromList $
+    [ ("bookmarks", toPs bookmarks)
+    , ("tx_metadata", toPs tx_metadata)
+    , ("mode", toPs mode)
+    ]
+    <> maybe [] (\t -> [("tx_timeout", toPs t)]) tx_timeout
+    <> maybe [] (\d -> [("db", toPs d)]) db
+    <> maybe [] (\i -> [("imp_user", toPs i)]) imp_user
 
 
 
@@ -233,20 +245,14 @@ data Begin = Begin
   }
   deriving stock (Generic)
 instance PackStream Begin where
-  toPs Begin{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} = PsDictionary $ H.fromList
-    [ ("bookmarks", toPs bookmarks)
-    , ("tx_timeout", toPs tx_timeout)
-    , ("tx_metadata", toPs tx_metadata)
-    , ("mode", toPs mode)
-    , ("db", toPs db)
-    , ("imp_user", toPs imp_user)
-    ]
+  toPs Begin{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} =
+    encodeTxExtra bookmarks tx_timeout tx_metadata mode db imp_user
   toBinary run_extra = putPs $ toPs run_extra
   fromPs = withDictionary "Begin" f
     where f map = do
-            bookmarks :: V.Vector T.Text <- lookupWithError "bookmarks" map "\"bookmarks\" not found in Begin"
+            bookmarks :: V.Vector T.Text <- fromMaybe V.empty <$> lookupMaybe "bookmarks" map
             tx_timeout :: Maybe Int64 <- lookupMaybe "tx_timeout" map
-            tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in Begin"
+            tx_metadata :: H.HashMap T.Text Ps <- fromMaybe H.empty <$> lookupMaybe "tx_metadata" map
             mode :: AccessMode <- lookupMode map
             db :: (Maybe T.Text) <- lookupMaybe "db" map
             imp_user :: Maybe T.Text <- lookupMaybe "imp_user" map
@@ -344,20 +350,14 @@ defaultRunExtra = RunExtra
   }
 
 instance PackStream RunExtra where
-  toPs RunExtra{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} = PsDictionary $ H.fromList
-    [ ("bookmarks", toPs bookmarks)
-    , ("tx_timeout", toPs tx_timeout)
-    , ("tx_metadata", toPs tx_metadata)
-    , ("mode", toPs mode)
-    , ("db", toPs db)
-    , ("imp_user", toPs imp_user)
-    ]
+  toPs RunExtra{bookmarks, tx_timeout, tx_metadata, mode, db, imp_user} =
+    encodeTxExtra bookmarks tx_timeout tx_metadata mode db imp_user
   toBinary run_extra = putPs $ toPs run_extra
   fromPs = withDictionary "RunExtra" f
     where f map = do
-            bookmarks :: V.Vector T.Text <- lookupWithError "bookmarks" map "\"bookmarks\" not found in RunExtra"
+            bookmarks :: V.Vector T.Text <- fromMaybe V.empty <$> lookupMaybe "bookmarks" map
             tx_timeout :: Maybe Int64 <- lookupMaybe "tx_timeout" map
-            tx_metadata :: H.HashMap T.Text Ps <- lookupWithError "tx_metadata" map "\"tx_metadata\" not found in RunExtra"
+            tx_metadata :: H.HashMap T.Text Ps <- fromMaybe H.empty <$> lookupMaybe "tx_metadata" map
             mode :: AccessMode <- lookupMode map
             db :: Maybe T.Text <- lookupMaybe "db" map
             imp_user :: Maybe T.Text <- lookupMaybe "imp_user" map

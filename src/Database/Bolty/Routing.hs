@@ -19,8 +19,8 @@ module Database.Bolty.Routing
 
 import           Control.Concurrent             (threadDelay)
 import           Control.Concurrent.MVar        (MVar, newMVar, withMVar)
-import           Control.Exception              (SomeException, throwIO, try, fromException,
-                                                 onException)
+import           Control.Exception              (IOException, SomeException, bracket, throwIO, try,
+                                                 fromException, onException)
 import           Control.Monad                  (when)
 import           Data.HashMap.Lazy              (HashMap)
 import qualified Data.HashMap.Lazy              as H
@@ -59,10 +59,10 @@ getRoutingTable conn dbName = do
         Left err -> throwIO $ RoutingTableError err
     RFailure Failure{code, message} -> do
       P.setState conn Failed
-      P.reset conn
+      P.safeReset conn
       throwIO $ ResponseErrorFailure code message
     _ -> do
-      P.reset conn
+      P.safeReset conn
       throwIO $ WrongMessageFormat "Unexpected response to ROUTE"
 
 
@@ -110,8 +110,10 @@ data RoutingPool = RoutingPool
 -- | Create a routing-aware connection pool. Connects to the seed address,
 -- fetches the initial routing table, and sets up per-address pools.
 createRoutingPool :: ValidatedConfig -> RoutingPoolConfig -> IO RoutingPool
-createRoutingPool cfg RoutingPoolConfig{..} = do
-  let routingCfg = setRouting cfg Routing
+createRoutingPool cfg@ValidatedConfig{routing = cfgRouting} RoutingPoolConfig{..} = do
+  let routingCfg = case cfgRouting of
+        NoRouting -> setRouting cfg Routing
+        _         -> cfg
   cacheRef <- newIORef Nothing
   poolsRef <- newIORef H.empty
   lock     <- newMVar ()
@@ -134,9 +136,8 @@ createRoutingPool cfg RoutingPoolConfig{..} = do
 -- | Destroy all per-address pools in the routing pool.
 destroyRoutingPool :: RoutingPool -> IO ()
 destroyRoutingPool RoutingPool{rpPoolsRef} = do
-  pools <- readIORef rpPoolsRef
+  pools <- atomicModifyIORef' rpPoolsRef $ \ps -> (H.empty, ps)
   mapM_ destroyPool pools
-  writeIORef rpPoolsRef H.empty
 
 
 -- | Invalidate the cached routing table, forcing a refresh on the next operation.
@@ -219,9 +220,11 @@ tryAddresses rp addrs remaining _lastErr action = do
 -- | Check if an exception indicates the server is unavailable (connection refused,
 -- broken pipe, no healthy connection in pool, etc.) as opposed to a query-level error.
 isServerUnavailable :: SomeException -> Bool
-isServerUnavailable e = case fromException e :: Maybe Error of
-  Just (NonboltyError _) -> True   -- IO exceptions (connection refused, broken pipe, etc.)
-  _ -> "no healthy connection" `isInfixOf` show e
+isServerUnavailable e
+  | Just (_ :: IOException) <- fromException e = True
+  | Just (NonboltyError _)  <- fromException e = True
+  | Just (TimeOut _)        <- fromException e = True
+  | otherwise = "no healthy connection" `isInfixOf` show e
 
 
 -- | Run a retrying transaction routed by access mode.
@@ -235,7 +238,7 @@ withRoutingTransaction rp mode action =
       maxD = maxDelay rc
   in go maxR initD maxD
   where
-    go 0 _ _    = attempt
+    go n _ _ | n <= 0 = attempt
     go n delay maxD = do
       result <- try attempt
       case result of
@@ -261,9 +264,9 @@ withRoutingTransaction rp mode action =
       addr <- roundRobin rp addrs
       pool <- getOrCreatePool rp addr
       withConnection pool $ \conn -> do
-        P.beginTx conn $ Begin V.empty Nothing H.empty mode Nothing Nothing
+        P.beginTx conn $ Begin V.empty Nothing H.empty mode (rpRoutingDb rp) Nothing
         result <- action conn `onException` P.tryRollback conn
-        _ <- P.commitTx conn
+        _ <- P.commitTx conn `onException` P.tryRollback conn
         pure result
 
 
@@ -309,11 +312,8 @@ tryRefreshFrom _rp [] _now =
 tryRefreshFrom rp@RoutingPool{rpConfig, rpRoutingDb, rpCacheRef} (addr:rest) now = do
   let (h, p) = parseAddress addr
   let cfg = setHostPort rpConfig h p
-  result <- try $ do
-    conn <- P.connect cfg
-    rt <- getRoutingTable conn rpRoutingDb
-    P.close conn
-    pure rt
+  result <- try $ bracket (P.connect cfg) P.close $ \conn ->
+    getRoutingTable conn rpRoutingDb
   case result of
     Right rt -> do
       let expiresAt = now + fromIntegral (ttl rt) * 1_000_000_000
@@ -336,6 +336,8 @@ dedupAddrs = go []
 
 
 -- | Get or create a pool for a given address.
+-- If two threads race to create a pool for the same address, the losing pool
+-- is destroyed instead of leaked.
 getOrCreatePool :: RoutingPool -> Text -> IO BoltPool
 getOrCreatePool RoutingPool{rpConfig, rpPoolConfig, rpPoolsRef} addr = do
   pools <- readIORef rpPoolsRef
@@ -344,31 +346,49 @@ getOrCreatePool RoutingPool{rpConfig, rpPoolConfig, rpPoolsRef} addr = do
     Nothing   -> do
       let (h, p) = parseAddress addr
       let cfg = setHostPort rpConfig h p
-      pool <- createPool cfg rpPoolConfig
-      atomicModifyIORef' rpPoolsRef $ \ps -> (H.insert addr pool ps, ())
-      pure pool
+      newPool <- createPool cfg rpPoolConfig
+      mWinner <- atomicModifyIORef' rpPoolsRef $ \ps ->
+        case H.lookup addr ps of
+          Just existing -> (ps, Just existing)
+          Nothing       -> (H.insert addr newPool ps, Nothing)
+      case mWinner of
+        Just existing -> do
+          destroyPool newPool
+          pure existing
+        Nothing -> pure newPool
 
 
--- | Parse "host:port" into (host, port). Falls back to default port 7687.
+-- | Parse @"host:port"@ or @"[ipv6]:port"@ into @(host, port)@.
+-- Falls back to default port 7687 when port is absent or non-numeric.
 parseAddress :: Text -> (Text, Word16)
-parseAddress addr =
-  case T.splitOn ":" addr of
-    [h, p] -> case reads (T.unpack p) of
+parseAddress addr
+  | Just rest <- T.stripPrefix "[" addr =
+      case T.breakOn "]" rest of
+        (h, afterBracket)
+          | Just portPart <- T.stripPrefix "]:" afterBracket ->
+              case reads (T.unpack portPart) of
                 [(port, "")] -> (h, port)
                 _            -> (h, 7687)
-    _       -> (addr, 7687)
+          | afterBracket == "]" -> (h, 7687)
+          | otherwise -> (addr, 7687)
+  | otherwise =
+      case T.splitOn ":" addr of
+        [h, p] -> case reads (T.unpack p) of
+                    [(port, "")] -> (h, port)
+                    _            -> (h, 7687)
+        _       -> (addr, 7687)
 
 
 -- | Set the routing field on a ValidatedConfig (avoids ambiguous record update).
 setRouting :: ValidatedConfig -> Routing -> ValidatedConfig
-setRouting ValidatedConfig{host, port, scheme, use_tls, versions, timeout, user_agent, queryLogger, notificationHandler} r =
-  ValidatedConfig{host, port, scheme, use_tls, versions, timeout, routing = r, user_agent, queryLogger, notificationHandler}
+setRouting ValidatedConfig{host, port, scheme, use_tls, versions, timeout, user_agent, queryLogger, notificationHandler, fetchSize} r =
+  ValidatedConfig{host, port, scheme, use_tls, versions, timeout, routing = r, user_agent, queryLogger, notificationHandler, fetchSize}
 
 
 -- | Set host and port on a ValidatedConfig (avoids ambiguous record update).
 setHostPort :: ValidatedConfig -> Text -> Word16 -> ValidatedConfig
-setHostPort ValidatedConfig{scheme, use_tls, versions, timeout, routing, user_agent, queryLogger, notificationHandler} h p =
-  ValidatedConfig{host = h, port = p, scheme, use_tls, versions, timeout, routing, user_agent, queryLogger, notificationHandler}
+setHostPort ValidatedConfig{scheme, use_tls, versions, timeout, routing, user_agent, queryLogger, notificationHandler, fetchSize} h p =
+  ValidatedConfig{host = h, port = p, scheme, use_tls, versions, timeout, routing, user_agent, queryLogger, notificationHandler, fetchSize}
 
 
 -- | Extract "host:port" from a ValidatedConfig (avoids ambiguous record field access).

@@ -46,6 +46,7 @@ module Database.Bolty.Decode
 import           Data.Kind               (Constraint, Type)
 import           Control.Exception       (Exception)
 import           TextShow                (TextShow(..), fromText)
+import           Data.Fixed              (Fixed(..), Pico)
 import           Data.Int                (Int64)
 import qualified Data.Aeson              as Aeson
 import qualified Data.ByteString         as BS
@@ -54,11 +55,11 @@ import qualified Data.Text               as T
 import qualified Data.UUID.Types         as UUID
 import qualified Data.Vector             as V
 import           Data.Aeson               (ToJSON(..))
-import           Data.Time.Calendar.OrdinalDate (Day)
-import           Data.Time.Clock         (UTCTime)
+import           Data.Time.Calendar      (Day, addDays, fromGregorian)
+import           Data.Time.Clock         (UTCTime, picosecondsToDiffTime, secondsToNominalDiffTime)
 import           Data.Time.Clock.POSIX   (posixSecondsToUTCTime)
 import           Data.Time.Format.ISO8601 (iso8601ParseM)
-import           Data.Time.LocalTime     (TimeOfDay)
+import           Data.Time.LocalTime     (TimeOfDay, timeToTimeOfDay)
 
 
 import           Data.PackStream.Integer (PSInteger, fromPSInteger)
@@ -203,35 +204,52 @@ uuid = Decode $ \b -> case b of
 
 -- * Time decoders
 
--- | Decode a 'UTCTime' from a 'BoltString' (ISO 8601) or 'BoltDateTime'.
+-- | Decode a 'UTCTime' from a 'BoltString' (ISO 8601) or 'BoltDateTime' /
+-- 'BoltDateTimeZoneId' / 'BoltLocalDateTime', preserving nanosecond precision.
 utcTime :: Decode UTCTime
 utcTime = Decode $ \b -> case b of
   BoltString t -> case iso8601ParseM (T.unpack t) of
     Just u  -> Right u
     Nothing -> Left $ TypeMismatch "UTCTime" ("String (invalid ISO8601: " <> t <> ")")
   BoltDateTime dt ->
-    Right $ posixSecondsToUTCTime $ fromIntegral dt.seconds
+    Right $ epochToUTCTime dt.seconds dt.nanoseconds
   BoltDateTimeZoneId dt ->
-    Right $ posixSecondsToUTCTime $ fromIntegral dt.seconds
+    Right $ epochToUTCTime dt.seconds dt.nanoseconds
   BoltLocalDateTime dt ->
-    Right $ posixSecondsToUTCTime $ fromIntegral dt.seconds
+    Right $ epochToUTCTime dt.seconds dt.nanoseconds
   _ -> Left $ TypeMismatch "UTCTime (String/DateTime)" (boltTypeName b)
+  where
+    epochToUTCTime :: Int64 -> Int64 -> UTCTime
+    epochToUTCTime secs nanos =
+      let totalPicos = toInteger secs * 1_000_000_000_000 + toInteger nanos * 1_000
+      in posixSecondsToUTCTime $ secondsToNominalDiffTime (MkFixed totalPicos :: Pico)
 
--- | Decode a 'Day' from a 'BoltString' (ISO 8601).
+-- | Decode a 'Day' from a 'BoltString' (ISO 8601) or a native 'BoltDate'.
 day :: Decode Day
 day = Decode $ \b -> case b of
   BoltString t -> case iso8601ParseM (T.unpack t) of
     Just d  -> Right d
     Nothing -> Left $ TypeMismatch "Day" ("String (invalid ISO8601: " <> t <> ")")
-  _ -> Left $ TypeMismatch "Day (String)" (boltTypeName b)
+  BoltDate d ->
+    Right $ addDays (fromIntegral d.days) (fromGregorian 1970 1 1)
+  _ -> Left $ TypeMismatch "Day (String/Date)" (boltTypeName b)
 
--- | Decode a 'TimeOfDay' from a 'BoltString' (ISO 8601).
+-- | Decode a 'TimeOfDay' from a 'BoltString' (ISO 8601), 'BoltLocalTime', or 'BoltTime'.
 timeOfDay :: Decode TimeOfDay
 timeOfDay = Decode $ \b -> case b of
   BoltString t -> case iso8601ParseM (T.unpack t) of
     Just v  -> Right v
     Nothing -> Left $ TypeMismatch "TimeOfDay" ("String (invalid ISO8601: " <> t <> ")")
-  _ -> Left $ TypeMismatch "TimeOfDay (String)" (boltTypeName b)
+  BoltLocalTime lt -> nanosToTimeOfDay lt.nanoseconds
+  BoltTime t       -> nanosToTimeOfDay t.nanoseconds
+  _ -> Left $ TypeMismatch "TimeOfDay (String/Time)" (boltTypeName b)
+  where
+    nanosToTimeOfDay :: Int64 -> Either DecodeError TimeOfDay
+    nanosToTimeOfDay ns
+      | ns >= 0 && ns < 86_400_000_000_000 =
+          Right $ timeToTimeOfDay (picosecondsToDiffTime (toInteger ns * 1_000))
+      | otherwise =
+          Left $ TypeMismatch "TimeOfDay" ("nanoseconds out of range: " <> T.pack (show ns))
 
 
 -- * Aeson decoder
@@ -356,7 +374,9 @@ field :: T.Text -> Decode a -> RowDecoder a
 field name (Decode f) = RowDecoder $ \cols rec ->
   case V.elemIndex name cols of
     Nothing  -> Left $ MissingField name
-    Just idx -> f (rec V.! idx)
+    Just idx -> case rec V.!? idx of
+      Nothing  -> Left $ IndexOutOfBounds idx (V.length rec)
+      Just val -> f val
 
 
 -- * Running decoders

@@ -41,24 +41,42 @@ data QueryStats = QueryStats
 -- | Parse the raw @stats@ field from PULL SUCCESS metadata.
 -- Returns 'Nothing' if the field is absent (read-only queries).
 -- The server uses hyphenated keys (e.g. @"nodes-created"@).
+-- Per the Bolt specification, Neo4j omits @"contains-updates"@ when any
+-- mutation counter is non-zero, so 'containsUpdates' is derived from both
+-- the explicit flag and the mutation counters (and likewise for
+-- 'containsSystemUpdates').
 parseStats :: Maybe Ps -> Maybe QueryStats
 parseStats Nothing = Nothing
 parseStats (Just (PsDictionary m)) = Just QueryStats
-  { nodesCreated          = intField "nodes-created" m
-  , nodesDeleted          = intField "nodes-deleted" m
-  , relationshipsCreated  = intField "relationships-created" m
-  , relationshipsDeleted  = intField "relationships-deleted" m
-  , propertiesSet         = intField "properties-set" m
-  , labelsAdded           = intField "labels-added" m
-  , labelsRemoved         = intField "labels-removed" m
-  , indexesAdded           = intField "indexes-added" m
-  , indexesRemoved         = intField "indexes-removed" m
-  , constraintsAdded      = intField "constraints-added" m
-  , constraintsRemoved    = intField "constraints-removed" m
-  , containsUpdates       = boolField "contains-updates" m
-  , containsSystemUpdates = boolField "contains-system-updates" m
-  , systemUpdates         = intField "system-updates" m
+  { nodesCreated          = nc
+  , nodesDeleted          = nd
+  , relationshipsCreated  = rc
+  , relationshipsDeleted  = rd
+  , propertiesSet         = ps
+  , labelsAdded           = la
+  , labelsRemoved         = lr
+  , indexesAdded          = ia
+  , indexesRemoved        = ir
+  , constraintsAdded      = ca
+  , constraintsRemoved    = cr
+  , containsUpdates       = boolField "contains-updates" m || hasDataUpdates
+  , containsSystemUpdates = boolField "contains-system-updates" m || su > 0
+  , systemUpdates         = su
   }
+  where
+    nc = intField "nodes-created" m
+    nd = intField "nodes-deleted" m
+    rc = intField "relationships-created" m
+    rd = intField "relationships-deleted" m
+    ps = intField "properties-set" m
+    la = intField "labels-added" m
+    lr = intField "labels-removed" m
+    ia = intField "indexes-added" m
+    ir = intField "indexes-removed" m
+    ca = intField "constraints-added" m
+    cr = intField "constraints-removed" m
+    su = intField "system-updates" m
+    hasDataUpdates = any (> 0) [nc, nd, rc, rd, ps, la, lr, ia, ir, ca, cr]
 parseStats (Just _) = Nothing
 
 

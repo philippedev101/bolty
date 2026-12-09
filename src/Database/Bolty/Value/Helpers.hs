@@ -31,7 +31,7 @@ import           Data.Word           (Word8, Word32)
 
 -- | Check whether a value fits in the PackStream tiny integer range @[-16, 127]@.
 isTinyInt :: Integral a => a -> Bool
-isTinyInt = inRange (-16, 128 - 1)
+isTinyInt = inRange (-16, 128)
 
 -- | Check whether a tag byte represents a tiny word (inline integer).
 isTinyWord :: Word8 -> Bool
@@ -109,11 +109,11 @@ versionMinor v = fromIntegral ((v `shiftR` 8) .&. 0xFF)
 
 -- | Bolt 5.1+ uses LOGON/LOGOFF instead of credentials in HELLO.
 supportsLogonLogoff :: Word32 -> Bool
-supportsLogonLogoff v = versionMajor v == 5 && versionMinor v >= 1
+supportsLogonLogoff v = versionMajor v > 5 || (versionMajor v == 5 && versionMinor v >= 1)
 
 -- | Bolt 5.4+ supports the TELEMETRY message.
 supportsTelemetry :: Word32 -> Bool
-supportsTelemetry v = versionMajor v == 5 && versionMinor v >= 4
+supportsTelemetry v = versionMajor v > 5 || (versionMajor v == 5 && versionMinor v >= 4)
 
 -- = Constants
 
@@ -214,4 +214,4 @@ inRange (low, up) x = low <= x && x < up
 
 -- | Check whether a value fits in a signed integer with @p@ bits.
 isIntX :: Integral x => x -> x -> Bool
-isIntX p = inRange (-(2 ^ (p-1)), 2 ^ (p-1) - 1)
+isIntX p = inRange (-(2 ^ (p-1)), 2 ^ (p-1))

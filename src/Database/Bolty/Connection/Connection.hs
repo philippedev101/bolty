@@ -7,6 +7,7 @@ module Database.Bolty.Connection.Connection
   , receiveBinary
   ) where
 
+import           Control.Exception      (IOException, onException, throwIO, try)
 import           Control.Monad.Trans    (MonadIO(..))
 import           Data.Default           (Default(..))
 import           Data.Persist           (HasEndianness, runGet, getBE)
@@ -44,13 +45,23 @@ connect use_tls host port timeout = liftIO $ do
   addrs <- NS.getAddrInfo (Just hints) (Just $ T.unpack host) (Just $ show port)
   case addrs of
     [] -> fail $ "Cannot resolve " ++ T.unpack host
-    (addr:_) -> do
-      sock <- NS.openSocket addr
-      NS.setSocketOption sock NS.NoDelay 1
-      timeoutThrow timeout ("connecting to " <> host <> ":" <> showt port) $ do
-        NS.connect sock (NS.addrAddress addr)
-        conn <- connectFromSocket ctx sock params
-        pure (conn, timeout)
+    _  -> tryAddrs ctx params addrs
+  where
+    tryAddrs _ _ [] = fail $ "Cannot connect to " ++ T.unpack host ++ ":" ++ show port
+    tryAddrs ctx params (addr:rest) = do
+      res <- try @IOException $ do
+        sock <- NS.openSocket addr
+        ( do NS.setSocketOption sock NS.NoDelay 1
+             timeoutThrow timeout ("connecting to " <> host <> ":" <> showt port) $ do
+               NS.connect sock (NS.addrAddress addr)
+               conn <- connectFromSocket ctx sock params
+               pure (conn, timeout)
+          ) `onException` NS.close sock
+      case res of
+        Right ok -> pure ok
+        Left err
+          | null rest -> throwIO err
+          | otherwise -> tryAddrs ctx params rest
 
 
 -- | Close a raw TCP connection.
@@ -66,12 +77,11 @@ receiveBytestring conn timeout size =
 
 -- | Receive and decode a big-endian binary value from the connection.
 receiveBinary :: forall a m. (HasEndianness a, MonadIO m, HasCallStack) => Connection -> Int -> Int -> m a
-receiveBinary conn timeout size =
-  fmap decodeBE $ liftIO $ timeoutThrow timeout ("receiving data" :: T.Text) $ connectionGetExact conn size
-  where
-    decodeBE bs = case runGet (getBE @a) bs of
-      Left e  -> error $ "receiveBinary: " ++ e
-      Right a -> a
+receiveBinary conn timeout size = liftIO $ do
+  bs <- timeoutThrow timeout ("receiving data" :: T.Text) $ connectionGetExact conn size
+  case runGet (getBE @a) bs of
+    Left e  -> fail $ "receiveBinary: " ++ e
+    Right a -> pure a
 
 
 -- | Send raw bytes over the connection with a timeout.

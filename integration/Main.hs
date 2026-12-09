@@ -1,9 +1,11 @@
 module Main where
 
 import           Control.Exception                 (SomeException, fromException, try)
+import           Control.Monad                     (forM_, when)
 import           Control.Monad.IO.Class            (liftIO)
 import           Test.Sandwich
 
+import qualified Data.ByteString                   as BS
 import           Data.Default                      (def)
 import qualified Data.HashMap.Lazy                 as H
 import qualified Data.Text                         as T
@@ -13,6 +15,8 @@ import           System.Environment                (lookupEnv)
 
 import           Data.Int                          (Int64)
 import           Data.IORef                        (newIORef, readIORef, writeIORef)
+import           Data.PackStream.Integer           (toPSInteger)
+import           Data.PackStream.Ps                (PackStream(..), Ps(..))
 import           Database.Bolty
 import           Database.Bolty.Connection         (queryIO, queryPIO, queryIO')
 import           Database.Bolty.Message.Response   (SuccessPull(..))
@@ -27,7 +31,6 @@ import           Database.Bolty.Value.Type         (Node(..), Relationship(..), 
                                                    , LocalDateTime(..), Duration(..)
                                                    , Point2D(..), Point3D(..))
 import           Database.Bolty.Value.Helpers      (supportsLogonLogoff, versionMajor, versionMinor)
-import           Data.PackStream.Ps                (Ps(..))
 
 
 -- ================================================================
@@ -556,6 +559,25 @@ coreTestSuite label mkConfig = do
         case asText (V.head $ V.head r) of
           Just t  -> t `shouldBe` "recovered"
           Nothing -> expectationFailure $ "Expected text, got: " <> show (V.head $ V.head r)
+      liftIO $ close pipe
+
+    it "catching an error inside withTransaction cannot silently auto-commit subsequent writes" $ do
+      liftIO $ wp $ \p -> queryIO p "MATCH (n:TestNoSilentAutoCommit) DELETE n" >> pure ()
+      cfg <- liftIO getConf
+      pipe <- liftIO $ connect cfg
+      res :: Either SomeException () <- liftIO $ try $
+        withTransaction pipe $ \conn -> do
+          -- Trigger an error inside the explicit transaction and catch it
+          _ :: Either SomeException (V.Vector Record) <- try $ queryIO conn "INVALID CYPHER IN TX"
+          -- Attempting another write must fail with InvalidState Failed, NOT auto-commit
+          _ <- queryIO conn "CREATE (n:TestNoSilentAutoCommit {v: 1})"
+          pure ()
+      case res of
+        Left _  -> pure ()
+        Right _ -> expectationFailure "Expected failed transaction not to commit"
+      -- Verify the node was NOT created, and the connection recovered cleanly
+      count <- liftIO $ queryIO pipe "MATCH (n:TestNoSilentAutoCommit) RETURN count(n) AS c"
+      asInt (V.head (V.head count)) `shouldBe` Just 0
       liftIO $ close pipe
 
     it "parameterized query error recovers" $ do
@@ -1860,6 +1882,173 @@ poolConfigTestSuite = do
 
 
 -- ================================================================
+-- PackStream wire-encoding & multi-chunk Bolt integration tests
+-- ================================================================
+
+packstreamWireTestSuite :: String -> IO Config -> TopSpec
+packstreamWireTestSuite label mkConfig = do
+  let wp :: (Connection -> IO a) -> IO a
+      wp = mkWithConn mkConfig
+
+  describe (label ++ " - PackStream wire tiers & multi-chunk Bolt") $ do
+
+    it "round-trips STRING_SHORT, STRING_8, STRING_16, and STRING_32 (>= 65,536 bytes) parameters" $ do
+      let sizes = [0, 15, 16, 255, 256, 65535, 65536, 100000, 200000]
+      liftIO $ wp $ \conn ->
+        forM_ sizes $ \sz -> do
+          let s = T.replicate sz "x"
+          res <- queryPIO conn "RETURN $s AS s, size($s) AS len" (H.singleton "s" (PsString s))
+          let rec = V.head res
+          asText (rec V.! 0) `shouldBe` Just s
+          asInt  (rec V.! 1) `shouldBe` Just (toPSInteger sz)
+
+    it "round-trips multi-byte UTF-8 STRING_32 (> 65,536 UTF-8 bytes)" $ do
+      -- 20,000 4-byte emoji = 80,000 UTF-8 bytes -> STRING_32 (0xD2) + multi-chunk Bolt
+      let s = T.replicate 20000 "\x1F600"
+      res <- liftIO $ wp $ \conn ->
+        queryPIO conn "RETURN $s AS s" (H.singleton "s" (PsString s))
+      asText (V.head (V.head res)) `shouldBe` Just s
+
+    it "executes a Cypher statement string >= 65,536 bytes (STRING_32 + multi-chunk RUN)" $ do
+      -- Reproduces large batched Cypher queries (>= 65,536 bytes) directly in the statement field
+      let padding = T.replicate 70000 " "
+          cypher = "RETURN 'large-cypher-ok' AS msg /*" <> padding <> "*/"
+      res <- liftIO $ wp $ \conn ->
+        withTransaction conn $ \txConn ->
+          queryIO txConn cypher
+      asText (V.head (V.head res)) `shouldBe` Just "large-cypher-ok"
+
+    it "round-trips BYTES_8, BYTES_16, and BYTES_32 (>= 65,536 bytes)" $ do
+      let sizes :: [Int]
+          sizes = [0, 1, 255, 256, 65535, 65536, 150000]
+      liftIO $ wp $ \conn ->
+        forM_ sizes $ \sz -> do
+          let bs = BS.pack [fromIntegral (i `mod` 251) | i <- [0 .. sz - 1]]
+          res <- queryPIO conn "RETURN $b AS b" (H.singleton "b" (PsBytes bs))
+          asBytes (V.head (V.head res)) `shouldBe` Just bs
+
+    it "round-trips LIST_SHORT, LIST_8, LIST_16, and LIST_32 (>= 65,536 elements)" $ do
+      let sizes = [0, 15, 16, 255, 256, 5000, 65536]
+      liftIO $ wp $ \conn ->
+        forM_ sizes $ \sz -> do
+          let xs = V.generate sz (\i -> PsInteger (toPSInteger i))
+          res <- queryPIO conn "RETURN size($xs) AS len, $xs AS echoed" (H.singleton "xs" (PsList xs))
+          let rec = V.head res
+          asInt (rec V.! 0) `shouldBe` Just (toPSInteger sz)
+          case asList (rec V.! 1) of
+            Just ys -> do
+              V.length ys `shouldBe` sz
+              when (sz > 0) $ do
+                asInt (V.head ys) `shouldBe` Just 0
+                asInt (V.last ys) `shouldBe` Just (toPSInteger (sz - 1))
+            Nothing -> expectationFailure "Expected BoltList"
+
+    it "round-trips DICTIONARY_SHORT, DICTIONARY_8, and DICTIONARY_16 (including > 65,535 wire bytes)" $ do
+      let sizes = [0, 15, 16, 255, 256, 1000]
+      liftIO $ wp $ \conn ->
+        forM_ sizes $ \sz -> do
+          let m = H.fromList [(T.pack ("k_" <> show i), PsString (T.replicate 80 "v")) | i <- [0 .. sz - 1]]
+          res <- queryPIO conn "RETURN size(keys($m)) AS cnt, $m AS echoed" (H.singleton "m" (PsDictionary m))
+          let rec = V.head res
+          asInt (rec V.! 0) `shouldBe` Just (toPSInteger sz)
+          case asDict (rec V.! 1) of
+            Just dm -> H.size dm `shouldBe` sz
+            Nothing -> expectationFailure "Expected BoltDictionary"
+
+    it "round-trips all PackStream integer width boundaries" $ do
+      let vals :: [Int64]
+          vals =
+            [ minBound, -2147483649, -2147483648, -32769, -32768, -129, -128
+            , -17, -16, -1, 0, 1, 127, 128, 32767, 32768
+            , 2147483647, 2147483648, maxBound
+            ]
+      liftIO $ wp $ \conn ->
+        forM_ vals $ \n -> do
+          res <- queryPIO conn "RETURN $n AS n" (H.singleton "n" (PsInteger (toPSInteger n)))
+          asInt (V.head (V.head res)) `shouldBe` Just (toPSInteger n)
+
+    it "round-trips float values including extremes" $ do
+      let vals :: [Double]
+          vals = [0.0, -1.5, 3.141592653589793, 1e100, -1e-100, 1e308]
+      liftIO $ wp $ \conn ->
+        forM_ vals $ \d -> do
+          res <- queryPIO conn "RETURN $d AS d" (H.singleton "d" (PsFloat d))
+          asFloat (V.head (V.head res)) `shouldBe` Just d
+
+    it "round-trips temporal and spatial structures as parameters and decodes sub-second precision" $ do
+      liftIO $ wp $ \conn -> do
+        let d   = Date 19737
+            lt  = LocalTime 45000123456789
+            t   = Time 45000000000000 3600
+            dt  = DateTime 1705321800 123456789 3600
+            dtz = DateTimeZoneId 1705321800 500000000 "Europe/Paris"
+            ldt = LocalDateTime 1705321800 987654321
+            dur = Duration 14 10 3600 123456
+            p2  = Point2D 7203 1.5 2.5
+            p3  = Point3D 9157 1.0 2.0 3.0
+            params = H.fromList
+              [ ("d",   toPs d)
+              , ("lt",  toPs lt)
+              , ("t",   toPs t)
+              , ("dt",  toPs dt)
+              , ("dtz", toPs dtz)
+              , ("ldt", toPs ldt)
+              , ("dur", toPs dur)
+              , ("p2",  toPs p2)
+              , ("p3",  toPs p3)
+              ]
+        res <- runBolt conn $ queryWith
+          ( (,,,,,,,,)
+              <$> field "d"   day
+              <*> field "lt"  timeOfDay
+              <*> field "t"   timeOfDay
+              <*> field "dt"  utcTime
+              <*> field "dtz" utcTime
+              <*> field "ldt" utcTime
+              <*> field "dur" (Decode $ \case BoltDuration x -> Right x; _ -> Left (TypeMismatch "Duration" "other"))
+              <*> field "p2"  (Decode $ \case BoltPoint2D x  -> Right x; _ -> Left (TypeMismatch "Point2D" "other"))
+              <*> field "p3"  (Decode $ \case BoltPoint3D x  -> Right x; _ -> Left (TypeMismatch "Point3D" "other"))
+          )
+          "RETURN $d AS d, $lt AS lt, $t AS t, $dt AS dt, $dtz AS dtz, $ldt AS ldt, $dur AS dur, $p2 AS p2, $p3 AS p3"
+          params
+        case res of
+          Left e -> expectationFailure $ "Decode failed: " <> show e
+          Right rows -> do
+            let (d', lt', t', dt', dtz', ldt', dur', p2', p3') = V.head rows
+            show d'   `shouldBe` "2024-01-15"
+            show lt'  `shouldBe` "12:30:00.123456789"
+            show t'   `shouldBe` "12:30:00"
+            show dt'  `shouldBe` "2024-01-15 12:30:00.123456789 UTC"
+            show dtz' `shouldBe` "2024-01-15 12:30:00.5 UTC"
+            show ldt' `shouldBe` "2024-01-15 12:30:00.987654321 UTC"
+            dur' `shouldBe` dur
+            p2'  `shouldBe` p2
+            p3'  `shouldBe` p3
+
+    it "live CREATE reports parsedStats.containsUpdates == True" $ do
+      res <- liftIO $ wp $ \conn -> do
+        r <- queryIO' conn "CREATE (n:TestContainsUpdates {k: 1}) RETURN n"
+        _ <- queryIO conn "MATCH (n:TestContainsUpdates) DELETE n"
+        pure r
+      case parsedStats (infos res) of
+        Nothing -> expectationFailure "Expected stats for CREATE"
+        Just qs -> do
+          nodesCreated qs `shouldBe` 1
+          containsUpdates qs `shouldBe` True
+
+    it "queryExplain and queryProfile parse live EXPLAIN/PROFILE metadata" $ do
+      (mPlan, (eRows, prof)) <- liftIO $ wp $ \conn -> runBolt conn $ do
+        p <- queryExplain "RETURN 'Alice' AS name, 30 AS age" mempty
+        pr <- queryProfile @PersonResult "RETURN 'Alice' AS name, 30 AS age" mempty
+        pure (p, pr)
+      case mPlan of
+        Just pn -> (T.null (pnOperatorType pn)) `shouldBe` False
+        Nothing -> expectationFailure "Expected Just PlanNode from queryExplain"
+      eRows `shouldBe` Right (V.singleton (PersonResult "Alice" 30))
+      (T.null (prOperatorType prof)) `shouldBe` False
+
+
+-- ================================================================
 -- Main
 -- ================================================================
 
@@ -1869,6 +2058,9 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   coreTestSuite "Neo4j 5" neo4j5Config
   -- Core test suite against Neo4j 4.4
   coreTestSuite "Neo4j 4.4" neo4j44Config
+  -- PackStream wire tiers & multi-chunk Bolt tests
+  packstreamWireTestSuite "Neo4j 5" neo4j5Config
+  packstreamWireTestSuite "Neo4j 4.4" neo4j44Config
   -- Connection validation tests
   validationTestSuite "Neo4j 5" neo4j5Config
   validationTestSuite "Neo4j 4.4" neo4j44Config

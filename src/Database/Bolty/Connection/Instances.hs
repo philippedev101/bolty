@@ -10,9 +10,9 @@ import qualified Data.Text                       as T
 
 import           Data.PackStream.Generic        (genericToPs, genericFromPs)
 import           Data.PackStream.Ps
+import           Data.PackStream.Put            (putString)
 import           Data.PackStream.Result
 import           Database.Bolty.Connection.Type
-import           Database.Bolty.Util             (putTextUtf8)
 
 
 instance PackStream Scheme where
@@ -25,23 +25,30 @@ instance PackStream Routing where
   toPs Routing                            = PsDictionary $ H.singleton "routing" $ PsDictionary H.empty
   toPs (RoutingSpec address query_params) = PsDictionary $ H.singleton "routing" $ PsDictionary $ H.union (H.singleton "address" (toPs address)) (H.map toPs query_params)
   toBinary routing = toBinary $ toPs routing
-  fromPs ps = withDictionary "Routing" f ps
+  fromPs = withDictionary "Routing" f
     where f :: H.HashMap T.Text Ps -> Result Routing
-          f m | m == H.empty  = pure NoRouting
-              | H.size m == 1 = pure Routing
-              | otherwise     =
-                  case H.lookup "address" m of
+          f m = case H.lookup "routing" m of
+            Nothing
+              | H.null m  -> pure NoRouting
+              | otherwise -> Error "unexpected keys in Routing dictionary (missing \"routing\")"
+            Just (PsDictionary r)
+              | H.null r  -> pure Routing
+              | otherwise ->
+                  case H.lookup "address" r of
                     Nothing      -> Error "\"address\" not found in routing part"
                     Just address -> do
                       address2 <- fromPs address
-                      remainder <- traverse fromPs $ H.delete "address" m
+                      remainder <- traverse fromPs $ H.delete "address" r
                       pure $ RoutingSpec address2 remainder
+            Just _ -> Error "\"routing\" field should be a dictionary"
 
 
 instance PackStream UserAgent where
   toPs (UserAgent name version) = toPs $ name <> "/" <> version
-  toBinary (UserAgent name version) = putTextUtf8 $ name <> "/" <> version
+  toBinary (UserAgent name version) = putString $ name <> "/" <> version
   fromPs = withString "UserAgent" f
-    where f text = case T.splitOn "/" text of
-            (name : version : _) -> pure $ UserAgent name version
-            _                    -> Error $ "Expected UserAgent in format \"name/version\", got: " <> text
+    where f text = case T.breakOn "/" text of
+            (name, rest)
+              | Just version <- T.stripPrefix "/" rest, not (T.null name), not (T.null version) ->
+                  pure $ UserAgent name version
+            _ -> Error $ "Expected UserAgent in format \"name/version\", got: " <> text

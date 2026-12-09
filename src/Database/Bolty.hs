@@ -398,7 +398,7 @@ withRetryTransactionMode
 withRetryTransactionMode mode RetryConfig{maxRetries, initialDelay, maxDelay} conn action =
     go maxRetries initialDelay
   where
-    go 0 _     = withTxMode mode conn action
+    go n _ | n <= 0 = withTxMode mode conn action
     go n delay = do
       result <- try $ withTxMode mode conn action
       case result of
@@ -410,19 +410,36 @@ withRetryTransactionMode mode RetryConfig{maxRetries, initialDelay, maxDelay} co
           _ -> throwIO e
 
 
--- | Convenience: acquire a pooled connection, run a retrying write
--- transaction, and release.
+-- | Convenience: acquire a pooled connection per attempt, run a retrying write
+-- transaction, and release. Re-acquires a fresh connection on retry so backoff
+-- sleeps do not hold pool slots and broken connections are replaced.
 withTransaction' :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
 withTransaction' pool@BoltPool{bpRetryConfig} action =
-  withConnection pool $ \conn ->
-    withRetryTransactionMode WriteAccess bpRetryConfig conn action
+  withPoolRetryTransaction WriteAccess bpRetryConfig pool action
 
 
--- | Convenience: acquire a pooled connection, run a retrying read
+-- | Convenience: acquire a pooled connection per attempt, run a retrying read
 -- transaction, and release.
 withReadTransaction' :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
 withReadTransaction' pool@BoltPool{bpRetryConfig} action =
-  withConnection pool $ \conn ->
-    withRetryTransactionMode ReadAccess bpRetryConfig conn action
+  withPoolRetryTransaction ReadAccess bpRetryConfig pool action
+
+withPoolRetryTransaction
+  :: HasCallStack
+  => AccessMode -> RetryConfig -> BoltPool -> (Connection -> IO a) -> IO a
+withPoolRetryTransaction mode RetryConfig{maxRetries, initialDelay, maxDelay} pool action =
+    go maxRetries initialDelay
+  where
+    attempt = withConnection pool $ \conn -> withTxMode mode conn action
+    go n _ | n <= 0 = attempt
+    go n delay = do
+      result <- try attempt
+      case result of
+        Right x -> pure x
+        Left (e :: SomeException) -> case fromException e :: Maybe Error of
+          Just err | isTransient err -> do
+            threadDelay delay
+            go (n - 1) (min maxDelay (delay * 2))
+          _ -> throwIO e
 
 

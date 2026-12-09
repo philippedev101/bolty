@@ -29,17 +29,20 @@ module Database.Bolty.Connection.Pipe
   , commitTx
   , rollbackTx
   , tryRollback
+  , safeReset
   -- * Plain IO wire helpers
   , requireStateIO
   , flushIO
   , fetchIO
+  -- * Pure protocol helpers (exported for testing)
+  , versionAccepted
+  , chunkMessage
   ) where
 
 import           Data.Kind              (Constraint, Type)
-import           Control.Exception      (Exception, SomeException, catch, throwIO, try)
-import           Control.Monad          (when, unless)
+import           Control.Exception      (Exception, SomeException, catch, finally, onException, throwIO, try)
+import           Control.Monad          (when, unless, void)
 import           Control.Monad.Trans    (MonadIO(..))
-import           Control.Monad.Extra    (whenMaybe, whileJustM)
 import           Control.Monad.Except
 import           Data.Persist            (putBE, runPutLazy)
 import qualified Data.Persist            as P
@@ -64,7 +67,7 @@ import           Database.Bolty.Connection.Type
 import qualified Database.Bolty.Connection.Connection as C
 import           Database.Bolty.Message.Response
 import           Database.Bolty.Message.Request
-import           Database.Bolty.Value.Helpers (isNewVersion, versionMajor, supportsLogonLogoff, supportsTelemetry)
+import           Database.Bolty.Value.Helpers (isNewVersion, versionMajor, versionMinor, supportsLogonLogoff, supportsTelemetry)
 import           Database.Bolty.Util
 
 
@@ -83,7 +86,9 @@ exceptToThrow f = runExceptT f >>= \case
 connect :: (MonadIO m, HasCallStack) => ValidatedConfig -> m Connection
 connect ValidatedConfig{..} = do
   (rawConn, tout) <- C.connect use_tls host port timeout
-  (server_version, agent, conn_id, telem, idleTimeout) <- exceptToThrow $ handshake rawConn tout ValidatedConfig{..}
+  (server_version, agent, conn_id, telem, idleTimeout) <-
+    liftIO $ (exceptToThrow $ handshake rawConn tout ValidatedConfig{..})
+      `onException` catch @SomeException (C.close rawConn tout) (\_ -> pure ())
   stateRef <- liftIO $ newIORef Ready
   now <- liftIO getMonotonicTimeNSec
   actRef <- liftIO $ newIORef now
@@ -99,35 +104,50 @@ connect ValidatedConfig{..} = do
 
 -- | Send GOODBYE (if supported) and close the connection.
 close :: (MonadIO m, HasCallStack) => Connection -> m ()
-close Connection{rawConnection, timeout_milliseconds, version, server_state} = exceptToThrow $ do
-  _ <- whenMaybe (isNewVersion version) $ sendRequest rawConnection timeout_milliseconds RGoodbye
-  liftIO $ writeIORef server_state Disconnected
-  C.close rawConnection timeout_milliseconds
+close Connection{rawConnection, timeout_milliseconds, version, server_state} = liftIO $
+  ( when (isNewVersion version) $
+      catch @SomeException
+        (void $ exceptToThrow $ sendRequest rawConnection timeout_milliseconds RGoodbye)
+        (\_ -> pure ())
+  ) `finally` do
+      writeIORef server_state Disconnected
+      catch @SomeException (C.close rawConnection timeout_milliseconds) (\_ -> pure ())
 
 
 -- | Send RESET and transition the connection back to the Ready state.
+-- Marks the connection 'Defunct' if the reset fails or the transport errors.
 reset :: (MonadIO m, HasCallStack) => Connection -> m ()
-reset Connection{rawConnection, timeout_milliseconds, server_state} = exceptToThrow $ do
-  sendRequest rawConnection timeout_milliseconds RReset
-  response <- receiveResponse rawConnection timeout_milliseconds
-  case response of
-    (RSuccess _) -> liftIO $ writeIORef server_state Ready
-    _            -> throwError ResetFailed
+reset Connection{rawConnection, timeout_milliseconds, server_state} = liftIO $
+  (exceptToThrow $ do
+    sendRequest rawConnection timeout_milliseconds RReset
+    response <- receiveResponse rawConnection timeout_milliseconds
+    case response of
+      (RSuccess _) -> liftIO $ writeIORef server_state Ready
+      _            -> do
+        liftIO $ writeIORef server_state Defunct
+        throwError ResetFailed
+  ) `onException` writeIORef server_state Defunct
 
 
 -- | Check if a Pipe is alive by sending RESET and expecting SUCCESS.
 -- Returns True if healthy, False otherwise. Catches all exceptions.
 ping :: MonadIO m => Connection -> m Bool
 ping Connection{rawConnection, timeout_milliseconds, server_state} = liftIO $ do
-  result <- try @SomeException $ runExceptT $ do
-    sendRequest rawConnection timeout_milliseconds RReset
-    response <- receiveResponse rawConnection timeout_milliseconds
-    case response of
-      (RSuccess _) -> liftIO $ writeIORef server_state Ready
-      _            -> throwError ResetFailed
-  pure $ case result of
-    Right (Right _) -> True
-    _               -> False
+  st <- readIORef server_state
+  if st == Disconnected || st == Defunct
+    then pure False
+    else do
+      result <- try @SomeException $ runExceptT $ do
+        sendRequest rawConnection timeout_milliseconds RReset
+        response <- receiveResponse rawConnection timeout_milliseconds
+        case response of
+          (RSuccess _) -> liftIO $ writeIORef server_state Ready
+          _            -> throwError ResetFailed
+      case result of
+        Right (Right _) -> pure True
+        _               -> do
+          writeIORef server_state Defunct
+          pure False
 
 
 -- | Check that the connection is in one of the allowed states, or throw 'InvalidState'
@@ -157,12 +177,11 @@ handshake rawConn tout ValidatedConfig{versions, user_agent, scheme = authScheme
     when (not $ versionAccepted server_version versions) $ throwError $ UnsupportedServerVersion server_version
     if supportsLogonLogoff server_version then do
       -- Bolt 5.1+: HELLO without credentials (no scheme/principal/credentials fields)
-      let serverMinor = fromIntegral ((server_version `shiftR` 8) .&. 0xFF) :: Word8
       let helloDict = PsDictionary $ H.fromList $
             [ ("user_agent", PS.toPs user_agent)
             ] <>
             -- Bolt 5.3+ requires bolt_agent dictionary
-            ( if serverMinor >= 3 then
+            ( if (versionMajor server_version, versionMinor server_version) >= (5, 3) then
                 [("bolt_agent", PsDictionary $ H.singleton "product" (PS.toPs user_agent))]
               else
                 []
@@ -228,21 +247,26 @@ handshake rawConn tout ValidatedConfig{versions, user_agent, scheme = authScheme
 
 -- | Check if a server version response matches any of the client's version specs.
 -- The client sends compact version specs: word32 = [0, range, minor, major].
--- The server responds with: word32 = [0, 0, minor, major].
--- A server version matches a spec if the majors match and the server minor
--- falls in [spec_minor - range, spec_minor].
+-- The server responds with: word32 = [0, 0, minor, major] (or 0 if no version
+-- could be negotiated).
+-- A server version matches a non-zero spec if the upper 16 bits are zero, the
+-- majors match, and the server minor falls in [spec_minor - range, spec_minor].
 versionAccepted :: Word32 -> [Word32] -> Bool
-versionAccepted serverVer = any matches
+versionAccepted 0 _ = False
+versionAccepted serverVer specs
+  | (serverVer .&. 0xFFFF0000) /= 0 = False
+  | otherwise = any matches specs
   where
     serverMajor = fromIntegral (serverVer .&. 0xFF) :: Word8
     serverMinor = fromIntegral ((serverVer `shiftR` 8) .&. 0xFF) :: Word8
+    matches 0 = False
     matches spec =
       let specMajor = fromIntegral (spec .&. 0xFF) :: Word8
           specMinor = fromIntegral ((spec `shiftR` 8) .&. 0xFF) :: Word8
           specRange = fromIntegral ((spec `shiftR` 16) .&. 0xFF) :: Word8
       in serverMajor == specMajor
          && serverMinor <= specMinor
-         && serverMinor >= specMinor - specRange
+         && specMinor - serverMinor <= specRange
 
 
 -- | Receive and decode a chunked BOLT response from the wire.
@@ -252,32 +276,41 @@ receiveResponse :: MonadPipe m => NC.Connection -> Int -> m Response
 receiveResponse rawConn tout = readMessage
   where
     readMessage = do
-      bs :: BS.ByteString <- whileJustM $ do
-              size :: Word16 <- C.receiveBinary rawConn tout 2
-              if size == 0 then
-                pure Nothing
-              else
-                Just <$> C.receiveBytestring rawConn tout (fromIntegral size)
+      chunks <- readChunks []
+      let bs = BS.concat (reverse chunks)
       if BS.null bs
         then readMessage  -- NOOP: discard and read next message
         else case PS.unpack' bs of
           Left e         -> throwError $ CannotReadResponse e
           Right response -> pure response
 
+    readChunks acc = do
+      size :: Word16 <- C.receiveBinary rawConn tout 2
+      if size == 0
+        then pure acc
+        else do
+          chunk <- C.receiveBytestring rawConn tout (fromIntegral size)
+          readChunks (chunk : acc)
+
 
 -- | Serialize and send a BOLT request as chunked data on the wire.
 sendRequest :: MonadPipe m => NC.Connection -> Int -> Request -> m ()
 sendRequest rawConn tout request = sendPs rawConn tout (PS.toPs request)
 
-sendPs :: MonadPipe m => NC.Connection -> Int -> Ps -> m ()
-sendPs rawConn tout ps = do
-  let bs = PS.pack ps
+-- | Frame a serialized PackStream message into Bolt 16-bit length-prefixed
+-- chunks (max 65,535 bytes each), terminated by a 0x0000 end-of-message marker.
+chunkMessage :: BSL.ByteString -> BS.ByteString
+chunkMessage bs =
   let chunks = chunksOfBSL 65_535 bs
-  let encoded = BSL.toStrict $ mconcat (map addChunkHeader chunks) <> BSL.pack [0, 0]
-  C.send rawConn tout encoded
-  where addChunkHeader :: BSL.ByteString -> BSL.ByteString
-        addChunkHeader chunk = let size = fromIntegral (BSL.length chunk) :: Word16
-                                in runPutLazy (putBE size) <> chunk
+  in BSL.toStrict $ mconcat (map addChunkHeader chunks) <> BSL.pack [0, 0]
+  where
+    addChunkHeader :: BSL.ByteString -> BSL.ByteString
+    addChunkHeader chunk =
+      let size = fromIntegral (BSL.length chunk) :: Word16
+      in runPutLazy (putBE size) <> chunk
+
+sendPs :: MonadPipe m => NC.Connection -> Int -> Ps -> m ()
+sendPs rawConn tout ps = C.send rawConn tout (chunkMessage (PS.pack ps))
 
 
 -- | Send a request through a 'Connection'.
@@ -295,35 +328,56 @@ fetch Connection{rawConnection, timeout_milliseconds} =
 -- | Send LOGOFF, expect SUCCESS, transition to Authentication state.
 -- Only valid on Bolt 5.1+ connections in Ready state.
 logoff :: (MonadIO m, HasCallStack) => Connection -> m ()
-logoff Connection{rawConnection, timeout_milliseconds, server_state} = exceptToThrow $ do
-  sendRequest rawConnection timeout_milliseconds RLogoff
-  response <- receiveResponse rawConnection timeout_milliseconds
+logoff conn@Connection{version, server_state} = liftIO $ do
+  unless (supportsLogonLogoff version) $
+    throwIO $ WrongMessageFormat "LOGOFF requires Bolt 5.1+"
+  requireStateIO conn [Ready] "LOGOFF"
+  flushIO conn RLogoff
+  response <- fetchIO conn
   case response of
-    RSuccess _ -> liftIO $ writeIORef server_state Authentication
-    _          -> throwError $ WrongMessageFormat "Expected SUCCESS after LOGOFF"
+    RSuccess _ -> writeIORef server_state Authentication
+    RFailure Failure{code, message} -> do
+      writeIORef server_state Failed
+      safeReset conn
+      throwIO $ ResponseErrorFailure code message
+    _ -> do
+      writeIORef server_state Defunct
+      throwIO $ WrongMessageFormat "Expected SUCCESS after LOGOFF"
 
 
 -- | Send LOGON with credentials, expect SUCCESS, transition to Ready state.
 -- Only valid on Bolt 5.1+ connections in Authentication state.
 logon :: (MonadIO m, HasCallStack) => Connection -> Scheme -> m ()
-logon Connection{rawConnection, timeout_milliseconds, server_state} authScheme = exceptToThrow $ do
-  sendRequest rawConnection timeout_milliseconds $ RLogon $ Logon authScheme
-  response <- receiveResponse rawConnection timeout_milliseconds
+logon conn@Connection{version, server_state} authScheme = liftIO $ do
+  unless (supportsLogonLogoff version) $
+    throwIO $ WrongMessageFormat "LOGON requires Bolt 5.1+"
+  requireStateIO conn [Authentication] "LOGON"
+  flushIO conn $ RLogon $ Logon authScheme
+  response <- fetchIO conn
   case response of
-    RSuccess _ -> liftIO $ writeIORef server_state Ready
-    _          -> throwError AuthentificationFailed
+    RSuccess _ -> writeIORef server_state Ready
+    _ -> do
+      writeIORef server_state Defunct
+      throwIO AuthentificationFailed
 
 
 -- | Send a TELEMETRY message if the server supports it.
 -- No-op if telemetry is not enabled or version < 5.4.
 sendTelemetry :: (MonadIO m, HasCallStack) => Connection -> TelemetryApi -> m ()
-sendTelemetry Connection{telemetry_enabled, version, rawConnection, timeout_milliseconds} api
-  | telemetry_enabled && supportsTelemetry version = exceptToThrow $ do
-      sendRequest rawConnection timeout_milliseconds $ RTelemetry api
-      response <- receiveResponse rawConnection timeout_milliseconds
+sendTelemetry conn@Connection{telemetry_enabled, version, server_state} api
+  | telemetry_enabled && supportsTelemetry version = liftIO $ do
+      requireStateIO conn [Ready] "TELEMETRY"
+      flushIO conn $ RTelemetry api
+      response <- fetchIO conn
       case response of
         RSuccess _ -> pure ()
-        _          -> throwError $ WrongMessageFormat "Expected SUCCESS after TELEMETRY"
+        RFailure Failure{code, message} -> do
+          writeIORef server_state Failed
+          safeReset conn
+          throwIO $ ResponseErrorFailure code message
+        _ -> do
+          writeIORef server_state Defunct
+          throwIO $ WrongMessageFormat "Expected SUCCESS after TELEMETRY"
   | otherwise = pure ()
 
 
@@ -370,67 +424,83 @@ connectionCreatedAt Connection{createdAt} = createdAt
 -- Transaction primitives (plain IO)
 -- ---------------------------------------------------------------------------
 
+-- | Try to reset a connection after a failure; if reset fails (e.g. server
+-- closed the socket after a fatal protocol error), mark the connection
+-- 'Defunct' instead of masking the original error.
+safeReset :: Connection -> IO ()
+safeReset conn = do
+  res <- try @SomeException (reset conn)
+  case res of
+    Right () -> pure ()
+    Left _   -> setState conn Defunct
+
 -- | Begin an explicit transaction with bookmarks and access mode.
 beginTx :: HasCallStack => Connection -> Begin -> IO ()
-beginTx conn@Connection{rawConnection, timeout_milliseconds, server_state} params = exceptToThrow $ do
-  requireState conn [Ready] "BEGIN"
-  sendRequest rawConnection timeout_milliseconds $ RBegin params
-  response <- receiveResponse rawConnection timeout_milliseconds
+beginTx conn@Connection{server_state} params = do
+  requireStateIO conn [Ready] "BEGIN"
+  flushIO conn $ RBegin params
+  response <- fetchIO conn
   case response of
-    RSuccess _ -> liftIO $ writeIORef server_state TXready
+    RSuccess _ -> writeIORef server_state TXready
     RFailure Failure{code, message} -> do
-      liftIO $ writeIORef server_state Failed
-      liftIO $ reset conn
-      throwError $ ResponseErrorFailure code message
+      writeIORef server_state Failed
+      safeReset conn
+      throwIO $ ResponseErrorFailure code message
     _ -> do
-      liftIO $ reset conn
-      throwError $ WrongMessageFormat "Unexpected response to BEGIN"
+      safeReset conn
+      throwIO $ WrongMessageFormat "Unexpected response to BEGIN"
 
 -- | Commit the current transaction and return the bookmark (if any).
 commitTx :: HasCallStack => Connection -> IO (Maybe T.Text)
-commitTx conn@Connection{rawConnection, timeout_milliseconds, server_state} = exceptToThrow $ do
-  requireState conn [TXready] "COMMIT"
-  sendRequest rawConnection timeout_milliseconds RCommit
-  response <- receiveResponse rawConnection timeout_milliseconds
+commitTx conn@Connection{server_state} = do
+  requireStateIO conn [TXready] "COMMIT"
+  flushIO conn RCommit
+  response <- fetchIO conn
   case response of
     RSuccess meta -> do
-      liftIO $ writeIORef server_state Ready
+      writeIORef server_state Ready
       pure $ extractBookmark meta
     RFailure Failure{code, message} -> do
-      liftIO $ writeIORef server_state Failed
-      liftIO $ reset conn
-      throwError $ ResponseErrorFailure code message
+      writeIORef server_state Failed
+      safeReset conn
+      throwIO $ ResponseErrorFailure code message
     _ -> do
-      liftIO $ reset conn
-      throwError $ WrongMessageFormat "Unexpected response to COMMIT"
+      safeReset conn
+      throwIO $ WrongMessageFormat "Unexpected response to COMMIT"
 
 -- | Rollback the current transaction.
 rollbackTx :: HasCallStack => Connection -> IO ()
-rollbackTx conn@Connection{rawConnection, timeout_milliseconds, server_state} = exceptToThrow $ do
-  requireState conn [TXready] "ROLLBACK"
-  sendRequest rawConnection timeout_milliseconds RRollback
-  response <- receiveResponse rawConnection timeout_milliseconds
+rollbackTx conn@Connection{server_state} = do
+  requireStateIO conn [TXready] "ROLLBACK"
+  flushIO conn RRollback
+  response <- fetchIO conn
   case response of
-    RSuccess _ -> liftIO $ writeIORef server_state Ready
+    RSuccess _ -> writeIORef server_state Ready
     RFailure Failure{code, message} -> do
-      liftIO $ writeIORef server_state Failed
-      liftIO $ reset conn
-      throwError $ ResponseErrorFailure code message
+      writeIORef server_state Failed
+      safeReset conn
+      throwIO $ ResponseErrorFailure code message
     _ -> do
-      liftIO $ reset conn
-      throwError $ WrongMessageFormat "Unexpected response to ROLLBACK"
+      safeReset conn
+      throwIO $ WrongMessageFormat "Unexpected response to ROLLBACK"
 
 
 -- | Try to rollback the current transaction, ignoring errors.
 -- Used as cleanup in onException handlers.
+-- When in @TXready@, sends @ROLLBACK@ (falling back to @RESET@ on failure).
+-- When in @TXstreaming@ or @Failed@, sends @RESET@ to abort the transaction
+-- and discard any open result stream (marking 'Defunct' if reset fails).
 tryRollback :: Connection -> IO ()
 tryRollback conn = do
   st <- getState conn
-  when (st == TXready || st == TXstreaming) $
-    catch (rollbackTx conn) handler
-  where
-    handler :: Error -> IO ()
-    handler _ = pure ()
+  case st of
+    TXready ->
+      catch @SomeException (rollbackTx conn) (\_ -> safeReset conn)
+    TXstreaming ->
+      safeReset conn
+    Failed ->
+      safeReset conn
+    _ -> pure ()
 
 
 -- ---------------------------------------------------------------------------
@@ -443,12 +513,14 @@ requireStateIO conn allowed action = do
   st <- getState conn
   unless (st `elem` allowed) $ throwIO $ InvalidState st action
 
--- | Send a request, throwing on wire error.
+-- | Send a request, throwing on wire error and marking the connection 'Defunct'.
 flushIO :: HasCallStack => Connection -> Request -> IO ()
-flushIO Connection{rawConnection, timeout_milliseconds} req =
-  exceptToThrow $ sendRequest rawConnection timeout_milliseconds req
+flushIO conn@Connection{rawConnection, timeout_milliseconds} req =
+  exceptToThrow (sendRequest rawConnection timeout_milliseconds req)
+    `onException` setState conn Defunct
 
--- | Receive a response, throwing on wire error.
+-- | Receive a response, throwing on wire/parse error and marking the connection 'Defunct'.
 fetchIO :: HasCallStack => Connection -> IO Response
-fetchIO Connection{rawConnection, timeout_milliseconds} =
-  exceptToThrow $ receiveResponse rawConnection timeout_milliseconds
+fetchIO conn@Connection{rawConnection, timeout_milliseconds} =
+  exceptToThrow (receiveResponse rawConnection timeout_milliseconds)
+    `onException` setState conn Defunct

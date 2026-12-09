@@ -59,24 +59,40 @@ instance PS.PackStream Response where
 
 
 
--- | Parse a RUN SUCCESS response for an auto-commit transaction.
+-- | Look up an optional key in a PackStream dictionary (Either version).
+-- Returns the default when the key is absent, but surfaces a decode error if
+-- the key is present with the wrong PackStream type.
+lookupOptionalDefault :: PS.PackStream v => T.Text -> v -> H.HashMap T.Text Ps -> Either T.Text v
+lookupOptionalDefault key defVal m = case H.lookup key m of
+  Nothing  -> Right defVal
+  Just val -> case PS.fromPs val of
+    PS.Success v -> Right v
+    PS.Error err -> Left err
+
+-- | Parse a RUN SUCCESS response (auto-commit or explicit transaction).
 makeResponseRunAutoCommitTransaction :: H.HashMap T.Text Ps -> Either T.Text SuccessRun
 makeResponseRunAutoCommitTransaction map = do
-  fields <- PS.lookupMaybeError "fields" map
-  t_first <- PS.lookupMaybeError "t_first" map
-  pure $ AutoCommitTransaction $ SuccessRunAutoCommitTransaction fields t_first
+  fields  <- lookupOptionalDefault "fields" V.empty map
+  t_first <- lookupOptionalDefault "t_first" 0 map
+  case H.lookup "qid" map of
+    Nothing -> pure $ AutoCommitTransaction $ SuccessRunAutoCommitTransaction fields t_first
+    Just qidPs -> case PS.fromPs qidPs of
+      PS.Success qid -> pure $ ExplicitTransaction $ SuccessRunExplicitTransaction fields t_first qid
+      PS.Error err   -> Left err
 
 
 
 -- | Build a 'SuccessPull' from collected records and PULL SUCCESS metadata (Either version).
+-- Per the Bolt specification, @t_last@, @type@, and @db@ are optional metadata
+-- fields; missing keys default to @0@ / @\"\"@ while mistyped values still fail.
 makeSuccessPull :: V.Vector Record -> H.HashMap T.Text Ps -> Either T.Text SuccessPull
 makeSuccessPull records map = do
   let bookmark = case PS.lookupMaybeError "bookmark" map of
                    Right b -> Just b
                    Left _  -> Nothing
-  t_last <- PS.lookupMaybeError "t_last" map
-  type_ <- PS.lookupMaybeError "type" map
-  db <- PS.lookupMaybeError "db" map
+  t_last <- lookupOptionalDefault "t_last" 0 map
+  type_  <- lookupOptionalDefault "type" "" map
+  db     <- lookupOptionalDefault "db" "" map
   let stats = H.lookup "stats" map
   let parsedStats = parseStats stats
   let plan = H.lookup "plan" map
@@ -173,21 +189,9 @@ data SuccessDiscardLast = SuccessDiscardLast
 
 -- | Build a 'SuccessPull' from collected records and PULL SUCCESS metadata (Result version).
 mapToSuccessPull :: V.Vector Record -> H.HashMap T.Text Ps -> PS.Result SuccessPull
-mapToSuccessPull records map = do
-  bookmark :: Maybe T.Text <- PS.lookupMaybe "bookmark" map
-  t_last :: Int64    <- PS.lookupWithError "t_last" map "could not find \"t_last\" in Pull response"
-  type_ :: T.Text    <- PS.lookupWithError "type" map "could not find \"type\" in Pull response"
-  db :: T.Text       <- PS.lookupWithError "db" map "could not find \"db\" in Pull response"
-  let stats         = H.lookup "stats" map
-  let parsedStats   = parseStats stats
-  let plan          = H.lookup "plan" map
-  let profile       = H.lookup "profile" map
-  let notifications = H.lookup "notifications" map
-  let parsedNotifications = parseNotifications notifications
-  let parsedPlan    = parsePlan plan
-  let parsedProfile = parseProfile profile
-  let infos = QueryMeta{bookmark, t_last, type_, stats, parsedStats, plan, profile, notifications, parsedNotifications, parsedPlan, parsedProfile, db}
-  pure $ SuccessPull{records, infos}
+mapToSuccessPull records map = case makeSuccessPull records map of
+  Right sp -> PS.Success sp
+  Left err -> PS.Error err
 
 
 

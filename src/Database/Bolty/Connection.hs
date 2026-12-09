@@ -113,14 +113,19 @@ requestResponseRunIO conn cypher params = do
         Left err -> throwIO $ WrongMessageFormat err
         Right v  -> pure v
     RIgnored -> do
-      P.reset conn
+      P.safeReset conn
       throwIO ResponseErrorIgnored
     RFailure Failure{code, message} -> do
       P.setState conn Failed
-      P.reset conn
+      -- Auto-commit queries recover to Ready immediately; explicit transactions
+      -- stay in Failed so subsequent queries in the same failed transaction
+      -- cannot silently auto-commit (tryRollback resets on unwind).
+      case st of
+        TXready -> pure ()
+        _       -> P.safeReset conn
       throwIO $ ResponseErrorFailure code message
     RRecord _ -> do
-      P.reset conn
+      P.safeReset conn
       throwIO ResponseErrorRecords
 
 -- | Pull all records from an in-progress query.
@@ -155,11 +160,14 @@ requestResponsePullIO conn = do
               Left err -> throwIO $ WrongMessageFormat err
               Right v  -> pure v
         RIgnored -> do
-          P.reset conn
+          P.safeReset conn
           throwIO ResponseErrorIgnored
         RFailure Failure{code, message} -> do
+          st <- P.getState conn
           P.setState conn Failed
-          P.reset conn
+          case st of
+            TXstreaming -> pure ()
+            _           -> P.safeReset conn
           throwIO $ ResponseErrorFailure code message
         RRecord record -> do
           pushGrowVec gv record
@@ -212,37 +220,53 @@ timedQuery conn cypher params = do
   P.flushIO conn (RPull pull)
 
   -- Receive RUN response
-  runResult <- try @SomeException $ do
-    runResponse <- P.fetchIO conn
-    case runResponse of
-      RSuccess meta -> do
-        P.setState conn $ case st of
-          TXready -> TXstreaming
-          _       -> Streaming
-        case makeResponseRunAutoCommitTransaction meta of
-          Left err -> throwIO $ WrongMessageFormat err
-          Right v  -> pure v
-      RFailure Failure{code, message} -> do
-        P.setState conn Failed
-        throwIO $ ResponseErrorFailure code message
-      RIgnored ->
-        throwIO ResponseErrorIgnored
-      RRecord _ ->
-        throwIO ResponseErrorRecords
+  runResponse <- P.fetchIO conn `onException` P.setState conn Defunct
+  runResp <- case runResponse of
+    RSuccess meta -> do
+      P.setState conn $ case st of
+        TXready -> TXstreaming
+        _       -> Streaming
+      case makeResponseRunAutoCommitTransaction meta of
+        Left err -> do
+          -- Server accepted RUN and is now streaming PULL responses; mark
+          -- Defunct rather than leaving unread records on the wire.
+          P.setState conn Defunct
+          throwIO $ WrongMessageFormat err
+        Right v -> pure v
+    RFailure Failure{code, message} -> do
+      P.setState conn Failed
+      -- RUN failed: consume the IGNORED response for the pipelined PULL.
+      -- For auto-commit queries, RESET back to Ready immediately. For explicit
+      -- transactions, stay in Failed so subsequent queries inside the same
+      -- transaction block cannot silently auto-commit if the caller catches
+      -- this exception (withTxMode's tryRollback resets to Ready on unwind).
+      cleanupRes <- try @SomeException $ do
+        _ <- P.fetchIO conn
+        case st of
+          TXready -> pure ()
+          _       -> P.reset conn
+      case cleanupRes of
+        Right () -> pure ()
+        Left _   -> P.setState conn Defunct
+      throwIO $ ResponseErrorFailure code message
+    RIgnored -> do
+      cleanupRes <- try @SomeException $ do
+        _ <- P.fetchIO conn
+        P.reset conn
+      case cleanupRes of
+        Right () -> pure ()
+        Left _   -> P.setState conn Defunct
+      throwIO ResponseErrorIgnored
+    RRecord _ -> do
+      P.setState conn Defunct
+      throwIO ResponseErrorRecords
 
-  case runResult of
-    Left err -> do
-      -- RUN failed: consume the IGNORED response for the pipelined PULL
-      _ <- P.fetchIO conn
-      P.reset conn
-      throwIO err
-    Right runResp -> do
-      -- Receive PULL responses
-      gv <- newGrowVec
-      pullResp <- pullRecords conn gv
-      t1 <- getMonotonicTimeNSec
-      traceEventIO "STOP boltWireIO"
-      pure (runResp, pullResp, t1 - t0)
+  -- Receive PULL responses
+  gv <- newGrowVec
+  pullResp <- pullRecords conn gv
+  t1 <- getMonotonicTimeNSec
+  traceEventIO "STOP boltWireIO"
+  pure (runResp, pullResp, t1 - t0)
 
 -- | Pull all records from an in-progress pipelined query.
 -- The initial PULL has already been sent; this receives responses and handles has_more pagination.
@@ -270,11 +294,14 @@ pullRecords conn gv = do
           Left err -> throwIO $ WrongMessageFormat err
           Right v  -> pure v
     RIgnored -> do
-      P.reset conn
+      P.safeReset conn
       throwIO ResponseErrorIgnored
     RFailure Failure{code, message} -> do
+      st <- P.getState conn
       P.setState conn Failed
-      P.reset conn
+      case st of
+        TXstreaming -> pure ()
+        _           -> P.safeReset conn
       throwIO $ ResponseErrorFailure code message
     RRecord record -> do
       pushGrowVec gv record
@@ -315,5 +342,5 @@ withTxMode :: HasCallStack => AccessMode -> Connection -> (Connection -> IO a) -
 withTxMode mode conn action = do
   P.beginTx conn (Begin V.empty Nothing H.empty mode Nothing Nothing)
   result <- action conn `onException` P.tryRollback conn
-  _ <- P.commitTx conn
+  _ <- P.commitTx conn `onException` P.tryRollback conn
   pure result

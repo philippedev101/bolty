@@ -1,5 +1,5 @@
 name:                bolty
-version:             0.2.0.0
+version:             0.3.0.0
 synopsis:            Haskell driver for Neo4j (BOLT protocol 4.4-5.4)
 description: |-
   Native Haskell driver for Neo4j graph database using the BOLT protocol.
@@ -12,8 +12,8 @@ maintainer:          philippedev101@gmail.com
 copyright:           (c) 2023-2026 philippedev101
 category:            Database
 license-file:        LICENSE
-tested-with:         GHC == 9.6.7 || == 9.8.4 || == 9.10.3 || == 9.12.3
-extra-source-files:
+tested-with:         GHC == 9.6.7 || == 9.8.4 || == 9.10.3 || == 9.12.3 || == 9.12.4
+extra-doc-files:
 - readme.md
 - changelog.md
 
@@ -113,7 +113,7 @@ library:
   dependencies:
     - aeson              >= 2.1  && < 2.3
     - base64-bytestring  >= 1.0  && < 1.3
-    - packstream-bolt    >= 0.1  && < 0.2
+    - packstream-bolt    >= 0.1.1.0 && < 0.2
     - resource-pool      >= 0.4  && < 0.5
     - scientific         >= 0.3  && < 0.4
     - time               >= 1.11 && < 1.15
@@ -126,14 +126,14 @@ tests:
     source-dirs: test
     main: Main.hs
     dependencies:
-      - sandwich
+      - sandwich         >= 0.2  && < 0.4
       - bolty
-      - packstream-bolt
-      - vector
-      - unordered-containers
-      - aeson
-      - bytestring
-      - QuickCheck
+      - packstream-bolt  >= 0.1.1.0 && < 0.2
+      - vector           >= 0.13 && < 0.14
+      - unordered-containers >= 0.2 && < 0.3
+      - aeson            >= 2.1  && < 2.3
+      - bytestring       >= 0.11 && < 0.13
+      - QuickCheck       >= 2.14 && < 2.19
     ghc-options:
       - -threaded
       - -rtsopts
@@ -148,11 +148,11 @@ tests:
     source-dirs: integration
     main: Main.hs
     dependencies:
-      - sandwich
+      - sandwich         >= 0.2  && < 0.4
       - bolty
-      - packstream-bolt
-      - vector
-      - unordered-containers
+      - packstream-bolt  >= 0.1.1.0 && < 0.2
+      - vector           >= 0.13 && < 0.14
+      - unordered-containers >= 0.2 && < 0.3
     ghc-options:
       - -threaded
       - -rtsopts

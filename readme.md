@@ -12,19 +12,20 @@ Native Haskell driver for [Neo4j](https://neo4j.com/) using the BOLT protocol (v
 - **All Neo4j types** — nodes, relationships, paths, temporal (date, time, datetime, duration), spatial (point2D, point3D)
 - **Query metadata** — server timing, query statistics, notifications, EXPLAIN/PROFILE plans
 - **TLS support** via `crypton-connection`
-- **Multi-auth** — basic, bearer token, Kerberos, custom schemes, plus LOGON/LOGOFF for Bolt 5.1+
+- **Multi-auth** - basic, bearer token, and Kerberos schemes, plus LOGON/LOGOFF for Bolt 5.1+
 
 ## Quick start
 
 ```haskell
 import qualified Database.Bolty as Bolt
 import           Data.Default   (def)
+import           Validation     (Validation(..))
 
 main :: IO ()
 main = do
   let cfg = def{ Bolt.scheme = Bolt.Basic "neo4j" "password", Bolt.use_tls = False }
   case Bolt.validateConfig cfg of
-    Failure errs -> mapM_ putStrLn errs
+    Failure errs -> print errs
     Success vc   -> do
       conn <- Bolt.connect vc
       result <- Bolt.runBolt conn $
@@ -61,8 +62,7 @@ Default config: `127.0.0.1:7687`, no auth, TLS on, 10s timeout, BOLT 5.4 down to
 None                          -- no auth
 Basic "user" "pass"           -- username/password
 Bearer "jwt-token"            -- SSO / JWT token
-Kerberos "base64-ticket"      -- Kerberos
-Custom "scheme" credentials   -- custom auth provider
+Kerberos                      -- Kerberos (ticket obtained externally)
 ```
 
 ## The BoltM monad
@@ -138,11 +138,9 @@ When a query returns full nodes, decode properties from within:
 data Person = Person { name :: Text, age :: Int64 }
 
 personDecoder :: RowDecoder Person
-personDecoder = do
-  n <- field "p" node
-  pure $ Person
-    <$> nodeProperty "name" text n
-    <*> nodeProperty "age"  int64 n
+personDecoder = field "p" $
+  Person <$> nodeProperty "name" text
+         <*> nodeProperty "age"  int64
 ```
 
 ### Other decoders
@@ -230,7 +228,7 @@ NeverPing       -- skip health check (fastest, use in trusted environments)
 For Neo4j causal clusters with multiple servers:
 
 ```haskell
-let cfg = def{ scheme = Basic "neo4j" "pass", routing = EnableRouting Nothing }
+let cfg = def{ scheme = Basic "neo4j" "pass", routing = Routing }
 
 routingPool <- createRoutingPool validatedConfig defaultRoutingPoolConfig
 
@@ -269,17 +267,17 @@ bookmarks <- getLastBookmarks session
 ```haskell
 (result, meta) <- runBolt conn $ queryMetaWith decoder cypher params
 -- meta :: QueryMeta contains:
---   parsedNotifications :: [Notification]  -- warnings, deprecations
---   parsedStats :: Maybe QueryStats         -- nodes/rels created/deleted
---   parsedPlan :: Maybe PlanNode            -- EXPLAIN plan
---   parsedProfile :: Maybe ProfileNode      -- PROFILE with execution stats
---   bookmark, db, tFirst, tLast             -- timing and metadata
+--   parsedNotifications :: Vector Notification  -- warnings, deprecations
+--   parsedStats :: Maybe QueryStats             -- nodes/rels created/deleted
+--   parsedPlan :: Maybe PlanNode                -- EXPLAIN plan
+--   parsedProfile :: Maybe ProfileNode          -- PROFILE with execution stats
+--   bookmark, db, t_last, type_                 -- timing and metadata
 
 -- EXPLAIN a query without executing it
 plan <- runBolt conn $ queryExplain "MATCH (n) RETURN n" mempty
 
--- PROFILE a query with actual execution statistics
-(rows, profile) <- runBolt conn $ queryProfile "MATCH (n) RETURN n" mempty
+-- PROFILE a query with actual execution statistics (uses FromBolt a)
+(rows, profile) <- runBolt conn $ queryProfile @Person "MATCH (n:Person) RETURN n.name AS name, n.age AS age" mempty
 ```
 
 ## Query logging
@@ -288,7 +286,7 @@ plan <- runBolt conn $ queryExplain "MATCH (n) RETURN n" mempty
 let cfg = def{ queryLogger = Just $ \ql meta -> do
       putStrLn $ "Query: " <> show (qlCypher ql)
       putStrLn $ "Rows:  " <> show (qlRowCount ql)
-      putStrLn $ "Time:  " <> show (qlClientTime ql) <> "ns"
+      putStrLn $ "Time:  " <> show (qlClientTime ql) <> "ms"
     }
 ```
 
@@ -322,7 +320,7 @@ Every cell in a query result is a `Bolt` value:
 | date | `BoltDate` | `Date` (days since epoch) |
 | time | `BoltTime` | `Time` (nanos, tz offset) |
 | local time | `BoltLocalTime` | `LocalTime` (nanos since midnight) |
-| datetime | `BoltDateTime` | `DateTime` (seconds, nanos) |
+| datetime | `BoltDateTime` | `DateTime` (seconds, nanos, tz offset) |
 | datetime (zoned) | `BoltDateTimeZoneId` | `DateTimeZoneId` (seconds, nanos, tz name) |
 | local datetime | `BoltLocalDateTime` | `LocalDateTime` (seconds, nanos) |
 | duration | `BoltDuration` | `Duration` (months, days, seconds, nanos) |
@@ -335,7 +333,9 @@ Every cell in a query result is a `Bolt` value:
 
 | Module | Purpose |
 |---|---|
-| `Database.Bolty` | Main entry point, re-exports everything |
+| `Database.Bolty` | Main entry point, re-exports the core API |
+| `Database.Bolty.AccessMode` | Read/write transaction and routing access modes |
+| `Database.Bolty.Admin` | Gated read-only and confirmed-write transaction helpers |
 | `Database.Bolty.Decode` | Record decoders (`Decode`, `RowDecoder`, `FromBolt`) |
 | `Database.Bolty.Pool` | Connection pooling |
 | `Database.Bolty.Routing` | Cluster routing |
@@ -345,13 +345,14 @@ Every cell in a query result is a `Bolt` value:
 | `Database.Bolty.Notification` | Server notifications |
 | `Database.Bolty.Plan` | EXPLAIN/PROFILE plan types |
 | `Database.Bolty.Stats` | Query statistics types |
-| `Database.Bolty.Record` | Record type alias |
+| `Database.Bolty.Record` | Record type alias and field lookup |
+| `Database.Bolty.Value.Type` | Bolt value constructors, graph/temporal/spatial record fields, and Aeson interop |
 
-All other modules under `Database.Bolty.Connection.*`, `Database.Bolty.Message.*`, and `Database.Bolty.Value.*` are **internal** — exposed for `bolty-streamly` but not part of the stable API.
+All other modules under `Database.Bolty.Connection.*`, `Database.Bolty.Message.*`, `Database.Bolty.Util`, and `Database.Bolty.Value.Helpers` are **internal** (exposed for `bolty-streamly`, not part of the stable API).
 
 ## Supported GHC versions
 
-9.6.7, 9.8.4, 9.10.3, 9.12.3
+9.6.7, 9.8.4, 9.10.3, 9.12.3, 9.12.4
 
 ## License
 

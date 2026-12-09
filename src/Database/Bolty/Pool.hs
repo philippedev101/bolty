@@ -60,7 +60,7 @@ defaultRetryConfig = RetryConfig
 type ValidationStrategy :: Type
 data ValidationStrategy
   = AlwaysPing
-  -- ^ Always send RESET before use (current default, safest).
+  -- ^ Always send RESET before use (safest).
   | PingIfIdle !Int
   -- ^ Only ping if the connection has been idle for more than N seconds.
   -- Connections used within the last N seconds are assumed healthy.
@@ -81,7 +81,7 @@ data PoolConfig = PoolConfig
   , retryConfig        :: RetryConfig
   -- ^ Retry configuration for transient failures. Default: 'defaultRetryConfig'.
   , validationStrategy :: ValidationStrategy
-  -- ^ How to validate connections on checkout. Default: 'AlwaysPing'.
+  -- ^ How to validate connections on checkout. Default: @'PingIfIdle' 30@.
   , fetchSize          :: Int64
   -- ^ Maximum number of records per PULL batch. Default: 1000.
   -- Official Neo4j drivers (Java, Python, JS, .NET) default to 1000.
@@ -92,7 +92,7 @@ data PoolConfig = PoolConfig
   -- Official Neo4j drivers default to 1 hour.
   }
 
--- | Default pool configuration: 10 max connections, 60 second idle timeout, 1 ping retry, 1000 fetch size, 1 hour max lifetime.
+-- | Default pool configuration: 10 max connections, 60 second idle timeout, 1 ping retry, @'PingIfIdle' 30@, 1000 fetch size, 1 hour max lifetime.
 defaultPoolConfig :: PoolConfig
 defaultPoolConfig = PoolConfig
   { maxConnections     = 10

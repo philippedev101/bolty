@@ -18,9 +18,9 @@
 -- use 'groupByField' as an escape hatch:
 --
 -- @
--- rs <- queryResult conn "MATCH (p:Parent) OPTIONAL MATCH (p)-[:HAS]->(c:Child) RETURN p.id AS pid, c"
+-- rs <- runBolt conn $ queryResult "MATCH (p:Parent) OPTIONAL MATCH (p)-[:HAS]->(c:Child) RETURN p.id AS pid, c" mempty
 -- groups <- either throwIO pure $ groupByField (field \"pid\" (nullable int64)) rs
--- -- groups :: Vector (Int64, ResultSet)
+-- -- groups :: Vector (Maybe Int64, ResultSet)
 -- -- Each sub-ResultSet contains the rows for that parent.
 -- @
 module Database.Bolty.ResultSet

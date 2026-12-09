@@ -16,7 +16,7 @@
 --
 -- Application code generally knows whether its queries read or write and
 -- doesn't need either gate. Use 'Database.Bolty.withTransaction' or the
--- session-level 'Database.Bolty.Session.readTransaction' \/ 'writeTransaction'
+-- session-level 'Database.Bolty.Session.readTransaction' \/ 'Database.Bolty.Session.writeTransaction'
 -- instead.
 --
 -- This module lives alongside (rather than inside) 'Database.Bolty' to
@@ -135,14 +135,14 @@ instance Exception WriteCountMismatch
 -- =====================================================================
 
 -- | Run a single query in an explicit read transaction on the given
--- connection. The transaction is opened with @mode='r'@, which has two
+-- connection. The transaction is opened with @mode=\"r\"@, which has two
 -- effects:
 --
 -- 1. In cluster setups, the server routes the query to a follower.
 -- 2. The server enforces read-only access: any direct write attempt
 --    (e.g. @CREATE@, @MATCH ... DELETE@) is rejected with
 --    @AccessMode@ before it executes, surfacing as 'Left' from this
---    function with a 'ResponseErrorFailure' inside.
+--    function with a 'Database.Bolty.Connection.Type.ResponseErrorFailure' inside.
 --
 -- The function additionally inspects 'parsedStats' post-hoc. If a
 -- query slips past the server's mode enforcement and reports

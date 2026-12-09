@@ -22,11 +22,13 @@ import           Data.Default                    (Default(..))
 import           Data.Int                        (Int64)
 import           Data.IORef                      (IORef)
 import           Data.Text                       (Text)
+import           Data.Version                    (showVersion)
 import           Data.Word                       (Word16, Word32, Word64)
 import           GHC.Generics                    (Generic)
 import qualified Network.Connection              as NC
 import qualified Data.HashMap.Lazy               as H
 import qualified Data.Text                       as T
+import qualified Paths_bolty
 
 import           Database.Bolty.Connection.Version (Version(..))
 import           Database.Bolty.Logging          (QueryLog(..))
@@ -35,7 +37,7 @@ import           Database.Bolty.Notification     (Notification)
 
 
 -- | Connection configuration. Use 'Data.Default.def' for sensible defaults and
--- override the fields you need. Must be validated with 'validateConfig' before use.
+-- override the fields you need. Must be validated with 'Database.Bolty.validateConfig' before use.
 type Config :: Type
 data Config = Config
   { host         :: T.Text
@@ -75,12 +77,12 @@ instance Default Config where
                     ]
     , timeout     = 10_000
     , routing     = NoRouting
-    , user_agent  = UserAgent{name = "bolty", version = "2.0"}
+    , user_agent  = UserAgent{name = "bolty", version = T.pack (showVersion Paths_bolty.version)}
     , queryLogger         = Nothing
     , notificationHandler = Nothing
     }
 
--- | A validated configuration ready for 'Database.Bolty.connect'. Created via 'validateConfig'.
+-- | A validated configuration ready for 'Database.Bolty.connect'. Created via 'Database.Bolty.validateConfig'.
 type ValidatedConfig :: Type
 data ValidatedConfig = ValidatedConfig
   { host                 :: T.Text
@@ -129,7 +131,7 @@ data Connection = Connection
   -- ^ Server-assigned connection ID.
   , lastActivity         :: IORef Word64
   -- ^ Monotonic nanosecond timestamp of last successful operation.
-  -- Used by 'PingIfIdle' validation strategy to skip health checks
+  -- Used by 'Database.Bolty.Pool.PingIfIdle' validation strategy to skip health checks
   -- on recently-used connections.
   , telemetry_enabled    :: Bool
   -- ^ Whether the server supports telemetry (from HELLO SUCCESS hints).
@@ -144,7 +146,7 @@ data Connection = Connection
   -- ^ Maximum number of records per PULL batch.
   , createdAt            :: Word64
   -- ^ Monotonic nanosecond timestamp when this connection was created.
-  -- Used by the pool to enforce 'maxLifetime'.
+  -- Used by the pool to enforce 'Database.Bolty.Pool.maxLifetime'.
   }
 
 

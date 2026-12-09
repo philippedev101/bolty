@@ -6,15 +6,19 @@
 -- @
 -- import qualified Database.Bolty as Bolt
 -- import           Data.Default   (def)
+-- import           Validation     (Validation(..))
 --
 -- main :: IO ()
 -- main = do
---   cfg  <- Bolt.'validateConfig' def{ Bolt.'scheme' = Bolt.'Basic' \"neo4j\" \"password\" }
---   conn <- Bolt.'connect' cfg
---   rows <- Bolt.'runBolt' conn $
---     Bolt.'queryWith' (Bolt.'field' \"n\" Bolt.'node') \"MATCH (n) RETURN n LIMIT 10\" mempty
---   print rows  -- Either DecodeError (Vector Node)
---   Bolt.'close' conn
+--   let cfg = def{ Bolt.'scheme' = Bolt.'Basic' \"neo4j\" \"password\" }
+--   case Bolt.'validateConfig' cfg of
+--     Failure errs -> print errs
+--     Success vc   -> do
+--       conn <- Bolt.'connect' vc
+--       rows <- Bolt.'runBolt' conn $
+--         Bolt.'queryWith' (Bolt.'field' \"n\" Bolt.'node') \"MATCH (n) RETURN n LIMIT 10\" mempty
+--       print rows  -- Either DecodeError (Vector Node)
+--       Bolt.'close' conn
 -- @
 module Database.Bolty
   ( -- * Configuration

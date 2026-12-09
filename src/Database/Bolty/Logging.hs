@@ -10,7 +10,7 @@ import qualified Data.Text               as T
 import           Data.PackStream.Ps      (Ps)
 
 
--- | Information about a completed query, passed to the 'queryLogger' callback.
+-- | Information about a completed query, passed to the 'Database.Bolty.queryLogger' callback.
 type QueryLog :: Type
 data QueryLog = QueryLog
   { qlCypher      :: !T.Text

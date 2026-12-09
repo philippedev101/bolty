@@ -165,7 +165,7 @@ lookupInt64OrZero key m = case H.lookup key m of
 -- enough to read most plans, and the args dictionary is verbose.
 --
 -- Pass @0@ for the initial @depth@. Suitable for printing the result
--- of 'queryExplain'.
+-- of 'Database.Bolty.queryExplain'.
 --
 -- Example output:
 --

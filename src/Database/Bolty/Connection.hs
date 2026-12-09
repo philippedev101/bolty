@@ -25,7 +25,7 @@ import           Database.Bolty.Connection.Type
 import           Database.Bolty.Logging
 import           Database.Bolty.Record
 
-import           Control.Exception             (SomeException, onException, throwIO, try)
+import           Control.Exception             (SomeException, bracket_, onException, throwIO, try)
 import           Data.Int                      (Int64)
 import           Data.IORef                    (IORef, newIORef, readIORef, writeIORef)
 import           Data.Kind                     (Type)
@@ -363,70 +363,69 @@ queryPMetaIO conn cypher params = do
 -- Uses Bolt pipelining: sends RUN + PULL before reading either response,
 -- saving one network round-trip compared to the sequential approach.
 timedQuery :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (SuccessRun, SuccessPull, Word64)
-timedQuery conn cypher params = do
-  traceEventIO "START boltWireIO"
-  t0 <- getMonotonicTimeNSec
+timedQuery conn cypher params =
+  bracket_ (traceEventIO "START boltWireIO") (traceEventIO "STOP boltWireIO") $ do
+    t0 <- getMonotonicTimeNSec
 
-  -- Build RUN request
-  st <- P.getState conn
-  P.requireStateIO conn [Ready, TXready] "RUN"
-  let runRequest = case st of
-        TXready -> RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
-        _       -> RRunAutoCommitTransaction $ mkRunAutoCommit cypher params
+    -- Build RUN request
+    st <- P.getState conn
+    P.requireStateIO conn [Ready, TXready] "RUN"
+    let runRequest = case st of
+          TXready -> RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
+          _       -> RRunAutoCommitTransaction $ mkRunAutoCommit cypher params
 
-  -- Pipeline: send RUN + PULL before receiving either response
-  let pull = Pull { n = conn.fetchSize, qid = Nothing }
-  P.flushIO conn runRequest
-  P.flushIO conn (RPull pull)
+    -- Pipeline: send RUN + PULL before receiving either response
+    let pull = Pull { n = conn.fetchSize, qid = Nothing }
+    P.flushIO conn runRequest
+    P.flushIO conn (RPull pull)
 
-  -- Receive RUN response
-  runResponse <- P.fetchIO conn `onException` P.setState conn Defunct
-  runResp <- case runResponse of
-    RSuccess meta -> do
-      P.setState conn $ case st of
-        TXready -> TXstreaming
-        _       -> Streaming
-      case makeResponseRunAutoCommitTransaction meta of
-        Left err -> do
-          -- Server accepted RUN and is now streaming PULL responses; mark
-          -- Defunct rather than leaving unread records on the wire.
-          P.setState conn Defunct
-          throwIO $ WrongMessageFormat err
-        Right v -> pure v
-    RFailure Failure{code, message} -> do
-      P.setState conn Failed
-      -- RUN failed: consume the IGNORED response for the pipelined PULL.
-      -- For auto-commit queries, RESET back to Ready immediately. For explicit
-      -- transactions, stay in Failed so subsequent queries inside the same
-      -- transaction block cannot silently auto-commit if the caller catches
-      -- this exception (withTxMode's tryRollback resets to Ready on unwind).
-      cleanupRes <- try @SomeException $ do
-        _ <- P.fetchIO conn
-        case st of
-          TXready -> pure ()
-          _       -> P.reset conn
-      case cleanupRes of
-        Right () -> pure ()
-        Left _   -> P.setState conn Defunct
-      throwIO $ ResponseErrorFailure code message
-    RIgnored -> do
-      cleanupRes <- try @SomeException $ do
-        _ <- P.fetchIO conn
-        P.reset conn
-      case cleanupRes of
-        Right () -> pure ()
-        Left _   -> P.setState conn Defunct
-      throwIO ResponseErrorIgnored
-    RRecord _ -> do
-      P.setState conn Defunct
-      throwIO ResponseErrorRecords
+    -- Receive RUN response
+    runResponse <- P.fetchIO conn `onException` P.setState conn Defunct
+    runResp <- case runResponse of
+      RSuccess meta -> do
+        P.setState conn $ case st of
+          TXready -> TXstreaming
+          _       -> Streaming
+        case makeResponseRunAutoCommitTransaction meta of
+          Left err -> do
+            -- Server accepted RUN and is now streaming PULL responses; mark
+            -- Defunct rather than leaving unread records on the wire.
+            P.setState conn Defunct
+            throwIO $ WrongMessageFormat err
+          Right v -> pure v
+      RFailure Failure{code, message} -> do
+        P.setState conn Failed
+        -- RUN failed: consume the IGNORED response for the pipelined PULL.
+        -- For auto-commit queries, RESET back to Ready immediately. For explicit
+        -- transactions, stay in Failed so subsequent queries inside the same
+        -- transaction block cannot silently auto-commit if the caller catches
+        -- this exception (withTxMode's tryRollback resets to Ready on unwind).
+        cleanupRes <- try @SomeException $ do
+          _ <- P.fetchIO conn
+          case st of
+            TXready -> pure ()
+            _       -> P.reset conn
+        case cleanupRes of
+          Right () -> pure ()
+          Left _   -> P.setState conn Defunct
+        throwIO $ ResponseErrorFailure code message
+      RIgnored -> do
+        cleanupRes <- try @SomeException $ do
+          _ <- P.fetchIO conn
+          P.reset conn
+        case cleanupRes of
+          Right () -> pure ()
+          Left _   -> P.setState conn Defunct
+        throwIO ResponseErrorIgnored
+      RRecord _ -> do
+        P.setState conn Defunct
+        throwIO ResponseErrorRecords
 
-  -- Receive PULL responses
-  gv <- newGrowVec
-  pullResp <- pullRecords conn (successQid runResp) gv
-  t1 <- getMonotonicTimeNSec
-  traceEventIO "STOP boltWireIO"
-  pure (runResp, pullResp, t1 - t0)
+    -- Receive PULL responses
+    gv <- newGrowVec
+    pullResp <- pullRecords conn (successQid runResp) gv
+    t1 <- getMonotonicTimeNSec
+    pure (runResp, pullResp, t1 - t0)
 
 -- | Pull all records from an in-progress pipelined query.
 -- The initial PULL has already been sent; this receives responses and handles has_more pagination.

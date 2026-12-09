@@ -1,8 +1,9 @@
 module Main where
 
 import           Control.Exception                 (SomeException, fromException, try)
-import           Control.Monad                     (forM_, when)
+import           Control.Monad                     (forM_, void, when)
 import           Control.Monad.IO.Class            (liftIO)
+import           Data.Kind                         (Type)
 import           Test.Sandwich
 
 import qualified Data.ByteString                   as BS
@@ -38,8 +39,9 @@ import           Database.Bolty.Value.Helpers      (supportsLogonLogoff, version
 -- ================================================================
 
 -- | Example type used to test 'FromBolt' decoding.
+type PersonResult :: Type
 data PersonResult = PersonResult T.Text Int64
-  deriving (Show, Eq)
+  deriving stock (Show, Eq)
 
 instance FromBolt PersonResult where
   rowDecoder = PersonResult
@@ -245,7 +247,7 @@ coreTestSuite label mkConfig = do
       liftIO $ wp $ \p -> queryIO p "MATCH (n:TestMulti) DELETE n" >> pure ()
 
     it "query with parameters inside transaction" $ do
-      liftIO $ wp $ \p ->
+      void $ liftIO $ wp $ \p ->
         withTransaction p $ \conn ->
           queryPIO conn "CREATE (n:TestTxParam {name: $name})" (H.singleton "name" (PsString "alice"))
       result <- liftIO $ wp $ \p ->
@@ -299,7 +301,7 @@ coreTestSuite label mkConfig = do
       liftIO $ wp $ \p -> queryIO p "MATCH (n:TestGraphNode) DELETE n" >> pure ()
 
     it "returns a Relationship" $ do
-      liftIO $ wp $ \p ->
+      void $ liftIO $ wp $ \p ->
         queryIO p "CREATE (a:TestGraphRelA)-[r:KNOWS {since: 2020}]->(b:TestGraphRelB) RETURN r"
       result <- liftIO $ wp $ \p ->
         queryIO p "MATCH (a:TestGraphRelA)-[r:KNOWS]->(b:TestGraphRelB) RETURN r"
@@ -314,7 +316,7 @@ coreTestSuite label mkConfig = do
       liftIO $ wp $ \p -> queryIO p "MATCH (a:TestGraphRelA)-[r]->(b:TestGraphRelB) DELETE r, a, b" >> pure ()
 
     it "returns a Path" $ do
-      liftIO $ wp $ \p ->
+      void $ liftIO $ wp $ \p ->
         queryIO p "CREATE (a:TestPath {name: 'start'})-[:STEP]->(b:TestPath {name: 'end'})"
       result <- liftIO $ wp $ \p ->
         queryIO p "MATCH p=(a:TestPath)-[*]->(b:TestPath) RETURN p"

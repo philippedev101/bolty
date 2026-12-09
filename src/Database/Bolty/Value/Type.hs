@@ -1,8 +1,13 @@
 -- | Bolt value types: the Haskell representation of Neo4j values returned by queries.
 --
--- The Aeson interop helpers ('parsePs', 'psToAeson', 'propsToAeson',
--- 'propsFromAeson') are part of the stable public API; everything else
--- is the internal value-type machinery surfaced via 'Database.Bolty'.
+-- Includes the 'Bolt' sum type, graph types ('Node', 'Relationship', 'Path'),
+-- temporal types ('Date', 'Time', 'DateTime', 'Duration', etc.), spatial types
+-- ('Point2D', 'Point3D'), and the Aeson interop helpers ('parsePs', 'psToAeson',
+-- 'propsToAeson', 'propsFromAeson').
+--
+-- "Database.Bolty" re-exports the type names without record fields to avoid
+-- clashing field names (such as @id@ and @type_@) on unqualified imports.
+-- Import this module when you need constructors or record fields.
 module Database.Bolty.Value.Type
   ( Bolt(..)
     -- * Bolt value extractors
@@ -688,6 +693,7 @@ instance FromJSON Bolt where
     [(key, val)] -> tryTyped (Key.toText key) val <|> parseBoltDictionary obj
     _            -> parseBoltDictionary obj
     where
+      tryTyped :: T.Text -> Aeson.Value -> Parser Bolt
       tryTyped "bytes"                v = parseBoltBytes v
       tryTyped "node"                 v = BoltNode <$> parseJSON v
       tryTyped "relationship"         v = BoltRelationship <$> parseJSON v

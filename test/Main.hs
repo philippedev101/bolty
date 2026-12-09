@@ -2,7 +2,7 @@ module Main where
 
 import           Test.Sandwich
 
-import           Control.Monad.IO.Class            (liftIO)
+import           Control.Monad.IO.Class            (MonadIO, liftIO)
 import           Data.Bits                         (shiftL, (.|.))
 import           Data.Default                      (def)
 import           Data.Int                          (Int64)
@@ -54,9 +54,11 @@ import qualified Data.Aeson.Types                  as Aeson (Result(..), parseEi
 import qualified Data.ByteString                   as BS
 import qualified Data.ByteString.Lazy              as BSL
 import qualified Data.Vector.Mutable               as MV
-import           Test.QuickCheck                   (Arbitrary(..), Gen, Result, oneof, listOf,
-                                                    quickCheckResult, isSuccess, property,
-                                                    withMaxSuccess, elements, chooseInt)
+import           Test.QuickCheck                   (Arbitrary(..), Gen, oneof, listOf,
+                                                    quickCheckWithResult, stdArgs, maxSuccess,
+                                                    isSuccess, property,
+                                                    elements, chooseInt)
+import qualified Test.QuickCheck                   as QC
 import           GHC.Clock                         (getMonotonicTimeNSec)
 import           Data.PackStream                   (pack', unpack')
 import           Database.Bolty.Connection.Type    (Error(..))
@@ -1849,7 +1851,7 @@ vectorSnocTests = describe "Issue 03: IOVector accumulation" $ do
     (iovectorBudget < snocCopies) `shouldBe` True
 
   it "IOVector doubling needs only O(log n) grow operations" $ do
-    let n = 1000
+    let n = 1000 :: Int
     let iovectorGrows = ceiling (logBase 2 (fromIntegral n / 64 :: Double)) :: Int  -- ~4
     (iovectorGrows < 10) `shouldBe` True
 
@@ -2232,10 +2234,10 @@ aesonTests = describe "ToJSON / FromJSON instances" $ do
       toJSON (BoltFloat 3.14) `shouldBe` Aeson.Number 3.14
 
     it "encodes BoltFloat NaN as null" $ do
-      toJSON (BoltFloat (0/0)) `shouldBe` Aeson.Null
+      toJSON (BoltFloat (0 / 0)) `shouldBe` Aeson.Null
 
     it "encodes BoltFloat Infinity as null" $ do
-      toJSON (BoltFloat (1/0)) `shouldBe` Aeson.Null
+      toJSON (BoltFloat (1 / 0)) `shouldBe` Aeson.Null
 
     it "encodes BoltString as JSON string" $ do
       toJSON (BoltString "hello") `shouldBe` Aeson.String "hello"
@@ -2408,37 +2410,37 @@ aesonTests = describe "ToJSON / FromJSON instances" $ do
   describe "QuickCheck: fromJSON . toJSON === id" $ do
 
     it "Bolt round-trips through JSON (1000 cases)" $ do
-      r <- liftIO $ quickCheckResult $ withMaxSuccess 1000 $ \(bolt :: Bolt) ->
+      r <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 1000 } $ \(bolt :: Bolt) ->
         fromJSON (toJSON bolt) == Aeson.Success bolt
       assertQC r
 
     it "Node round-trips through JSON" $ do
-      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(n :: Node) ->
+      r <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 500 } $ \(n :: Node) ->
         fromJSON (toJSON n) == Aeson.Success n
       assertQC r
 
     it "Relationship round-trips through JSON" $ do
-      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(r :: Relationship) ->
+      r <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 500 } $ \(r :: Relationship) ->
         fromJSON (toJSON r) == Aeson.Success r
       assertQC r
 
     it "Date round-trips through JSON" $ do
-      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(d :: Date) ->
+      r <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 500 } $ \(d :: Date) ->
         fromJSON (toJSON d) == Aeson.Success d
       assertQC r
 
     it "Duration round-trips through JSON" $ do
-      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(d :: Duration) ->
+      r <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 500 } $ \(d :: Duration) ->
         fromJSON (toJSON d) == Aeson.Success d
       assertQC r
 
     it "Point2D round-trips through JSON" $ do
-      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(p :: Point2D) ->
+      r <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 500 } $ \(p :: Point2D) ->
         fromJSON (toJSON p) == Aeson.Success p
       assertQC r
 
     it "Point3D round-trips through JSON" $ do
-      r <- liftIO $ quickCheckResult $ withMaxSuccess 500 $ \(p :: Point3D) ->
+      r <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 500 } $ \(p :: Point3D) ->
         fromJSON (toJSON p) == Aeson.Success p
       assertQC r
 
@@ -2580,6 +2582,7 @@ emptyMeta = QueryMeta
 
 
 -- | Assert a QuickCheck result, failing the sandwich test on property failure.
+assertQC :: MonadIO m => QC.Result -> m ()
 assertQC r
   | isSuccess r = pure ()
   | otherwise   = expectationFailure $ "QuickCheck: " <> show r
@@ -2721,7 +2724,7 @@ protocolAuditTests = describe "Protocol & audit regressions" $ do
         Right (RRunAutoCommitTransaction rac) -> do
           rac.query `shouldBe` "RETURN 1"
           rac.mode `shouldBe` WriteAccess
-        other -> expectationFailure $ "Expected RRunAutoCommitTransaction, got other"
+        _ -> expectationFailure "Expected RRunAutoCommitTransaction, got other"
 
     it "RunExplicitTransaction emits empty extra dict {} and round-trips" $ do
       let req = RRunExplicitTransaction (RunExplicitTransaction "RETURN 1" H.empty defaultRunExtra)

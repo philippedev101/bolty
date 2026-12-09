@@ -6,7 +6,7 @@ module Database.Bolty.Connection.Version
 
 import           Data.Bits           (shiftL, (.|.))
 import           Data.Kind           (Type)
-import           Data.List           (foldl', sort)
+import qualified Data.List           as L
 import           Data.Maybe          (catMaybes)
 import           Data.Word           (Word8, Word32)
 import qualified Data.Text           as T
@@ -67,8 +67,8 @@ word8ToWord32 a b c d
 
 compactVersions :: [Version] -> [Word32]
 compactVersions versions =
-  let dedupDesc = reverse $ dedupSorted $ sort versions
-      (trailing, acc) = foldl' f (Nothing, []) dedupDesc
+  let dedupDesc = reverse $ dedupSorted $ L.sort versions
+      (trailing, acc) = L.foldl' f (Nothing, []) dedupDesc
   in acc <> maybe [] (\p -> [versionAndBelowToWord p]) trailing
   where dedupSorted :: Eq a => [a] -> [a]
         dedupSorted []       = []

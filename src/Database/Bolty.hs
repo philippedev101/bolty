@@ -56,8 +56,25 @@ module Database.Bolty
   , isTransient
   , isRoutingError
     -- * Types
+    -- | Value types are re-exported here by type name to avoid clashing
+    -- record field names (such as @id@ and @type_@) on unqualified imports.
+    -- Import "Database.Bolty.Value.Type" for constructors and record fields.
   , Bolt(..)
+  , Node
+  , Relationship
+  , UnboundRelationship
+  , Path
+  , Date
+  , Time
+  , LocalTime
+  , DateTime
+  , DateTimeZoneId
+  , LocalDateTime
+  , Duration
+  , Point2D
+  , Point3D
   , Record
+  , lookupField
   , Error(..)
     -- * Bolt value extractors
   , asNull, asBool, asInt, asFloat, asBytes, asText
@@ -73,7 +90,8 @@ module Database.Bolty
   , createPool
   , destroyPool
   , withConnection
-  , CheckedOutConnection(..)
+  , CheckedOutConnection
+  , cocConnection
   , acquireConnection
   , releaseConnection
   , releaseConnectionOnError
@@ -150,6 +168,7 @@ module Database.Bolty
   , Database.Bolty.Decode.relationship
   , Database.Bolty.Decode.path
   , column, field
+  , decodeRow, decodeRows
     -- * Result sets
   , ResultSet(..)
   , decodeResultSet
@@ -188,7 +207,7 @@ import           Database.Bolty.Connection.Pipe     (connectionVersion, connecti
                                                     connectionId, connectionTelemetryEnabled,
                                                     connectionServerIdleTimeout)
 import           Database.Bolty.Connection.Type
-import           Database.Bolty.Message.Request     (Begin(Begin), TelemetryApi(..))
+import           Database.Bolty.Message.Request     (TelemetryApi(..))
 import           Database.Bolty.Message.Response
 import           Database.Bolty.Pool
 import           Database.Bolty.Record
@@ -203,7 +222,13 @@ import           Database.Bolty.Routing (RoutingPool, RoutingPoolConfig(..),
 import           Database.Bolty.Session (Session, SessionConfig(..), defaultSessionConfig,
                                         BookmarkManager, createSession, createRoutingSession,
                                         readTransaction, writeTransaction, getLastBookmarks)
-import           Database.Bolty.Value.Type          (Bolt(..), asNull, asBool, asInt, asFloat
+import           Database.Bolty.Value.Type          (Bolt(..), Node, Relationship
+                                                    , UnboundRelationship, Path
+                                                    , Date, Time, LocalTime
+                                                    , DateTime, DateTimeZoneId
+                                                    , LocalDateTime, Duration
+                                                    , Point2D, Point3D
+                                                    , asNull, asBool, asInt, asFloat
                                                     , asBytes, asText, asList, asDict
                                                     , asNode, asRelationship, asPath
                                                     , parsePs, psToAeson
@@ -220,7 +245,7 @@ import           Database.Bolty.Connection.Version  (Version(..))
 
 import           Data.Kind                           (Type)
 import           Control.Concurrent                  (threadDelay)
-import           Control.Exception                  (SomeException, fromException, onException,
+import           Control.Exception                  (SomeException, fromException,
                                                      throwIO, try)
 import           Control.Monad                      (void)
 import           Control.Monad.Catch                (MonadCatch, MonadMask, MonadThrow)
@@ -425,15 +450,15 @@ withRetryTransactionMode mode RetryConfig{maxRetries, initialDelay, maxDelay} co
 -- transaction, and release. Re-acquires a fresh connection on retry so backoff
 -- sleeps do not hold pool slots and broken connections are replaced.
 withTransaction' :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
-withTransaction' pool@BoltPool{bpRetryConfig} action =
-  withPoolRetryTransaction WriteAccess bpRetryConfig pool action
+withTransaction' pool action =
+  withPoolRetryTransaction WriteAccess (bpRetryConfig pool) pool action
 
 
 -- | Convenience: acquire a pooled connection per attempt, run a retrying read
 -- transaction, and release.
 withReadTransaction' :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
-withReadTransaction' pool@BoltPool{bpRetryConfig} action =
-  withPoolRetryTransaction ReadAccess bpRetryConfig pool action
+withReadTransaction' pool action =
+  withPoolRetryTransaction ReadAccess (bpRetryConfig pool) pool action
 
 withPoolRetryTransaction
   :: HasCallStack

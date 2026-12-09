@@ -35,7 +35,7 @@ import           Database.Bolty.Connection.Type
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Message.Request (Begin(Begin), TelemetryApi(..))
 import           Database.Bolty.Pool
-import           Database.Bolty.Routing (RoutingPool(..), withRoutingConnection,
+import           Database.Bolty.Routing (RoutingPool, rpPoolConfig, withRoutingConnection,
                                         invalidateRoutingTable)
 
 

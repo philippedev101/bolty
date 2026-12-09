@@ -4,7 +4,8 @@ module Database.Bolty.Routing
     getRoutingTable
   , RoutingTable(..)
     -- * Routing pool
-  , RoutingPool(..)
+  , RoutingPool
+  , rpPoolConfig
   , RoutingPoolConfig(..)
   , defaultRoutingPoolConfig
   , createRoutingPool
@@ -98,6 +99,7 @@ type RoutingPool :: Type
 data RoutingPool = RoutingPool
   { rpConfig       :: !ValidatedConfig
   , rpPoolConfig   :: !PoolConfig
+  -- ^ Pool configuration applied to per-server pools managed by this router.
   , rpRoutingDb    :: !(Maybe Text)
   , rpRefreshBuf   :: !Int
   , rpCacheRef     :: !(IORef (Maybe CachedRoutingTable))

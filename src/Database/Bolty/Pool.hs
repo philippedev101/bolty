@@ -1,6 +1,7 @@
 -- | Connection pooling with health-check validation and retry configuration.
 module Database.Bolty.Pool
-  ( BoltPool(..)
+  ( BoltPool
+  , bpRetryConfig
   , PoolConfig(..)
   , defaultPoolConfig
   , ValidationStrategy(..)
@@ -10,7 +11,8 @@ module Database.Bolty.Pool
   , createPool
   , destroyPool
   , withConnection
-  , CheckedOutConnection(..)
+  , CheckedOutConnection
+  , cocConnection
   , acquireConnection
   , releaseConnection
   , releaseConnectionOnError
@@ -109,6 +111,7 @@ data BoltPool = BoltPool
   { bpPool           :: !(Pool Connection)
   , bpMaxRetries     :: !Int
   , bpRetryConfig    :: !RetryConfig
+  -- ^ Retry configuration used for transient transaction failures on this pool.
   , bpValidation     :: !ValidationStrategy
   , bpMaxLifetimeNs  :: !Word64
   , bpActiveConns    :: !(IORef Int)
@@ -276,6 +279,7 @@ needsPing (PingIfIdle secs) conn = do
 type CheckedOutConnection :: Type
 data CheckedOutConnection = CheckedOutConnection
   { cocConnection :: !Connection
+  -- ^ The underlying Bolt 'Connection' borrowed from the pool.
   , cocLocalPool  :: !(Pool.LocalPool Connection)
   , cocBoltPool   :: !BoltPool
   }

@@ -1,18 +1,16 @@
 {-# LANGUAGE ApplicativeDo #-}
 
--- | Internal module. Not part of the public API.
+-- | Internal wire module. Public types 'QueryMeta' and 'RoutingTable' are
+-- re-exported from "Database.Bolty".
 module Database.Bolty.Message.Response
   ( Response(..)
   , Failure(..)
-  , SuccessHello(..)
   , SuccessRun(..), successFields, successTFirst, successQid
   , SuccessRunAutoCommitTransaction(..)
   , SuccessRunExplicitTransaction(..)
   , makeResponseRunAutoCommitTransaction
-  , SuccessDiscard(..), SuccessDiscardLast(..)
   , SuccessPull(..), QueryMeta(..)
-  , makeSuccessPull, mapToSuccessPull
-  , SuccessCommit(..)
+  , makeSuccessPull
   , RoutingTable(..)
   , parseRoutingTable
   , extractBookmark
@@ -87,9 +85,7 @@ makeResponseRunAutoCommitTransaction map = do
 -- fields; missing keys default to @0@ / @\"\"@ while mistyped values still fail.
 makeSuccessPull :: V.Vector Record -> H.HashMap T.Text Ps -> Either T.Text SuccessPull
 makeSuccessPull records map = do
-  let bookmark = case PS.lookupMaybeError "bookmark" map of
-                   Right b -> Just b
-                   Left _  -> Nothing
+  let bookmark = either (const Nothing) Just (PS.lookupMaybeError "bookmark" map)
   t_last <- lookupOptionalDefault "t_last" 0 map
   type_  <- lookupOptionalDefault "type" "" map
   db     <- lookupOptionalDefault "db" "" map
@@ -124,17 +120,6 @@ instance PS.PackStream Failure where
 
 
 
-
--- | Parsed HELLO SUCCESS metadata.
-type SuccessHello :: Type
-data SuccessHello = SuccessHello
-  { server :: !T.Text
-  -- ^ server agent string, example "Neo4j/4.1.0"
-  , connection_id :: !T.Text
-  -- ^ unique identifier of the bolt connection used on the server side, example: "bolt-61"
-  , hints :: !(H.HashMap T.Text Ps)
-  -- ^ set of optional configuration hints to be considered by the driver
-  }
 
 -- | Parsed RUN SUCCESS metadata, either auto-commit or explicit transaction.
 type SuccessRun :: Type
@@ -179,30 +164,6 @@ data SuccessRunExplicitTransaction = SuccessRunExplicitTransaction
   -- ^ specifies the server assigned statement ID to reference the server side result-set with commencing BEGIN+RUN+PULL and BEGIN+RUN+DISCARD messages.
   }
 
--- | Parsed DISCARD SUCCESS response.
-type SuccessDiscard :: Type
-data SuccessDiscard
-  = DiscardMore
-  | DiscardLast SuccessDiscardLast
-
--- | Final DISCARD SUCCESS metadata with bookmark and database.
-type SuccessDiscardLast :: Type
-data SuccessDiscardLast = SuccessDiscardLast
-  { bookmark :: !T.Text
-  -- ^ the bookmark after committing this transaction (Auto-commit Transaction only)
-  , db :: !T.Text
-  -- ^ the database name where the query is executed.
-  }
-
--- | Build a 'SuccessPull' from collected records and PULL SUCCESS metadata (Result version).
-mapToSuccessPull :: V.Vector Record -> H.HashMap T.Text Ps -> PS.Result SuccessPull
-mapToSuccessPull records map = case makeSuccessPull records map of
-  Right sp -> PS.Success sp
-  Left err -> PS.Error err
-
-
-
-
 -- | Full query result: records plus server metadata.
 type SuccessPull :: Type
 data SuccessPull = SuccessPull
@@ -240,14 +201,6 @@ data QueryMeta = QueryMeta
   }
   deriving stock (Show)
 
--- | Parsed COMMIT SUCCESS metadata.
-type SuccessCommit :: Type
-data SuccessCommit = SuccessCommit
-  { bookmark :: !T.Text
-  -- ^ the bookmark after committing this transaction.
-  }
-
-
 -- | A parsed routing table returned by the ROUTE message.
 type RoutingTable :: Type
 data RoutingTable = RoutingTable
@@ -267,7 +220,7 @@ data RoutingTable = RoutingTable
 
 -- | Parse a routing table from the SUCCESS response metadata of a ROUTE message.
 -- The expected wire format is:
--- @{"rt": {"ttl": N, "db": "name", "servers": [{"addresses": [...], "role": "WRITE"}, ...]}}@
+-- @{\"rt\": {\"ttl\": N, \"db\": \"name\", \"servers\": [{\"addresses\": [...], \"role\": \"WRITE\"}, ...]}}@
 parseRoutingTable :: H.HashMap T.Text Ps -> Either T.Text RoutingTable
 parseRoutingTable meta = do
   rtPs <- case H.lookup "rt" meta of

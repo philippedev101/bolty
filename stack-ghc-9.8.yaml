@@ -2,10 +2,9 @@ resolver: lts-23.28
 
 packages:
 - .
-- ../packstream
-- ../bolty-streamly
 
 extra-deps:
+- packstream-bolt-0.1.2.0
 - validation-selective-0.2.0.0
 - persist-1.0.0.0
 

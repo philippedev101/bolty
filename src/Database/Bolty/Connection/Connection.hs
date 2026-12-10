@@ -7,33 +7,60 @@ module Database.Bolty.Connection.Connection
   , receiveBinary
   ) where
 
-import           Control.Exception      (IOException, onException, throwIO, try)
-import           Control.Monad.Trans    (MonadIO(..))
-import           Data.Default           (Default(..))
-import           Data.Persist           (HasEndianness, runGet, getBE)
-import           Data.Word              (Word16)
-import           GHC.Stack              (HasCallStack, withFrozenCallStack)
-import           Network.Connection     (Connection, ConnectionParams(..), connectFromSocket, connectionClose,
-                                        connectionGetExact, connectionPut,
-                                        initConnectionContext)
-import qualified Data.ByteString        as BS
-import qualified Data.Text              as T
-import qualified Network.Socket         as NS
-import qualified System.Timeout         as ST (timeout)
-import           TextShow               (TextShow, showt)
+import           Control.Exception                (Handler(..), IOException, SomeException,
+                                                   bracketOnError, catches, throwIO, toException)
+import           Data.Default                     (Default(..))
+import           Data.Persist                     (HasEndianness, runGet, getBE)
+import           Data.Word                        (Word16, Word64)
+import           GHC.Clock                        (getMonotonicTimeNSec)
+import           GHC.Stack                        (HasCallStack, withFrozenCallStack)
+import           Network.Connection               (Connection, ConnectionParams(..),
+                                                   connectFromSocket, connectionClose,
+                                                   connectionGetExact, connectionPut,
+                                                   initConnectionContext)
+import qualified Data.ByteString                  as BS
+import qualified Data.Text                        as T
+import qualified Network.Socket                   as NS
+import qualified System.Timeout                   as ST (timeout)
+import           TextShow                         (showt)
+
+import           Database.Bolty.Connection.Type   (Error(TimeOut))
 
 
-timeoutThrow :: (HasCallStack, TextShow b) => Int -> b -> IO a -> IO a
-timeoutThrow milliseconds associated_data action = withFrozenCallStack $ do
-  res <- ST.timeout (milliseconds * 1_000) action
+timeoutThrow :: HasCallStack => Int -> T.Text -> IO a -> IO a
+timeoutThrow milliseconds associatedData action = withFrozenCallStack $ do
+  let us
+        | milliseconds <= 0                   = 0
+        | milliseconds > maxBound `div` 1_000 = maxBound
+        | otherwise                           = milliseconds * 1_000
+  res <- ST.timeout us action
   case res of
-    Just a  -> return a
-    Nothing -> fail $ "Timeout: " ++ show (showt associated_data)
+    Just a  -> pure a
+    Nothing -> throwIO $ TimeOut associatedData
 
 
 -- | Open a raw TCP connection to the given host and port with optional TLS.
-connect :: (MonadIO m, HasCallStack) => Bool -> T.Text -> Word16 -> Int -> m (Connection, Int)
-connect use_tls host port timeout = liftIO $ do
+-- Shares a single monotonic deadline across DNS resolution and all candidate
+-- socket addresses so total connection time is bounded by @timeout@ while
+-- still leaving budget to fail over across multiple resolved addresses.
+connect :: HasCallStack => Bool -> T.Text -> Word16 -> Int -> IO (Connection, Int)
+connect use_tls host port timeout = do
+  startNs <- getMonotonicTimeNSec
+  let totalNs :: Integer
+      totalNs = toInteger startNs + toInteger (max 0 timeout) * 1_000_000
+      deadlineNs :: Word64
+      deadlineNs = if totalNs >= toInteger (maxBound :: Word64)
+                     then maxBound
+                     else fromInteger totalNs
+      remainingMs :: T.Text -> IO Int
+      remainingMs label = do
+        now <- getMonotonicTimeNSec
+        if now >= deadlineNs
+          then throwIO $ TimeOut label
+          else
+            let remNs = deadlineNs - now
+                remMs = ((remNs - 1) `div` 1_000_000) + 1
+            in pure (fromIntegral (min remMs (fromIntegral (maxBound :: Int))))
   ctx <- initConnectionContext
   let params = ConnectionParams
         { connectionHostname  = T.unpack host
@@ -42,50 +69,60 @@ connect use_tls host port timeout = liftIO $ do
         , connectionUseSocks  = Nothing
         }
   let hints = NS.defaultHints { NS.addrSocketType = NS.Stream }
-  addrs <- NS.getAddrInfo (Just hints) (Just $ T.unpack host) (Just $ show port)
+  dnsMs <- remainingMs ("resolving " <> host)
+  addrs <- timeoutThrow dnsMs ("resolving " <> host) $
+    NS.getAddrInfo (Just hints) (Just $ T.unpack host) (Just $ show port)
   case addrs of
     [] -> fail $ "Cannot resolve " ++ T.unpack host
-    _  -> tryAddrs ctx params addrs
+    _  -> tryAddrs remainingMs ctx params addrs
   where
-    tryAddrs _ _ [] = fail $ "Cannot connect to " ++ T.unpack host ++ ":" ++ show port
-    tryAddrs ctx params (addr:rest) = do
-      res <- try @IOException $ do
-        sock <- NS.openSocket addr
-        ( do NS.setSocketOption sock NS.NoDelay 1
-             timeoutThrow timeout ("connecting to " <> host <> ":" <> showt port) $ do
-               NS.connect sock (NS.addrAddress addr)
-               conn <- connectFromSocket ctx sock params
-               pure (conn, timeout)
-          ) `onException` NS.close sock
+    tryAddrs _ _ _ [] = fail $ "Cannot connect to " ++ T.unpack host ++ ":" ++ show port
+    tryAddrs remainingMs ctx params (addr:rest) = do
+      let label = "connecting to " <> host <> ":" <> showt port
+      connMs <- remainingMs label
+      let attemptMs = max 1 (connMs `div` (1 + length rest))
+      res <- (Right <$>
+        bracketOnError (NS.openSocket addr) NS.close (\sock -> do
+          NS.setSocketOption sock NS.NoDelay 1
+          timeoutThrow attemptMs label $ do
+            NS.connect sock (NS.addrAddress addr)
+            conn <- connectFromSocket ctx sock params
+            pure (conn, timeout)))
+        `catches`
+        [ Handler $ \(e :: IOException) -> pure (Left (toException e))
+        , Handler $ \case
+            e@(TimeOut _) -> pure (Left (toException e))
+            other         -> throwIO other
+        ]
       case res of
         Right ok -> pure ok
-        Left err
+        Left (err :: SomeException)
           | null rest -> throwIO err
-          | otherwise -> tryAddrs ctx params rest
+          | otherwise -> tryAddrs remainingMs ctx params rest
 
 
 -- | Close a raw TCP connection.
-close :: (MonadIO m, HasCallStack) => Connection -> Int -> m ()
-close conn timeout = liftIO $ timeoutThrow timeout ("closing connection" :: T.Text) $ connectionClose conn
+close :: HasCallStack => Connection -> Int -> IO ()
+close conn timeout = timeoutThrow timeout "closing connection" $ connectionClose conn
 
 
 -- | Receive exactly @size@ bytes from the connection with a timeout.
-receiveBytestring :: (MonadIO m, HasCallStack) => Connection -> Int -> Int -> m BS.ByteString
+receiveBytestring :: HasCallStack => Connection -> Int -> Int -> IO BS.ByteString
 receiveBytestring conn timeout size =
-  liftIO $ timeoutThrow timeout ("receiving " <> showt size <> " bytes") $ connectionGetExact conn size
+  timeoutThrow timeout ("receiving " <> showt size <> " bytes") $ connectionGetExact conn size
 
 
 -- | Receive and decode a big-endian binary value from the connection.
-receiveBinary :: forall a m. (HasEndianness a, MonadIO m, HasCallStack) => Connection -> Int -> Int -> m a
-receiveBinary conn timeout size = liftIO $ do
-  bs <- timeoutThrow timeout ("receiving data" :: T.Text) $ connectionGetExact conn size
+receiveBinary :: forall a. (HasEndianness a, HasCallStack) => Connection -> Int -> Int -> IO a
+receiveBinary conn timeout size = do
+  bs <- timeoutThrow timeout "receiving data" $ connectionGetExact conn size
   case runGet (getBE @a) bs of
     Left e  -> fail $ "receiveBinary: " ++ e
     Right a -> pure a
 
 
 -- | Send raw bytes over the connection with a timeout.
-send :: (MonadIO m, HasCallStack) => Connection -> Int -> BS.ByteString -> m ()
+send :: HasCallStack => Connection -> Int -> BS.ByteString -> IO ()
 send conn timeout bytes = do
   let timeout_message = "sending " <> showt (BS.length bytes) <> " bytes"
-  liftIO $ timeoutThrow timeout timeout_message $ connectionPut conn bytes
+  timeoutThrow timeout timeout_message $ connectionPut conn bytes

@@ -1,9 +1,24 @@
 services:
   neo4j:
-    image: neo4j:5-community
+    image: neo4j:5.26.35-community
     ports:
-      - "7687:7687"
-      - "7474:7474"
+      - "127.0.0.1:7687:7687"
+      - "127.0.0.1:7474:7474"
+    environment:
+      NEO4J_AUTH: neo4j/testpassword
+      NEO4J_PLUGINS: '[]'
+    healthcheck:
+      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "testpassword", "RETURN 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  neo4j2026:
+    image: neo4j:2026.10.2-community
+    ports:
+      - "127.0.0.1:7690:7687"
+      - "127.0.0.1:7475:7474"
     environment:
       NEO4J_AUTH: neo4j/testpassword
       NEO4J_PLUGINS: '[]'
@@ -15,10 +30,10 @@ services:
       start_period: 30s
 
   neo4j44:
-    image: neo4j:4.4-community
+    image: neo4j:4.4.48-community
     ports:
-      - "7688:7687"
-      - "7477:7474"
+      - "127.0.0.1:7688:7687"
+      - "127.0.0.1:7477:7474"
     environment:
       NEO4J_AUTH: neo4j/testpassword
     healthcheck:
@@ -26,14 +41,16 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 30s
 
   neo4j-noauth:
-    image: neo4j:5-community
+    image: neo4j:5.26.35-community
     ports:
-      - "7689:7687"
-      - "7476:7474"
+      - "127.0.0.1:7689:7687"
+      - "127.0.0.1:7476:7474"
     environment:
       NEO4J_AUTH: none
+      NEO4J_PLUGINS: '[]'
     healthcheck:
       test: ["CMD", "cypher-shell", "RETURN 1"]
       interval: 5s

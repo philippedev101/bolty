@@ -18,9 +18,9 @@
 -- use 'groupByField' as an escape hatch:
 --
 -- @
--- rs <- runBolt conn $ queryResult "MATCH (p:Parent) OPTIONAL MATCH (p)-[:HAS]->(c:Child) RETURN p.id AS pid, c" mempty
--- groups <- either throwIO pure $ groupByField (field \"pid\" (nullable int64)) rs
--- -- groups :: Vector (Maybe Int64, ResultSet)
+-- rs \<- runBolt conn $ queryResult \"MATCH (p:Parent) OPTIONAL MATCH (p)-[:HAS]-\>(c:Child) RETURN p.id AS pid, c\" mempty
+-- groups \<- either throwIO pure $ groupByField (field \"pid\" (nullable int64)) rs
+-- -- groups :: Vector (Int64, ResultSet)
 -- -- Each sub-ResultSet contains the rows for that parent.
 -- @
 module Database.Bolty.ResultSet
@@ -39,7 +39,7 @@ import           Database.Bolty.Record           (Record)
 
 
 -- | A query result: field (column) names paired with the result records.
--- Supports multi-pass decoding — decode the same rows with different
+-- Supports multi-pass decoding - decode the same rows with different
 -- 'RowDecoder's without re-running the query.
 type ResultSet :: Type
 data ResultSet = ResultSet
@@ -69,7 +69,7 @@ decodeHead decoder (ResultSet fs rs) = case V.uncons rs of
 --
 -- Each sub-'ResultSet' shares the parent's field names.
 --
--- __Prefer Cypher @COLLECT()@__ when possible — this function is an escape
+-- __Prefer Cypher @COLLECT()@__ when possible - this function is an escape
 -- hatch for queries where server-side aggregation is impractical.
 groupByField
   :: Eq k

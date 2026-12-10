@@ -9,6 +9,7 @@ import           Prelude
 
 import           Data.Int                      (Int64)
 import           Data.Kind                     (Type)
+import           Data.Maybe                    (fromMaybe)
 import qualified Data.HashMap.Lazy             as H
 import qualified Data.Text                     as T
 
@@ -82,10 +83,8 @@ parseStats (Just _) = Nothing
 
 intField :: T.Text -> H.HashMap T.Text Ps -> Int64
 intField key m = case H.lookup key m of
-  Just (PsInteger n) -> case fromPSInteger n of
-    Just i  -> i
-    Nothing -> 0
-  _ -> 0
+  Just (PsInteger n) -> fromMaybe 0 (fromPSInteger n)
+  _                  -> 0
 
 
 boolField :: T.Text -> H.HashMap T.Text Ps -> Bool

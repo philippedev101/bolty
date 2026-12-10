@@ -10,6 +10,7 @@ import           Prelude
 
 import           Data.Int                      (Int64)
 import           Data.Kind                     (Type)
+import           Data.Maybe                    (fromMaybe)
 import qualified Data.HashMap.Lazy             as H
 import qualified Data.Text                     as T
 import qualified Data.Vector                   as V
@@ -24,7 +25,7 @@ import           Data.PackStream.Integer       (fromPSInteger)
 type Notification :: Type
 data Notification = Notification
   { nCode        :: !T.Text
-  -- ^ e.g. @"Neo.ClientNotification.Statement.CartesianProduct"@
+  -- ^ e.g. @\"Neo.ClientNotification.Statement.CartesianProduct\"@
   , nTitle       :: !T.Text
   -- ^ Human-readable title.
   , nDescription :: !T.Text
@@ -32,7 +33,7 @@ data Notification = Notification
   , nSeverity    :: !Severity
   -- ^ WARNING or INFORMATION.
   , nCategory    :: !T.Text
-  -- ^ e.g. @"PERFORMANCE"@, @"DEPRECATION"@, @"HINT"@, @"UNRECOGNIZED"@, @"UNSUPPORTED"@, @"GENERIC"@, @"SECURITY"@, @"TOPOLOGY"@, @"SCHEMA"@.
+  -- ^ e.g. @\"PERFORMANCE\"@, @\"DEPRECATION\"@, @\"HINT\"@, @\"UNRECOGNIZED\"@, @\"UNSUPPORTED\"@, @\"GENERIC\"@, @\"SECURITY\"@, @\"TOPOLOGY\"@, @\"SCHEMA\"@.
   , nPosition    :: !(Maybe Position)
   -- ^ Position in the Cypher query, if available.
   }
@@ -70,9 +71,7 @@ parseOne (PsDictionary m) = do
   title <- lookupText "title" m
   desc <- lookupText "description" m
   let severity = parseSeverity $ H.lookup "severity" m
-  let category = case lookupText "category" m of
-                   Just c  -> c
-                   Nothing -> ""
+  let category = fromMaybe "" (lookupText "category" m)
   let position = parsePosition $ H.lookup "position" m
   Just Notification
     { nCode        = code

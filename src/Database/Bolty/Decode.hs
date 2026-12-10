@@ -1,11 +1,11 @@
-{-# LANGUAGE UndecidableInstances #-}
-
 -- | Type-safe decoding of query result records.
 --
 -- Instead of manually pattern-matching on 'Bolt' values, build composable
 -- 'Decode' and 'RowDecoder' values that validate types at extraction time.
 --
 -- @
+-- import Data.Int (Int64)
+-- import Data.Text (Text)
 -- import Database.Bolty.Decode
 --
 -- data Person = Person { pName :: Text, pAge :: Int64 }
@@ -20,7 +20,6 @@ module Database.Bolty.Decode
   , Decode(..)
   , RowDecoder(..)
   , FromBolt(..)
-  , ToBolt(..)
     -- * Primitive decoders
   , bool, int, int64, float, text, bytes, nullable, list, dict
     -- * UUID decoder
@@ -31,8 +30,6 @@ module Database.Bolty.Decode
   , aesonValue
     -- * Node property decoders
   , nodeProperty, nodePropertyOptional, nodeLabels, nodeProperties
-    -- * PackStream interop
-  , psDecode
     -- * Graph type decoders
   , node, relationship, path
     -- * Record-level decoders
@@ -66,10 +63,6 @@ import           Data.PackStream.Integer (PSInteger, fromPSInteger)
 import           Data.PackStream.Ps      (Ps(..), PackStream(..))
 import           Data.PackStream.Result  (Result(..))
 import           Database.Bolty.Value.Type
-import           Database.Bolty.Value.Helpers (sigNode, sigRel, sigURel, sigPath
-                                              , sigDate, sigTime, sigLocalTime, sigDateTime
-                                              , sigDateTimeZoneId, sigLocalDateTime, sigDuration
-                                              , sigPoint2D, sigPoint3D)
 import           Database.Bolty.Record   (Record)
 
 
@@ -254,7 +247,7 @@ timeOfDay = Decode $ \b -> case b of
 
 -- * Aeson decoder
 
--- | Decode any Bolt value to an 'Aeson.Value'.
+-- | Decode any Bolt value to an t'Data.Aeson.Value'.
 --
 -- Uses the 'ToJSON' instance on 'Bolt', which handles all constructors
 -- including graph types, temporal types, and spatial types.
@@ -291,16 +284,6 @@ nodeProperties :: Decode (H.HashMap T.Text Ps)
 nodeProperties = Decode $ \b -> case b of
   BoltNode n -> Right n.properties
   _ -> Left $ TypeMismatch "Node" (boltTypeName b)
-
-
--- * PackStream interop
-
--- | Decode via the PackStream 'fromPs' roundtrip through a node property's Ps value.
--- Useful for types that already have PackStream instances.
-psDecode :: PackStream a => Decode a
-psDecode = Decode $ \b -> case fromPs (boltToPs b) of
-  Success v -> Right v
-  Error e   -> Left $ TypeMismatch "PackStream" e
 
 
 -- * Graph type decoders
@@ -351,23 +334,12 @@ class FromBolt a where
   rowDecoder :: RowDecoder a
 
 
--- | Types that can be encoded to a 'Ps' value for use as query parameters.
--- All 'PackStream' instances are automatically 'ToBolt' instances.
-type ToBolt :: Type -> Constraint
-class ToBolt a where
-  toBolt :: a -> Ps
-
-instance PackStream a => ToBolt a where
-  toBolt = toPs
-
-
 -- | Decode a value at a positional column index.
 column :: Int -> Decode a -> RowDecoder a
 column idx (Decode f) = RowDecoder $ \_ rec ->
-  let len = V.length rec
-  in if idx < 0 || idx >= len
-     then Left $ IndexOutOfBounds idx len
-     else f (rec V.! idx)
+  case rec V.!? idx of
+    Nothing  -> Left $ IndexOutOfBounds idx (V.length rec)
+    Just val -> f val
 
 -- | Decode a value by column name.
 field :: T.Text -> Decode a -> RowDecoder a
@@ -392,7 +364,8 @@ decodeRows decoder cols = traverse (decodeRow decoder cols)
 
 -- * Internal helpers
 
--- | Convert a Ps value to a Bolt value.
+-- | Convert a PackStream 'Ps' value to a 'Bolt' value, falling back to
+-- 'BoltNull' for unknown or malformed structure tags.
 psToBolt :: Ps -> Bolt
 psToBolt PsNull           = BoltNull
 psToBolt (PsBoolean b)    = BoltBoolean b
@@ -400,49 +373,12 @@ psToBolt (PsInteger n)    = BoltInteger n
 psToBolt (PsFloat d)      = BoltFloat d
 psToBolt (PsString t)     = BoltString t
 psToBolt (PsBytes b)      = BoltBytes b
-psToBolt (PsList v)       = BoltList $ V.map psToBolt v
-psToBolt (PsDictionary m) = BoltDictionary $ H.map psToBolt m
-psToBolt ps@(PsStructure t _)
-  | t == sigNode           = tryFromPs BoltNode ps
-  | t == sigRel            = tryFromPs BoltRelationship ps
-  | t == sigURel           = tryFromPs BoltUnboundRelationship ps
-  | t == sigPath           = tryFromPs BoltPath ps
-  | t == sigDate           = tryFromPs BoltDate ps
-  | t == sigTime           = tryFromPs BoltTime ps
-  | t == sigLocalTime      = tryFromPs BoltLocalTime ps
-  | t == sigDateTime       = tryFromPs BoltDateTime ps
-  | t == sigDateTimeZoneId = tryFromPs BoltDateTimeZoneId ps
-  | t == sigLocalDateTime  = tryFromPs BoltLocalDateTime ps
-  | t == sigDuration       = tryFromPs BoltDuration ps
-  | t == sigPoint2D        = tryFromPs BoltPoint2D ps
-  | t == sigPoint3D        = tryFromPs BoltPoint3D ps
-  | otherwise              = BoltNull
-  where
-    tryFromPs :: PackStream a => (a -> Bolt) -> Ps -> Bolt
-    tryFromPs wrap p = case fromPs p of
-      Success v -> wrap v
-      _         -> BoltNull
+psToBolt (PsList v)       = BoltList (V.map psToBolt v)
+psToBolt (PsDictionary m) = BoltDictionary (H.map psToBolt m)
+psToBolt ps@(PsStructure _ _) = case fromPs @Bolt ps of
+  Success b -> b
+  Error _   -> BoltNull
 
--- | Convert a Bolt value to a Ps value.
+-- | Convert a 'Bolt' value to a PackStream 'Ps' value.
 boltToPs :: Bolt -> Ps
-boltToPs BoltNull           = PsNull
-boltToPs (BoltBoolean b)    = PsBoolean b
-boltToPs (BoltInteger n)    = PsInteger n
-boltToPs (BoltFloat d)      = PsFloat d
-boltToPs (BoltString t)     = PsString t
-boltToPs (BoltBytes b)      = PsBytes b
-boltToPs (BoltList v)       = PsList $ V.map boltToPs v
-boltToPs (BoltDictionary m) = PsDictionary $ H.map boltToPs m
-boltToPs (BoltNode n)                = toPs n
-boltToPs (BoltRelationship r)        = toPs r
-boltToPs (BoltUnboundRelationship r) = toPs r
-boltToPs (BoltPath p)                = toPs p
-boltToPs (BoltDate d)                = toPs d
-boltToPs (BoltTime t)                = toPs t
-boltToPs (BoltLocalTime t)           = toPs t
-boltToPs (BoltDateTime dt)           = toPs dt
-boltToPs (BoltDateTimeZoneId dt)     = toPs dt
-boltToPs (BoltLocalDateTime dt)      = toPs dt
-boltToPs (BoltDuration d)            = toPs d
-boltToPs (BoltPoint2D p)             = toPs p
-boltToPs (BoltPoint3D p)             = toPs p
+boltToPs = toPs

@@ -5,9 +5,16 @@
 
 packages:
 - completed:
-    hackage: validation-selective-0.2.0.0@sha256:9168753264dc499cb9f6c393f81c89d85818c8b0301b6c20c2f5c0b47f8da079,3917
+    hackage: packstream-bolt-0.1.2.0@sha256:71bd9f3b7b8e3458f05fe40c2df9c6bf576fab565b5dcfbe99ebdbe6bf89a2ba,4079
     pantry-tree:
-      sha256: ff57a31905b92ae118eead6ad69ff56f1dfa77f83acccb8f5d025e740d215c61
+      sha256: df07d1979cb02ae653cd30b70537185ab429f91445d0f0d9bc9daa0f4086cd29
+      size: 1265
+  original:
+    hackage: packstream-bolt-0.1.2.0
+- completed:
+    hackage: validation-selective-0.2.0.0@sha256:a88df9c19a26509fc4b8098b2e110336efda7e4bc0389dd58bcf327e1726005e,3917
+    pantry-tree:
+      sha256: 82a8a83073ac0a360b72c27a8fb6952b4566a20d1ea389b65f738303423177da
       size: 697
   original:
     hackage: validation-selective-0.2.0.0
@@ -18,13 +25,6 @@ packages:
       size: 504
   original:
     hackage: persist-1.0.0.0
-- completed:
-    hackage: streamly-core-0.2.3@sha256:6938a36a508794db08d4f6710b05dabc731ce793e61b6c68f17fcd9105c3b060,19891
-    pantry-tree:
-      sha256: 33b6a93f8d346750ac78817e5d5db556a4875345142cfe5f514a03481394c8f0
-      size: 10615
-  original:
-    hackage: streamly-core-0.2.3
 snapshots:
 - completed:
     sha256: 238fa745b64f91184f9aa518fe04bdde6552533d169b0da5256670df83a0f1a9

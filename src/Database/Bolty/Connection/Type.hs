@@ -1,6 +1,6 @@
--- | Internal module. Not part of the public API.
---
--- Core types for Neo4j BOLT connections: configuration, errors, and connection handles.
+-- | Internal wire module. Public types ('Config', 'ValidatedConfig',
+-- 'Connection', 'Error', 'Scheme', 'Routing', 'UserAgent') and helpers
+-- ('isTransient', 'isRoutingError') are re-exported from "Database.Bolty".
 module Database.Bolty.Connection.Type
   ( Config(..)
   , ValidatedConfig(..)
@@ -8,16 +8,19 @@ module Database.Bolty.Connection.Type
   , Connection(..)
   , Error(..)
   , Scheme(..)
+  , encodeSchemeFields
+  , decodeSchemeFields
   , Principal
   , Credentials
   , Routing(..)
+  , routingContextMap
   , UserAgent(..)
   , isTransient
   , isRoutingError
   ) where
 
 import           Data.Kind                       (Type)
-import           Control.Exception               (Exception, SomeException)
+import           Control.Exception               (Exception)
 import           Data.Default                    (Default(..))
 import           Data.Int                        (Int64)
 import           Data.IORef                      (IORef)
@@ -30,8 +33,11 @@ import qualified Data.HashMap.Lazy               as H
 import qualified Data.Text                       as T
 import qualified Paths_bolty
 
+import           Data.PackStream.Ps              (PackStream(..), Ps(..), withDictionary, withString)
+import           Data.PackStream.Put             (putString)
+import           Data.PackStream.Result          (Result(..))
 import           Database.Bolty.Connection.Version (Version(..))
-import           Database.Bolty.Logging          (QueryLog(..))
+import           Database.Bolty.Logging          (QueryLog(..), QueryErrorLog(..))
 import           Database.Bolty.Message.Response  (QueryMeta)
 import           Database.Bolty.Notification     (Notification)
 
@@ -49,7 +55,7 @@ data Config = Config
   , use_tls      :: Bool
   -- ^ Whether to use TLS. Default: @True@.
   , versions     :: [Version]
-  -- ^ BOLT protocol versions to negotiate, in preference order.
+  -- ^ BOLT protocol versions to negotiate (deduplicated and negotiated highest-first).
   , timeout      :: Int
   -- ^ Connection timeout in milliseconds. Default: @10000@.
   , routing      :: Routing
@@ -58,6 +64,9 @@ data Config = Config
   -- ^ User-agent string sent in HELLO.
   , queryLogger          :: Maybe (QueryLog -> QueryMeta -> IO ())
   -- ^ Optional callback fired after each query completes.
+  , queryErrorLogger     :: Maybe (QueryErrorLog -> IO ())
+  -- ^ Optional callback fired when a query raises an exception, right before
+  -- the exception propagates. Default: 'Nothing'.
   , notificationHandler  :: Maybe (Notification -> IO ())
   -- ^ Optional callback fired for each server notification (warnings, hints, deprecations).
   }
@@ -79,24 +88,18 @@ instance Default Config where
     , routing     = NoRouting
     , user_agent  = UserAgent{name = "bolty", version = T.pack (showVersion Paths_bolty.version)}
     , queryLogger         = Nothing
+    , queryErrorLogger    = Nothing
     , notificationHandler = Nothing
     }
 
 -- | A validated configuration ready for 'Database.Bolty.connect'. Created via 'Database.Bolty.validateConfig'.
 type ValidatedConfig :: Type
 data ValidatedConfig = ValidatedConfig
-  { host                 :: T.Text
-  , port                 :: Word16
-  , scheme               :: Scheme
-  , use_tls              :: Bool
-  , versions             :: [Word32]
+  { vcConfig    :: !Config
+  -- ^ Underlying validated 'Config'.
+  , vcVersions  :: ![Word32]
   -- ^ Encoded BOLT version words.
-  , timeout              :: Int
-  , routing              :: Routing
-  , user_agent           :: UserAgent
-  , queryLogger          :: Maybe (QueryLog -> QueryMeta -> IO ())
-  , notificationHandler  :: Maybe (Notification -> IO ())
-  , fetchSize            :: Int64
+  , vcFetchSize :: !Int64
   -- ^ Maximum number of records per PULL batch. Default: 1000.
   }
 
@@ -137,9 +140,11 @@ data Connection = Connection
   -- ^ Whether the server supports telemetry (from HELLO SUCCESS hints).
   , serverIdleTimeout    :: Maybe Int
   -- ^ Server-advertised idle timeout in seconds (from @connection.recv_timeout_seconds@ hint).
-  -- 'Nothing' if the server didn't send this hint (Bolt < 5.x or hint not present).
+  -- 'Nothing' if the server didn't send this hint (introduced in Bolt 4.3).
   , queryLogger          :: Maybe (QueryLog -> QueryMeta -> IO ())
   -- ^ Optional callback fired after each query completes.
+  , queryErrorLogger     :: Maybe (QueryErrorLog -> IO ())
+  -- ^ Optional callback fired when a query fails, before the exception propagates.
   , notificationHandler  :: Maybe (Notification -> IO ())
   -- ^ Optional callback fired for each server notification.
   , fetchSize            :: Int64
@@ -165,8 +170,6 @@ data Error
   -- ^ A RESET message failed (connection is likely defunct).
   | CannotReadResponse T.Text
   -- ^ Failed to parse a response from the server.
-  | NonboltyError SomeException
-  -- ^ A non-BOLT exception (e.g. network IO error).
   | ResponseErrorRecords
   -- ^ Received records when a non-record response was expected.
   | WrongMessageFormat T.Text
@@ -196,8 +199,8 @@ data Scheme
   -- ^ No authentication.
   | Basic !Principal !Credentials
   -- ^ Basic username\/password authentication.
-  | Kerberos
-  -- ^ Kerberos authentication (ticket obtained externally).
+  | Kerberos !Credentials
+  -- ^ Kerberos authentication with a base64-encoded service ticket.
   | Bearer !Credentials
   -- ^ Bearer token authentication (e.g. SSO).
   deriving stock (Eq, Generic)
@@ -215,6 +218,15 @@ data Routing
   -- Arguments: advertised address (e.g. @\"core1:7687\"@), additional routing context parameters.
   deriving stock (Eq)
 
+-- | Build the Bolt routing context dictionary for @HELLO@ and @ROUTE@ messages.
+-- For 'RoutingSpec', the explicit @address@ argument always takes precedence
+-- over any @\"address\"@ entry in the query-parameters map.
+routingContextMap :: Routing -> H.HashMap T.Text Ps
+routingContextMap NoRouting = H.empty
+routingContextMap Routing   = H.empty
+routingContextMap (RoutingSpec address params) =
+  H.insert "address" (PsString address) (H.map PsString params)
+
 
 -- | User-agent identifier sent to the server in the HELLO message.
 type UserAgent :: Type
@@ -228,17 +240,106 @@ data UserAgent = UserAgent
 
 
 -- | Check if an error is a transient Neo4j failure that can be retried.
+-- Per the Neo4j driver specification, @Neo.TransientError.Transaction.Terminated@
+-- and @Neo.TransientError.Transaction.LockClientStopped@ represent explicit
+-- transaction termination or server-side timeout and are not retried.
 isTransient :: Error -> Bool
-isTransient (ResponseErrorFailure code _) = "Neo.TransientError." `T.isPrefixOf` code
+isTransient (ResponseErrorFailure code _) =
+  "Neo.TransientError." `T.isPrefixOf` code
+  && code /= "Neo.TransientError.Transaction.Terminated"
+  && code /= "Neo.TransientError.Transaction.LockClientStopped"
 isTransient (RoutingTableError _) = True
 isTransient _ = False
 
 -- | Check if an error indicates stale routing information.
--- These errors mean the driver sent a request to the wrong server
--- (e.g. a write to a read replica). The routing table should be
--- invalidated and the operation retried on a fresh leader.
+-- These errors mean the driver sent a request to the wrong or unavailable
+-- server (e.g. a write to a read replica or a server stopping a database).
+-- The routing table should be invalidated and the operation retried against
+-- a fresh routing table.
 isRoutingError :: Error -> Bool
 isRoutingError (ResponseErrorFailure code _) =
      "Neo.ClientError.Cluster.NotALeader" `T.isPrefixOf` code
   || "Neo.ClientError.General.ForbiddenOnReadOnlyDatabase" `T.isPrefixOf` code
+  || "Neo.TransientError.General.DatabaseUnavailable" `T.isPrefixOf` code
 isRoutingError _ = False
+
+
+-- | Encode authentication scheme fields as Bolt dictionary key\/value pairs
+-- (shared by @HELLO@, @LOGON@, and the 'PackStream' instance for 'Scheme').
+encodeSchemeFields :: Scheme -> [(T.Text, Ps)]
+encodeSchemeFields None =
+  [("scheme", PsString "none")]
+encodeSchemeFields (Basic principal credentials) =
+  [ ("scheme",      PsString "basic")
+  , ("principal",   toPs principal)
+  , ("credentials", toPs credentials)
+  ]
+encodeSchemeFields (Kerberos credentials) =
+  [ ("scheme",      PsString "kerberos")
+  , ("principal",   PsString "")
+  , ("credentials", toPs credentials)
+  ]
+encodeSchemeFields (Bearer credentials) =
+  [ ("scheme",      PsString "bearer")
+  , ("credentials", toPs credentials)
+  ]
+
+-- | Decode authentication scheme fields from a Bolt dictionary
+-- (shared by @HELLO@, @LOGON@, and the 'PackStream' instance for 'Scheme').
+decodeSchemeFields :: T.Text -> H.HashMap T.Text Ps -> Result Scheme
+decodeSchemeFields ctx m = do
+  schemeTxt :: T.Text <- case H.lookup "scheme" m of
+    Just s  -> fromPs s
+    Nothing -> Error ("\"scheme\" not found in " <> ctx)
+  case schemeTxt of
+    "none"     -> pure None
+    "kerberos" -> case H.lookup "credentials" m of
+      Just c  -> Kerberos <$> fromPs c
+      Nothing -> Error "\"credentials\" required for scheme \"kerberos\""
+    "basic"    -> case (H.lookup "principal" m, H.lookup "credentials" m) of
+      (Just p, Just c) -> Basic <$> fromPs p <*> fromPs c
+      _                -> Error "\"principal\" and \"credentials\" required for scheme \"basic\""
+    "bearer"   -> case H.lookup "credentials" m of
+      Just c  -> Bearer <$> fromPs c
+      Nothing -> Error "\"credentials\" required for scheme \"bearer\""
+    _          -> Error $ "unknown scheme: " <> schemeTxt
+
+instance PackStream Scheme where
+  toPs = PsDictionary . H.fromList . encodeSchemeFields
+  toBinary = toBinary . toPs
+  fromPs = withDictionary "Scheme" (decodeSchemeFields "Scheme")
+
+instance PackStream Routing where
+  toPs NoRouting                          = PsDictionary H.empty
+  toPs Routing                            = PsDictionary $ H.singleton "routing" $ PsDictionary H.empty
+  toPs (RoutingSpec address query_params) =
+    PsDictionary $ H.singleton "routing" $ PsDictionary $ routingContextMap (RoutingSpec address query_params)
+  toBinary r = toBinary $ toPs r
+  fromPs = withDictionary "Routing" f
+    where
+      f :: H.HashMap T.Text Ps -> Result Routing
+      f m = case H.lookup "routing" m of
+        Nothing
+          | H.null m  -> pure NoRouting
+          | otherwise -> Error "unexpected keys in Routing dictionary (missing \"routing\")"
+        Just (PsDictionary r)
+          | H.null r  -> pure Routing
+          | otherwise ->
+              case H.lookup "address" r of
+                Nothing      -> Error "\"address\" not found in routing part"
+                Just address -> do
+                  address2 <- fromPs address
+                  remainder <- traverse fromPs $ H.delete "address" r
+                  pure $ RoutingSpec address2 remainder
+        Just _ -> Error "\"routing\" field should be a dictionary"
+
+instance PackStream UserAgent where
+  toPs (UserAgent uaName uaVer) = toPs $ uaName <> "/" <> uaVer
+  toBinary (UserAgent uaName uaVer) = putString $ uaName <> "/" <> uaVer
+  fromPs = withString "UserAgent" f
+    where
+      f txt = case T.breakOn "/" txt of
+        (uaName, rest)
+          | Just uaVer <- T.stripPrefix "/" rest, not (T.null uaName), not (T.null uaVer) ->
+              pure $ UserAgent uaName uaVer
+        _ -> Error $ "Expected UserAgent in format \"name/version\", got: " <> txt

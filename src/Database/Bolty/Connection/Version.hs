@@ -1,17 +1,19 @@
--- | Internal module. Not part of the public API.
+-- | Internal wire module. Public type 'Version' is re-exported from "Database.Bolty".
 module Database.Bolty.Connection.Version
   ( boltVersionsToSpec
   , Version(..)
   ) where
 
-import           Data.Bits           (shiftL, (.|.))
-import           Data.Kind           (Type)
-import qualified Data.List           as L
-import           Data.Maybe          (catMaybes)
-import           Data.Word           (Word8, Word32)
-import qualified Data.Text           as T
-import qualified Validation          as V
-import           TextShow            (showt)
+import           Data.Bits          (shiftL, (.|.))
+import           Data.Kind          (Type)
+import qualified Data.List          as L
+import qualified Data.List.NonEmpty as NE
+import           Data.Maybe         (mapMaybe)
+import           Data.Ord           (Down(..), comparing)
+import           Data.Word          (Word8, Word32)
+import qualified Data.Text          as T
+import qualified Validation         as V
+import           TextShow           (showt)
 
 
 -- | A BOLT protocol version (major.minor).
@@ -23,12 +25,7 @@ data Version = Version
   deriving stock (Eq)
 
 instance Ord Version where
-  compare Version{minor = minorA, major = majorA} Version{minor = minorB, major = majorB} =
-    let compare_major = compare majorA majorB
-    in if compare_major == EQ then
-         compare minorA minorB
-       else
-         compare_major
+  compare = comparing major <> comparing minor
 
 
 validateVersion :: Version -> Maybe T.Text
@@ -45,11 +42,11 @@ boltVersionsToSpec :: [Version] -> V.Validation [T.Text] [Word32]
 boltVersionsToSpec [] = V.Failure ["Specify at least one protocol version"]
 boltVersionsToSpec versions =
   let errors :: [(Version, T.Text)]
-      errors = catMaybes $ map (\x -> fmap (\e -> (x, e)) $ validateVersion x) versions
-      version_error_to_string :: (Version, T.Text) -> T.Text
-      version_error_to_string (Version{minor, major}, err) = showt major <> "." <> showt minor <> ": " <> err
+      errors = mapMaybe (\x -> (x,) <$> validateVersion x) versions
+      versionErrorToString :: (Version, T.Text) -> T.Text
+      versionErrorToString (Version{minor, major}, err) = showt major <> "." <> showt minor <> ": " <> err
   in if not (null errors) then
-        V.Failure $ map version_error_to_string errors
+        V.Failure $ map versionErrorToString errors
       else
         let ws = compactVersions versions
         in if length ws > 4 then
@@ -67,17 +64,10 @@ word8ToWord32 a b c d
 
 compactVersions :: [Version] -> [Word32]
 compactVersions versions =
-  let dedupDesc = reverse $ dedupSorted $ L.sort versions
+  let dedupDesc = map NE.head (NE.group (L.sortOn Down versions))
       (trailing, acc) = L.foldl' f (Nothing, []) dedupDesc
   in acc <> maybe [] (\p -> [versionAndBelowToWord p]) trailing
-  where dedupSorted :: Eq a => [a] -> [a]
-        dedupSorted []       = []
-        dedupSorted [x]      = [x]
-        dedupSorted (x:y:xs)
-          | x == y           = dedupSorted (y:xs)
-          | otherwise        = x : dedupSorted (y:xs)
-
-        versionAndBelowToWord :: (Version, Word8) -> Word32
+  where versionAndBelowToWord :: (Version, Word8) -> Word32
         versionAndBelowToWord (Version{minor, major}, versions_below) = word8ToWord32 0 versions_below minor major
 
         f :: (Maybe (Version, Word8), [Word32]) -> Version -> (Maybe (Version, Word8), [Word32])
@@ -86,7 +76,7 @@ compactVersions versions =
             in  if not supportsVersionCompression then
                   case previous of
                     Nothing -> (Nothing, acc <> [versionAndBelowToWord (current, 0)])
-                    Just p -> (Nothing, acc <> [versionAndBelowToWord p, versionAndBelowToWord (current, 0)])
+                    Just p  -> (Nothing, acc <> [versionAndBelowToWord p, versionAndBelowToWord (current, 0)])
                 else
                   case previous of
                     Just (p@(Version{minor = minorLast, major = majorLast}), versions_below) ->

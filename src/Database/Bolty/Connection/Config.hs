@@ -15,12 +15,17 @@ import           Database.Bolty.Util               (whenInvalid)
 
 -- | Validate a 'Config', returning either validation errors or a 'ValidatedConfig'.
 validateConfig :: Config -> V.Validation [T.Text] ValidatedConfig
-validateConfig Config{host, port, scheme, use_tls, versions, timeout, user_agent, routing, queryLogger, notificationHandler} = do
-  h <- whenInvalid host (T.null host) "Host can not be empty"
-  s <- validateScheme scheme
-  validated_versions <- boltVersionsToSpec versions
-  ua <- validateUserAgent user_agent
-  pure $ ValidatedConfig {host = h, port, scheme = s, use_tls, versions = validated_versions, timeout, user_agent = ua, routing, queryLogger, notificationHandler, fetchSize = 1000}
+validateConfig cfg@Config{host, scheme, versions, timeout, user_agent} = do
+  _ <- whenInvalid host (T.null host) "Host can not be empty"
+  _ <- validateScheme scheme
+  validatedVersions <- boltVersionsToSpec versions
+  _ <- whenInvalid timeout (timeout <= 0 || timeout > maxBound `div` 1_000) "Timeout must be positive and fit in Int microseconds"
+  _ <- validateUserAgent user_agent
+  pure ValidatedConfig
+    { vcConfig    = cfg
+    , vcVersions  = validatedVersions
+    , vcFetchSize = 1000
+    }
 
 validateScheme :: Scheme -> V.Validation [T.Text] Scheme
 validateScheme s@(Basic principal credentials) = do
@@ -29,6 +34,9 @@ validateScheme s@(Basic principal credentials) = do
   pure s
 validateScheme s@(Bearer credentials) = do
   _ <- whenInvalid credentials (T.null credentials) "Scheme bearer credentials (password) can not be empty"
+  pure s
+validateScheme s@(Kerberos credentials) = do
+  _ <- whenInvalid credentials (T.null credentials) "Scheme kerberos credentials (ticket) can not be empty"
   pure s
 validateScheme s = pure s
 

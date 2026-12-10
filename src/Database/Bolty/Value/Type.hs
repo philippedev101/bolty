@@ -39,6 +39,7 @@ module Database.Bolty.Value.Type
   ) where
 
 import           Control.Applicative    ((<|>), empty)
+import           Control.Monad          (guard)
 import           Data.Int              (Int64)
 import           Data.Kind             (Type)
 import           GHC.Generics          (Generic)
@@ -150,7 +151,7 @@ data Node = Node
   , properties :: !(H.HashMap T.Text Ps)
   -- ^ Node properties.
   , element_id :: !T.Text
-  -- ^ Element ID string (empty on BOLT 4.x).
+  -- ^ Element ID string (empty prior to BOLT 5.0).
   }
   deriving stock (Show, Eq, Generic)
 instance PackStream Node where
@@ -159,7 +160,7 @@ instance PackStream Node where
   -- BOLT 5+: 4 fields (id, labels, properties, element_id)
   fromPs (PsStructure t fs) | t == sigNode, V.length fs == 4 =
     Node <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> fromPs (fs V.! 3)
-  -- BOLT 4.x: 3 fields (id, labels, properties) — no element_id
+  -- BOLT 4.4 (prior to BOLT 5.0): 3 fields (id, labels, properties) - no element_id
   fromPs (PsStructure t fs) | t == sigNode, V.length fs == 3 =
     Node <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> pure ""
   fromPs other = typeMismatch "Node" other
@@ -178,11 +179,11 @@ data Relationship = Relationship
   , properties             :: !(H.HashMap T.Text Ps)
   -- ^ Relationship properties.
   , element_id             :: !T.Text
-  -- ^ Element ID string (empty on BOLT 4.x).
+  -- ^ Element ID string (empty prior to BOLT 5.0).
   , start_node_element_id  :: !T.Text
-  -- ^ Start node element ID (empty on BOLT 4.x).
+  -- ^ Start node element ID (empty prior to BOLT 5.0).
   , end_node_element_id    :: !T.Text
-  -- ^ End node element ID (empty on BOLT 4.x).
+  -- ^ End node element ID (empty prior to BOLT 5.0).
   }
   deriving stock (Show, Eq, Generic)
 instance PackStream Relationship where
@@ -195,7 +196,7 @@ instance PackStream Relationship where
     Relationship <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2)
                  <*> fromPs (fs V.! 3) <*> fromPs (fs V.! 4) <*> fromPs (fs V.! 5)
                  <*> fromPs (fs V.! 6) <*> fromPs (fs V.! 7)
-  -- BOLT 4.x: 5 fields (id, startNodeId, endNodeId, type_, properties) — no element_id fields
+  -- BOLT 4.4 (prior to BOLT 5.0): 5 fields (id, startNodeId, endNodeId, type_, properties) - no element_id fields
   fromPs (PsStructure t fs) | t == sigRel, V.length fs == 5 =
     Relationship <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2)
                  <*> fromPs (fs V.! 3) <*> fromPs (fs V.! 4) <*> pure "" <*> pure "" <*> pure ""
@@ -210,7 +211,7 @@ data UnboundRelationship = UnboundRelationship
   -- ^ Relationship type name.
   , properties :: !(H.HashMap T.Text Ps)
   , element_id :: !T.Text
-  -- ^ Element ID string (empty on BOLT 4.x).
+  -- ^ Element ID string (empty prior to BOLT 5.0).
   }
   deriving stock (Show, Eq, Generic)
 instance PackStream UnboundRelationship where
@@ -219,7 +220,7 @@ instance PackStream UnboundRelationship where
   -- BOLT 5+: 4 fields (id, type_, properties, element_id)
   fromPs (PsStructure t fs) | t == sigURel, V.length fs == 4 =
     UnboundRelationship <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> fromPs (fs V.! 3)
-  -- BOLT 4.x: 3 fields (id, type_, properties) — no element_id
+  -- BOLT 4.4 (prior to BOLT 5.0): 3 fields (id, type_, properties) - no element_id
   fromPs (PsStructure t fs) | t == sigURel, V.length fs == 3 =
     UnboundRelationship <$> fromPs (fs V.! 0) <*> fromPs (fs V.! 1) <*> fromPs (fs V.! 2) <*> pure ""
   fromPs other = typeMismatch "UnboundRelationship" other
@@ -401,16 +402,22 @@ instance PackStream Point3D where
 --
 -- $aesonInterop
 --
--- Helpers for moving values between PackStream's 'Ps' and Aeson's 'Aeson.Value'.
+-- Helpers for moving values between PackStream's 'Ps' and Aeson's t'Data.Aeson.Value'.
 -- Useful when binding query parameters from JSON input (e.g. a CLI) or when
 -- rendering query results as JSON.
 --
--- 'parsePs' handles the @{"bytes": "<base64>"}@ shape so binary values can
--- round-trip through JSON. Both functions use 'scientificToPs', which falls
--- back to 'PsFloat' when an integer literal exceeds the @[-2^63, 2^63-1]@
--- range supported by 'PSInteger' rather than silently truncating.
+-- 'psToAeson' and 'parsePs' preserve binary values (@{\"bytes\": \"\<base64\>\"}@)
+-- as well as Neo4j temporal, spatial, and graph PackStream structures (such as
+-- 'Date', 'DateTime', 'Duration', 'Point2D', 'Point3D') using the same
+-- single-key JSON representation as 'Bolt'\'s 'ToJSON' \/ 'FromJSON' instances.
+-- 'parsePs' and 'propsFromAeson' fall back to 'PsFloat' when a JSON integer
+-- literal exceeds the @[-2^63, 2^63-1]@ range supported by 'PSInteger'
+-- rather than silently truncating.
 
 -- | Convert a PackStream property value to JSON.
+-- Known Neo4j PackStream structures (temporal, spatial, and graph values) are
+-- serialized via their 'Bolt' 'ToJSON' representation; unrecognized structure
+-- tags fall back to @null@.
 psToAeson :: Ps -> Aeson.Value
 psToAeson PsNull           = Aeson.Null
 psToAeson (PsBoolean b)    = Aeson.Bool b
@@ -421,11 +428,15 @@ psToAeson (PsFloat d)
 psToAeson (PsString t)     = Aeson.String t
 psToAeson (PsBytes bs)     = Aeson.object ["bytes" .= TE.decodeLatin1 (B64.encode bs)]
 psToAeson (PsList v)       = Aeson.Array (V.map psToAeson v)
-psToAeson (PsDictionary m) = Aeson.Object $ KM.fromList
-  [(Key.fromText k, psToAeson v) | (k, v) <- H.toList m]
-psToAeson (PsStructure _ _) = Aeson.Null  -- structures never appear in Neo4j properties
+psToAeson (PsDictionary m) = Aeson.Object (KM.fromHashMapText (H.map psToAeson m))
+psToAeson ps@(PsStructure _ _) = case fromPs @Bolt ps of
+  Success b -> toJSON b
+  Error _   -> Aeson.Null
 
 -- | Parse a JSON value as a PackStream property value.
+-- Recognizes @{\"bytes\": \"\<base64\>\"}@ and the typed single-key JSON shapes
+-- for Neo4j temporal, spatial, and graph structures, falling back to a plain
+-- 'PsDictionary' when the inner shape does not match.
 parsePs :: Aeson.Value -> Parser Ps
 parsePs Aeson.Null       = pure PsNull
 parsePs (Aeson.Bool b)   = pure (PsBoolean b)
@@ -433,14 +444,37 @@ parsePs (Aeson.Number n) = pure (scientificToPs n)
 parsePs (Aeson.String t) = pure (PsString t)
 parsePs (Aeson.Array v)  = PsList <$> traverse parsePs v
 parsePs (Aeson.Object obj) = case KM.toList obj of
-  [(k, Aeson.String b64)] | Key.toText k == "bytes" ->
-    case B64.decode (TE.encodeUtf8 b64) of
-      Right bs -> pure (PsBytes bs)
-      Left _   -> parsePsDictionary  -- not valid base64, treat as regular dictionary
-  _ -> parsePsDictionary
+  [(key, val)] -> (toPs <$> tryTypedBolt (Key.toText key) val) <|> parsePsDictionary
+  _            -> parsePsDictionary
   where
-    parsePsDictionary = PsDictionary . H.fromList <$>
-      traverse (\(k, v) -> (,) (Key.toText k) <$> parsePs v) (KM.toList obj)
+    parsePsDictionary = PsDictionary <$> traverse parsePs (KM.toHashMapText obj)
+
+-- | Require a JSON object to have an exact key count before delegating to
+-- 'parseJSON'. Used in speculative single-key typed parsing so plain user maps
+-- with extra keys fall back to dictionary parsing without dropping fields.
+parseWithExactKeys :: FromJSON a => Int -> Aeson.Value -> Parser a
+parseWithExactKeys expected v@(Aeson.Object o)
+  | KM.size o == expected = parseJSON v
+  | otherwise             = empty
+parseWithExactKeys _ _ = empty
+
+-- | Shared 14-tag single-key JSON decoder for 'Bolt' and 'parsePs'.
+tryTypedBolt :: T.Text -> Aeson.Value -> Parser Bolt
+tryTypedBolt "bytes"                v = parseBoltBytes v
+tryTypedBolt "node"                 v = BoltNode                <$> parseNode True v
+tryTypedBolt "relationship"         v = BoltRelationship        <$> parseRelationship True v
+tryTypedBolt "unboundRelationship"  v = BoltUnboundRelationship <$> parseUnboundRelationship True v
+tryTypedBolt "path"                 v = BoltPath                <$> parsePath True v
+tryTypedBolt "date"                 v = BoltDate                <$> parseWithExactKeys 1 v
+tryTypedBolt "time"                 v = BoltTime                <$> parseWithExactKeys 2 v
+tryTypedBolt "localTime"            v = BoltLocalTime           <$> parseWithExactKeys 1 v
+tryTypedBolt "dateTime"             v = BoltDateTime            <$> parseWithExactKeys 3 v
+tryTypedBolt "dateTimeZoneId"       v = BoltDateTimeZoneId      <$> parseWithExactKeys 3 v
+tryTypedBolt "localDateTime"        v = BoltLocalDateTime       <$> parseWithExactKeys 2 v
+tryTypedBolt "duration"             v = BoltDuration            <$> parseWithExactKeys 4 v
+tryTypedBolt "point2d"              v = BoltPoint2D             <$> parseWithExactKeys 3 v
+tryTypedBolt "point3d"              v = BoltPoint3D             <$> parseWithExactKeys 4 v
+tryTypedBolt _                      _ = empty
 
 -- | Convert a Scientific to a PackStream value without materializing arbitrary
 -- bignums (safe against huge exponents like @1e100000000@).
@@ -458,14 +492,41 @@ scientificToBolt n = case toBoundedInteger n :: Maybe Int64 of
 
 -- | Encode a property map to JSON.
 propsToAeson :: H.HashMap T.Text Ps -> Aeson.Value
-propsToAeson m = Aeson.Object $ KM.fromList
-  [(Key.fromText k, psToAeson v) | (k, v) <- H.toList m]
+propsToAeson m = Aeson.Object (KM.fromHashMapText (H.map psToAeson m))
+
+-- | Parse a JSON 'Aeson.Object' as a property map. Total on any 'Aeson.Object'.
+propsFromObject :: Aeson.Object -> Parser (H.HashMap T.Text Ps)
+propsFromObject = traverse parsePs . KM.toHashMapText
 
 -- | Parse a JSON object as a property map.
 propsFromAeson :: Aeson.Value -> Parser (H.HashMap T.Text Ps)
-propsFromAeson = Aeson.withObject "properties" $ \obj ->
-  H.fromList <$> traverse (\(k, v) -> (,) (Key.toText k) <$> parsePs v) (KM.toList obj)
+propsFromAeson = Aeson.withObject "properties" propsFromObject
 
+
+-- | Validate all non-property fields of a 'Node' and verify @properties@ is an
+-- object before recursing into 'propsFromObject' (preventing backtracking after
+-- recursion).
+parseNodeShell :: Bool -> Aeson.Value -> Parser (Int64, V.Vector T.Text, T.Text, Aeson.Object)
+parseNodeShell strict = Aeson.withObject "Node" $ \o -> do
+  guard (not strict || KM.size o == 4)
+  nodeId     <- o .: "id"
+  nodeLabels <- o .: "labels"
+  nodeElemId <- o .: "element_id"
+  propsObj   <- o .: "properties" >>= Aeson.withObject "properties" pure
+  pure (nodeId, nodeLabels, nodeElemId, propsObj)
+
+nodeFromShell :: (Int64, V.Vector T.Text, T.Text, Aeson.Object) -> Parser Node
+nodeFromShell (nodeId, nodeLabels, nodeElemId, propsObj) = do
+  nodeProps <- propsFromObject propsObj
+  pure Node
+    { id         = nodeId
+    , labels     = nodeLabels
+    , properties = nodeProps
+    , element_id = nodeElemId
+    }
+
+parseNode :: Bool -> Aeson.Value -> Parser Node
+parseNode strict v = parseNodeShell strict v >>= nodeFromShell
 
 instance ToJSON Node where
   toJSON Node{..} = Aeson.object
@@ -476,12 +537,31 @@ instance ToJSON Node where
     ]
 
 instance FromJSON Node where
-  parseJSON = Aeson.withObject "Node" $ \o ->
-    Node <$> o .: "id"
-         <*> o .: "labels"
-         <*> (propsFromAeson =<< o .: "properties")
-         <*> o .: "element_id"
+  parseJSON = parseNode False
 
+
+parseRelationship :: Bool -> Aeson.Value -> Parser Relationship
+parseRelationship strict = Aeson.withObject "Relationship" $ \o -> do
+  guard (not strict || KM.size o == 8)
+  relId        <- o .: "id"
+  startId      <- o .: "startNodeId"
+  endId        <- o .: "endNodeId"
+  relType      <- o .: "type"
+  relElemId    <- o .: "element_id"
+  startElemId  <- o .: "start_node_element_id"
+  endElemId    <- o .: "end_node_element_id"
+  propsObj     <- o .: "properties" >>= Aeson.withObject "properties" pure
+  relProps     <- propsFromObject propsObj
+  pure Relationship
+    { id                    = relId
+    , startNodeId           = startId
+    , endNodeId             = endId
+    , type_                 = relType
+    , properties            = relProps
+    , element_id            = relElemId
+    , start_node_element_id = startElemId
+    , end_node_element_id   = endElemId
+    }
 
 instance ToJSON Relationship where
   toJSON Relationship{..} = Aeson.object
@@ -496,16 +576,30 @@ instance ToJSON Relationship where
     ]
 
 instance FromJSON Relationship where
-  parseJSON = Aeson.withObject "Relationship" $ \o ->
-    Relationship <$> o .: "id"
-                 <*> o .: "startNodeId"
-                 <*> o .: "endNodeId"
-                 <*> o .: "type"
-                 <*> (propsFromAeson =<< o .: "properties")
-                 <*> o .: "element_id"
-                 <*> o .: "start_node_element_id"
-                 <*> o .: "end_node_element_id"
+  parseJSON = parseRelationship False
 
+
+parseURelShell :: Bool -> Aeson.Value -> Parser (Int64, T.Text, T.Text, Aeson.Object)
+parseURelShell strict = Aeson.withObject "UnboundRelationship" $ \o -> do
+  guard (not strict || KM.size o == 4)
+  relId     <- o .: "id"
+  relType   <- o .: "type"
+  relElemId <- o .: "element_id"
+  propsObj  <- o .: "properties" >>= Aeson.withObject "properties" pure
+  pure (relId, relType, relElemId, propsObj)
+
+urelFromShell :: (Int64, T.Text, T.Text, Aeson.Object) -> Parser UnboundRelationship
+urelFromShell (relId, relType, relElemId, propsObj) = do
+  relProps <- propsFromObject propsObj
+  pure UnboundRelationship
+    { id         = relId
+    , type_      = relType
+    , properties = relProps
+    , element_id = relElemId
+    }
+
+parseUnboundRelationship :: Bool -> Aeson.Value -> Parser UnboundRelationship
+parseUnboundRelationship strict v = parseURelShell strict v >>= urelFromShell
 
 instance ToJSON UnboundRelationship where
   toJSON UnboundRelationship{..} = Aeson.object
@@ -516,12 +610,20 @@ instance ToJSON UnboundRelationship where
     ]
 
 instance FromJSON UnboundRelationship where
-  parseJSON = Aeson.withObject "UnboundRelationship" $ \o ->
-    UnboundRelationship <$> o .: "id"
-                        <*> o .: "type"
-                        <*> (propsFromAeson =<< o .: "properties")
-                        <*> o .: "element_id"
+  parseJSON = parseUnboundRelationship False
 
+
+parsePath :: Bool -> Aeson.Value -> Parser Path
+parsePath strict = Aeson.withObject "Path" $ \o -> do
+  guard (not strict || KM.size o == 3)
+  pathIndices <- o .: "indices"
+  rawNodes    <- o .: "nodes"
+  rawRels     <- o .: "relationships"
+  nodeShells  <- traverse (parseNodeShell strict) rawNodes
+  relShells   <- traverse (parseURelShell strict) rawRels
+  pathNodes   <- traverse nodeFromShell nodeShells
+  pathRels    <- traverse urelFromShell relShells
+  pure Path{nodes = pathNodes, rels = pathRels, indices = pathIndices}
 
 instance ToJSON Path where
   toJSON Path{..} = Aeson.object
@@ -531,10 +633,7 @@ instance ToJSON Path where
     ]
 
 instance FromJSON Path where
-  parseJSON = Aeson.withObject "Path" $ \o ->
-    Path <$> o .: "nodes"
-         <*> o .: "relationships"
-         <*> o .: "indices"
+  parseJSON = parsePath False
 
 
 instance ToJSON Date where
@@ -688,27 +787,10 @@ instance FromJSON Bolt where
   parseJSON (Aeson.Object obj) = case KM.toList obj of
     -- Single-key objects are tried as typed Bolt values first.
     -- On parse failure the object is treated as a plain BoltDictionary
-    -- so that e.g. {"node": 42} does not reject — it round-trips as a
+    -- so that e.g. {"node": 42} does not reject - it round-trips as a
     -- dictionary rather than erroring out.
-    [(key, val)] -> tryTyped (Key.toText key) val <|> parseBoltDictionary obj
+    [(key, val)] -> tryTypedBolt (Key.toText key) val <|> parseBoltDictionary obj
     _            -> parseBoltDictionary obj
-    where
-      tryTyped :: T.Text -> Aeson.Value -> Parser Bolt
-      tryTyped "bytes"                v = parseBoltBytes v
-      tryTyped "node"                 v = BoltNode <$> parseJSON v
-      tryTyped "relationship"         v = BoltRelationship <$> parseJSON v
-      tryTyped "unboundRelationship"  v = BoltUnboundRelationship <$> parseJSON v
-      tryTyped "path"                 v = BoltPath <$> parseJSON v
-      tryTyped "date"                 v = BoltDate <$> parseJSON v
-      tryTyped "time"                 v = BoltTime <$> parseJSON v
-      tryTyped "localTime"            v = BoltLocalTime <$> parseJSON v
-      tryTyped "dateTime"             v = BoltDateTime <$> parseJSON v
-      tryTyped "dateTimeZoneId"       v = BoltDateTimeZoneId <$> parseJSON v
-      tryTyped "localDateTime"        v = BoltLocalDateTime <$> parseJSON v
-      tryTyped "duration"             v = BoltDuration <$> parseJSON v
-      tryTyped "point2d"              v = BoltPoint2D <$> parseJSON v
-      tryTyped "point3d"              v = BoltPoint3D <$> parseJSON v
-      tryTyped _                      _ = empty  -- unknown key, fall through to <|>
 
 -- | Parse a base64-encoded bytes value.
 parseBoltBytes :: Aeson.Value -> Parser Bolt
@@ -719,8 +801,7 @@ parseBoltBytes _ = fail "expected base64 string for bytes"
 
 -- | Parse a JSON object as a BoltDictionary.
 parseBoltDictionary :: KM.KeyMap Aeson.Value -> Parser Bolt
-parseBoltDictionary obj = BoltDictionary . H.fromList <$>
-  traverse (\(k, v) -> (,) (Key.toText k) <$> parseJSON v) (KM.toList obj)
+parseBoltDictionary = fmap BoltDictionary . traverse parseJSON . KM.toHashMapText
 
 
 -- = Bolt value extractors

@@ -9,10 +9,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
         include:
           - ghc: "9.6.7"
@@ -54,6 +60,6 @@ jobs:
       - name: Check cabal sync, Haddock, and sdist
         if: matrix.stack_yaml == 'stack.yaml'
         run: |
-          git diff --exit-code bolty.cabal
+          git diff -I '^-- This file has been generated' --exit-code bolty.cabal
           stack haddock --no-haddock-deps --flag bolty:dev --stack-yaml ${{ matrix.stack_yaml }} --no-nix --no-system-ghc
           stack sdist . --stack-yaml ${{ matrix.stack_yaml }} --no-nix --no-system-ghc

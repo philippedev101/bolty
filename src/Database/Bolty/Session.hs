@@ -58,7 +58,7 @@ import           Data.IORef                     (IORef, atomicModifyIORef', atom
 import           Data.Kind                      (Type)
 import           Data.Text                      (Text)
 import qualified Data.Vector                    as V
-import           GHC.Stack                      (HasCallStack)
+import           GHC.Stack                      (HasCallStack, withFrozenCallStack)
 
 import           Database.Bolty.AccessMode      (AccessMode(..))
 import qualified Database.Bolty.Connection.Pipe as P
@@ -173,7 +173,7 @@ createSession pool cfg = do
 -- match 'rpRoutingDb' or 'WrongMessageFormat' is thrown so transactions cannot
 -- silently route using one database's topology while executing against another.
 createRoutingSession :: HasCallStack => RoutingPool -> SessionConfig -> IO Session
-createRoutingSession rp cfg = do
+createRoutingSession rp cfg = withFrozenCallStack $ do
   effectiveDb <- case (database cfg, rpRoutingDb rp) of
     (Nothing, rDb) -> pure rDb
     (Just sDb, Just rDb)

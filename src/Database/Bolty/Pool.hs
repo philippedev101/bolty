@@ -73,7 +73,7 @@ import           Data.Pool                      (Pool)
 import qualified Data.Pool                      as Pool
 import           Data.Word                      (Word64)
 import           GHC.Clock                      (getMonotonicTimeNSec)
-import           GHC.Stack                      (HasCallStack)
+import           GHC.Stack                      (HasCallStack, withFrozenCallStack)
 
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Connection.Pipe (connectionCreatedAt, connectionLastActivity,
@@ -286,7 +286,7 @@ computeMaxLifetimeNs configured serverHint
 -- Throws 'WrongMessageFormat' if @fetchSize@ is @0@ or @< -1@, @maxConnections <= 0@,
 -- or @idleTimeout@ is non-positive, @NaN@, or infinite.
 validatePoolConfig :: HasCallStack => PoolConfig -> IO ()
-validatePoolConfig PoolConfig{maxConnections, idleTimeout, fetchSize = fs} = do
+validatePoolConfig PoolConfig{maxConnections, idleTimeout, fetchSize = fs} = withFrozenCallStack $ do
   when (fs == 0 || fs < -1) $
     throwIO $ WrongMessageFormat "PoolConfig fetchSize must be > 0 or -1"
   when (maxConnections <= 0) $
@@ -451,7 +451,7 @@ checkoutValidated bp@BoltPool{bpPool, bpMaxConnections, bpMaxRetries, bpValidati
 -- so a timeout during @COMMIT@ cannot silently re-execute a non-idempotent
 -- transaction.
 withConnection :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
-withConnection bp@BoltPool{bpPool, bpActiveConns} action = go True
+withConnection bp@BoltPool{bpPool, bpActiveConns} action = withFrozenCallStack $ go True
   where
     go canRetryDead = mask $ \restore -> do
       (conn, localPool) <- checkoutValidated bp restore

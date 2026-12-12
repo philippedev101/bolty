@@ -71,7 +71,7 @@ import qualified Data.Text.Read                  as TR
 import qualified Data.Vector                     as V
 import           Data.Word                       (Word16, Word64)
 import           GHC.Clock                       (getMonotonicTimeNSec)
-import           GHC.Stack                       (HasCallStack)
+import           GHC.Stack                       (HasCallStack, withFrozenCallStack)
 
 import           Data.PackStream.Ps              (Ps)
 import           Database.Bolty.AccessMode       (AccessMode(..))
@@ -275,7 +275,7 @@ nextStartIdx RoutingPool{rpCounter} =
 -- round-robin start offset. Invalidates the cache and throws 'RoutingTableError'
 -- if no servers hold that role.
 selectRoutedAddrs :: HasCallStack => RoutingPool -> AccessMode -> IO (V.Vector Text, Int)
-selectRoutedAddrs rp mode = do
+selectRoutedAddrs rp mode = withFrozenCallStack $ do
   rt <- getOrRefreshTable rp
   let addrs = case mode of
         ReadAccess  -> readers rt

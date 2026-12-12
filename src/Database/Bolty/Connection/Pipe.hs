@@ -59,7 +59,7 @@ import qualified Data.Text                        as T
 import qualified Data.Vector                      as V
 import           Data.Word                        (Word8, Word16, Word32, Word64)
 import           GHC.Clock                        (getMonotonicTimeNSec)
-import           GHC.Stack                        (HasCallStack)
+import           GHC.Stack                        (HasCallStack, withFrozenCallStack)
 import qualified Network.Connection               as NC
 import           Prelude
 
@@ -548,7 +548,7 @@ tryRollback conn = do
 
 -- | Check the connection state, throw InvalidState if wrong.
 requireStateIO :: HasCallStack => Connection -> [ServerState] -> T.Text -> IO ()
-requireStateIO conn allowed action = do
+requireStateIO conn allowed action = withFrozenCallStack $ do
   st <- getState conn
   unless (st `elem` allowed) $ throwIO $ InvalidState st action
 

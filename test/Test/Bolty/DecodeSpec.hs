@@ -48,10 +48,8 @@ structureAndBoltTests = describe "PackStream structures, Bolt 4.4 compat, and lo
       sampleUrel = UnboundRelationship 5 "LIKES" HM.empty "4:abc:5"
       samplePath = Path (V.fromList [sampleNode]) (V.singleton sampleUrel) (V.fromList [1, 1])
 
-  it "sigLocalDateTime tag is 0x64 (not 0x66)" $
-    sigLocalDateTime `shouldBe` 0x64
-
   it "round-trips all 13 Neo4j structures and unknown BoltStructure losslessly" $ do
+    sigLocalDateTime `shouldBe` 0x64
     (fromPs (toPs sampleNode) :: Either PackStreamError Node) `shouldBe` Right sampleNode
     (fromPs (toPs sampleRel)  :: Either PackStreamError Relationship) `shouldBe` Right sampleRel
     (fromPs (toPs sampleUrel) :: Either PackStreamError UnboundRelationship) `shouldBe` Right sampleUrel

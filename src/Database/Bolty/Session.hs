@@ -51,8 +51,7 @@ module Database.Bolty.Session
   , sTelemetrySent
   ) where
 
-import           Control.Exception              (SomeException, catch, fromException, onException,
-                                                 throwIO)
+import           Control.Exception              (SomeException, catch, onException, throwIO)
 import           Control.Monad                  (unless, void)
 import           Data.Foldable                  (forM_)
 import           Data.IORef                     (IORef, atomicModifyIORef', atomicWriteIORef,
@@ -66,10 +65,11 @@ import           Database.Bolty.AccessMode      (AccessMode(..))
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Connection.Type (Connection, Error(..), TelemetryApi(..),
                                                  TxConfig(..), TxDecision, TxOutcome(..),
-                                                 defaultTxConfig, isRoutingError)
+                                                 defaultTxConfig)
 import           Database.Bolty.Internal.Wire   (txConfigToBegin)
 import           Database.Bolty.Pool
-import           Database.Bolty.Routing         (RoutingPool, invalidateRoutingTable, rpPoolConfig,
+import           Database.Bolty.Routing         (RoutingPool, invalidateRoutingTable,
+                                                 maybeInvalidateRoutingErr, rpPoolConfig,
                                                  rpRoutingDb, withRoutingConnectionBeginTx)
 
 
@@ -124,6 +124,13 @@ data SessionPool
   | RoutedPool !RoutingPool
 
 -- | A session bundles a connection pool with bookmark management and configuration.
+--
+-- __Concurrency note:__ A 'Session' is lightweight and intended for sequential
+-- transactions within a single logical request or task (matching the Neo4j
+-- driver specification). Do not run concurrent transactions on the same
+-- 'Session' handle, as bookmark updates are last-write-wins; create a separate
+-- 'Session' per concurrent task sharing the underlying 'BoltPool' or
+-- 'RoutingPool'.
 type Session :: Type
 data Session = Session
   { _sPool          :: !SessionPool
@@ -246,11 +253,8 @@ sendSessionTelemetryOnce sentRef restore conn = do
 
 
 maybeInvalidateSessionPool :: SessionPool -> SomeException -> IO ()
-maybeInvalidateSessionPool (DirectPool _) _ = pure ()
-maybeInvalidateSessionPool (RoutedPool rp) err = case fromException @Error err of
-  Just (RoutingTableError _) -> void $ P.trySync (invalidateRoutingTable rp)
-  Just e | isRoutingError e  -> void $ P.trySync (invalidateRoutingTable rp)
-  _                          -> pure ()
+maybeInvalidateSessionPool (DirectPool _) _     = pure ()
+maybeInvalidateSessionPool (RoutedPool rp) err  = maybeInvalidateRoutingErr rp err
 
 
 -- | Run a retrying managed transaction on a 'Session' with full 'TxConfig'

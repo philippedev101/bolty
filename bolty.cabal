@@ -156,9 +156,11 @@ test-suite bolty-test
       Test.Bolty.EffectsSpec
       Test.Bolty.MetadataSpec
       Test.Bolty.MockServer
-      Test.Bolty.PoolRoutingSessionWireSpec
       Test.Bolty.PoolRoutingSpec
+      Test.Bolty.PoolWireSpec
       Test.Bolty.ProtocolSpec
+      Test.Bolty.RoutingWireSpec
+      Test.Bolty.SessionWireSpec
       Test.Bolty.WireConnSpec
       Paths_bolty
   hs-source-dirs:

@@ -33,6 +33,11 @@ data ValidatedConfig = ValidatedConfig
 
 
 -- | An open connection to a Neo4j server. Obtain via 'Database.Bolty.connect'.
+--
+-- __Thread safety:__ A single 'Connection' multiplexes Bolt frames sequentially
+-- over one socket and is /not/ safe for concurrent use from multiple threads.
+-- Share a t'Database.Bolty.Pool.BoltPool' or t'Database.Bolty.Routing.RoutingPool'
+-- across concurrent worker threads instead.
 type Connection :: Type
 data Connection = Connection
   { rawConnection        :: !NC.Connection

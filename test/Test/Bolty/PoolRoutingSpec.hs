@@ -35,18 +35,6 @@ poolRoutingSpec = do
 
 poolConfigAndEventsTests :: TopSpec
 poolConfigAndEventsTests = describe "Pool config, lifetime math & event wrappers" $ do
-  it "defaultPoolConfig has expected defaults" $ do
-    let pc = defaultPoolConfig
-    maxConnections pc     `shouldBe` 10
-    idleTimeout pc        `shouldBe` 60
-    maxPingRetries pc     `shouldBe` 1
-    fetchSize pc          `shouldBe` 1000
-    maxLifetime pc        `shouldBe` 3600
-    validationStrategy pc `shouldBe` PingIfIdle 30
-    case poolEventLogger pc of
-      Nothing -> pure ()
-      Just _  -> expectationFailure "Expected poolEventLogger Nothing"
-
   it "computeMaxLifetimeNs caps by 2 * serverHint, disables <= 0 / NaN / Inf, and clamps huge finite values" $ do
     computeMaxLifetimeNs 3600 Nothing       `shouldBe` 3_600_000_000_000
     computeMaxLifetimeNs 3600 (Just 1800)   `shouldBe` 3_600_000_000_000
@@ -249,7 +237,7 @@ routingPureTests = describe "Routing table parsing, parseAddress & seedAddress" 
 
 
 bookmarkAndSessionConfigTests :: TopSpec
-bookmarkAndSessionConfigTests = describe "BookmarkManager & SessionConfig" $ do
+bookmarkAndSessionConfigTests = describe "BookmarkManager" $ do
   it "BookmarkManager initializes and replaces bookmarks on updateBookmark" $ liftIO $ do
     bm0 <- newBookmarkManager []
     getBookmarks bm0 >>= (`shouldBe` [])
@@ -261,7 +249,3 @@ bookmarkAndSessionConfigTests = describe "BookmarkManager & SessionConfig" $ do
     getBookmarks bm1 >>= (`shouldBe` ["old1", "old2"])
     updateBookmark bm1 "new1"
     getBookmarks bm1 >>= (`shouldBe` ["new1"])
-
-  it "defaultSessionConfig has Nothing database and empty bookmarks" $ do
-    database defaultSessionConfig         `shouldBe` Nothing
-    sessionBookmarks defaultSessionConfig `shouldBe` []

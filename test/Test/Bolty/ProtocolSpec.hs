@@ -296,6 +296,13 @@ messageTests = describe "Bolt message serialization & fromPs round-trips" $ do
         encUa = pack' ua
     BS.head encUa `shouldBe` 0x89
     ((unpack' encUa :: Either PackStreamError UserAgent) == Right ua) `shouldBe` True
+    let expectBadUa ps = case fromPs @UserAgent ps of
+          Left _  -> pure ()
+          Right v -> expectationFailure ("Expected UserAgent decode error for " <> show ps <> ", got: " <> show v)
+    expectBadUa (PsString "no-slash")
+    expectBadUa (PsString "/1.0")
+    expectBadUa (PsString "bolty/")
+    expectBadUa (PsInteger 1)
 
     mapM_ (\r -> ((fromPs (toPs r) :: Either PackStreamError Routing) == Right r) `shouldBe` True)
       [ NoRouting

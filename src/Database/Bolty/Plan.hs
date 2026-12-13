@@ -10,6 +10,7 @@ module Database.Bolty.Plan
 
 import           Prelude
 
+import           Control.Applicative              ((<|>))
 import           Data.Aeson                       (ToJSON(..), (.=))
 import qualified Data.Aeson                       as Aeson
 import qualified Data.HashMap.Strict              as HM
@@ -121,9 +122,7 @@ parseCommonFields m = do
       idents = case HM.lookup "identifiers" m of
                  Just (PsList v) -> V.mapMaybe extractText v
                  _               -> V.empty
-      estRows = case lookupDoubleMaybe "EstimatedRows" args of
-                  Just d  -> d
-                  Nothing -> fromMaybe 0.0 (lookupDoubleMaybe "estimatedRows" m)
+      estRows = fromMaybe 0.0 (lookupDoubleMaybe "EstimatedRows" args <|> lookupDoubleMaybe "estimatedRows" m)
   Just (opType, args, idents, estRows)
 
 

@@ -49,38 +49,25 @@ data QueryStats = QueryStats
 -- 'containsSystemUpdates').
 parseStats :: Maybe Ps -> Maybe QueryStats
 parseStats Nothing = Nothing
-parseStats (Just (PsDictionary m)) = Just QueryStats
-  { nodesCreated          = nc
-  , nodesDeleted          = nd
-  , relationshipsCreated  = rc
-  , relationshipsDeleted  = rd
-  , propertiesSet         = ps
-  , labelsAdded           = la
-  , labelsRemoved         = lr
-  , indexesAdded          = ia
-  , indexesRemoved        = ir
-  , constraintsAdded      = ca
-  , constraintsRemoved    = cr
-  , containsUpdates       = boolField "contains-updates" m || hasDataUpdates
-  , containsSystemUpdates = boolField "contains-system-updates" m || su > 0
-  , systemUpdates         = su
-  }
-  where
-    nc = intField "nodes-created" m
-    nd = intField "nodes-deleted" m
-    rc = intField "relationships-created" m
-    rd = intField "relationships-deleted" m
-    ps = intField "properties-set" m
-    la = intField "labels-added" m
-    lr = intField "labels-removed" m
-    ia = intField "indexes-added" m
-    ir = intField "indexes-removed" m
-    ca = intField "constraints-added" m
-    cr = intField "constraints-removed" m
-    su = intField "system-updates" m
-    hasDataUpdates =
-         nc > 0 || nd > 0 || rc > 0 || rd > 0 || ps > 0
-      || la > 0 || lr > 0 || ia > 0 || ir > 0 || ca > 0 || cr > 0
+parseStats (Just (PsDictionary m)) =
+  let su   = intField "system-updates" m
+      base = QueryStats
+        { nodesCreated          = intField "nodes-created" m
+        , nodesDeleted          = intField "nodes-deleted" m
+        , relationshipsCreated  = intField "relationships-created" m
+        , relationshipsDeleted  = intField "relationships-deleted" m
+        , propertiesSet         = intField "properties-set" m
+        , labelsAdded           = intField "labels-added" m
+        , labelsRemoved         = intField "labels-removed" m
+        , indexesAdded          = intField "indexes-added" m
+        , indexesRemoved        = intField "indexes-removed" m
+        , constraintsAdded      = intField "constraints-added" m
+        , constraintsRemoved    = intField "constraints-removed" m
+        , containsUpdates       = False
+        , containsSystemUpdates = boolField "contains-system-updates" m || su > 0
+        , systemUpdates         = su
+        }
+  in Just base { containsUpdates = boolField "contains-updates" m || hasDataCounters base }
 parseStats (Just _) = Nothing
 
 

@@ -163,12 +163,18 @@ effectsSpec = describe "Bolty effectful API, single-row queries, transactions & 
         _ = _mtlTypeApps @DummyRow        :: RowDecoder DummyRow -> Mtl.BoltMtl ()
     True `shouldBe` True
 
-  it "runBolty composes pure Bolty :> es logic with State, MonadMask, queryOne/queryMaybe (including 0-row MissingField)" $ liftIO $ do
+  it "runBolty composes pure Bolty :> es logic with State, MonadMask, queryOne/queryMaybe, and queryMeta/queryResultMeta" $ liftIO $ do
     rowsRef <- newIORef ([] :: [V.Vector Bolt])
-    let handler (0x10, _) = pure $ MockSend [RSuccess (HM.singleton "fields" (PsList (V.singleton (PsString "x"))))]
+    let pullMeta = HM.fromList
+          [ ("type", PsString "r")
+          , ("t_last", PsInteger 5)
+          , ("db", PsString "neo4j")
+          , ("bookmark", PsString "bm-q")
+          ]
+        handler (0x10, _) = pure $ MockSend [RSuccess (HM.singleton "fields" (PsList (V.singleton (PsString "x"))))]
         handler (0x3F, _) = do
           rs <- readIORef rowsRef
-          pure $ MockSend (map RRecord rs <> [RSuccess HM.empty])
+          pure $ MockSend (map RRecord rs <> [RSuccess pullMeta])
         handler _ = pure $ MockSend [RSuccess HM.empty]
     withMockBoltServerCustom (defaultMockOpts handler) $ \port -> do
       vc <- mkLoopbackConfig port 2000 Nothing
@@ -179,6 +185,18 @@ effectsSpec = describe "Bolty effectful API, single-row queries, transactions & 
         r2 `shouldBe` Right (Just (DummyRow 42))
         finalCount `shouldBe` 11
         st `shouldBe` 11
+
+        -- queryMeta and queryResultMeta return rows/ResultSet alongside parsed QueryMeta
+        (eMetaRows, qMeta) <- runBolt conn $ queryMeta @DummyRow "RETURN x" mempty
+        eMetaRows `shouldBe` Right (V.fromList [DummyRow 42, DummyRow 99])
+        qMeta.type_    `shouldBe` "r"
+        qMeta.t_last   `shouldBe` 5
+        qMeta.db       `shouldBe` "neo4j"
+        qMeta.bookmark `shouldBe` Just "bm-q"
+        (rsMeta, qMeta2) <- runBolt conn $ queryResultMeta "RETURN x" mempty
+        RS.fields rsMeta `shouldBe` V.singleton "x"
+        V.length (RS.records rsMeta) `shouldBe` 2
+        qMeta2.bookmark `shouldBe` Just "bm-q"
 
         -- Empty result set: valid field -> EmptyResultSet / Nothing; missing field -> MissingField!
         writeIORef rowsRef []
@@ -378,12 +396,6 @@ effectsSpec = describe "Bolty effectful API, single-row queries, transactions & 
           , "  explain RETURN 11 AS x"
           ])
 
-        -- Verify BookmarkManager helpers are re-exported directly from Database.Bolty
-        bmMgr <- newBookmarkManager ["b0"]
-        getBookmarks bmMgr >>= (`shouldBe` ["b0"])
-        updateBookmark bmMgr "b1"
-        getBookmarks bmMgr >>= (`shouldBe` ["b1"])
-
         writeIORef withProfileRef False
         rMiss <- try @Error $ runBolt conn $ queryProfile @DummyRow "RETURN 11 AS x" mempty
         case rMiss of
@@ -434,20 +446,26 @@ effectsSpec = describe "Bolty effectful API, single-row queries, transactions & 
           other -> expectationFailure $ "Expected NotALeader, got: " <> show other
         readIORef attemptsRef >>= (`shouldBe` 1)
 
-  it "Database.Bolty.Mtl runs queries, queryOne/queryMaybe, withTransactionMtl, and withTxOutcomeMtl" $ liftIO $ do
-    tagsRef <- newIORef ([] :: [(Word8, Maybe Ps)])
+  it "Database.Bolty.Mtl runs queries, queryMeta/queryResultMeta, withTransactionMtl, withTxConfigMtl, withTxOutcome, and withTxOutcomeMtl" $ liftIO $ do
+    tagsRef <- newIORef ([] :: [(Word8, Maybe (HM.HashMap T.Text Ps))])
     rowsRef <- newIORef ([V.singleton (BoltInteger 77)] :: [V.Vector Bolt])
     failCommitRef <- newIORef False
-    let handler (tag, fs) = do
-          let mMode = case (tag, fs V.!? 0) of
-                (0x11, Just (PsDictionary m)) -> HM.lookup "mode" m
+    let pullMeta = HM.fromList
+          [ ("type", PsString "r")
+          , ("t_last", PsInteger 9)
+          , ("db", PsString "analytics")
+          , ("bookmark", PsString "bm-mtl-q")
+          ]
+        handler (tag, fs) = do
+          let mDict = case (tag, fs V.!? 0) of
+                (0x11, Just (PsDictionary m)) -> Just m
                 _                             -> Nothing
-          atomicModifyIORef' tagsRef (\ts -> (ts <> [(tag, mMode)], ()))
+          atomicModifyIORef' tagsRef (\ts -> (ts <> [(tag, mDict)], ()))
           case tag of
             0x10 -> pure $ MockSend [RSuccess (HM.singleton "fields" (PsList (V.singleton (PsString "x"))))]
             0x3F -> do
               rs <- readIORef rowsRef
-              pure $ MockSend (map RRecord rs <> [RSuccess HM.empty])
+              pure $ MockSend (map RRecord rs <> [RSuccess pullMeta])
             0x12 -> do
               fc <- readIORef failCommitRef
               if fc
@@ -468,38 +486,78 @@ effectsSpec = describe "Bolty effectful API, single-row queries, transactions & 
 
         rOne <- Mtl.runBoltMtl conn $ Mtl.queryOneWith (field "x" int64) "RETURN 77 AS x" mempty
         rOne `shouldBe` Right 77
+        (eMtlMeta, mtlMeta) <- Mtl.runBoltMtl conn $ Mtl.queryMeta @DummyRow "RETURN 77 AS x" mempty
+        eMtlMeta `shouldBe` Right (V.singleton (DummyRow 77))
+        mtlMeta.type_    `shouldBe` "r"
+        mtlMeta.t_last   `shouldBe` 9
+        mtlMeta.db       `shouldBe` "analytics"
+        mtlMeta.bookmark `shouldBe` Just "bm-mtl-q"
+        (rsMtlMeta, mtlMeta2) <- Mtl.runBoltMtl conn $ Mtl.queryResultMeta "RETURN 77 AS x" mempty
+        RS.fields rsMtlMeta `shouldBe` V.singleton "x"
+        V.length (RS.records rsMtlMeta) `shouldBe` 1
+        mtlMeta2.bookmark `shouldBe` Just "bm-mtl-q"
+
         writeIORef rowsRef []
         rNone <- Mtl.runBoltMtl conn $ Mtl.queryMaybeWith (field "x" int64) "RETURN 77 AS x" mempty
         rNone `shouldBe` Right Nothing
         rTypo <- Mtl.runBoltMtl conn $ Mtl.queryMaybeWith (field "typo" int64) "RETURN 77 AS x" mempty
         rTypo `shouldBe` Left (MissingField "typo")
 
+        let tagModes = map (\(t, md) -> (t, md >>= HM.lookup "mode"))
         writeIORef tagsRef []
         rRead <- Mtl.runBoltMtl conn $ Mtl.withReadTransactionMtl (pure (5 :: Int))
         rRead `shouldBe` 5
-        readIORef tagsRef >>= (`shouldBe` [(0x11, Just (PsString "r")), (0x12, Nothing)])
+        readIORef tagsRef >>= (\ts -> tagModes ts `shouldBe` [(0x11, Just (PsString "r")), (0x12, Nothing)])
         getState conn >>= (`shouldBe` Ready)
+
+        -- withTxConfigMtl forwards full custom TxConfig fields on BEGIN
+        writeIORef tagsRef []
+        let customMtlTx = defaultTxConfig
+              { txMode      = ReadAccess
+              , txTimeout   = Just 2500
+              , txMetadata  = HM.singleton "src" (PsString "mtl")
+              , txDatabase  = Just "analytics"
+              , txImpUser   = Just "carol"
+              }
+        rCustom <- Mtl.runBoltMtl conn $ Mtl.withTxConfigMtl customMtlTx (pure (6 :: Int))
+        rCustom `shouldBe` 6
+        readIORef tagsRef >>= \case
+          [(0x11, Just m), (0x12, Nothing)] -> do
+            HM.lookup "mode" m        `shouldBe` Just (PsString "r")
+            HM.lookup "tx_timeout" m  `shouldBe` Just (PsInteger 2500)
+            HM.lookup "tx_metadata" m `shouldBe` Just (PsDictionary (HM.singleton "src" (PsString "mtl")))
+            HM.lookup "db" m          `shouldBe` Just (PsString "analytics")
+            HM.lookup "imp_user" m    `shouldBe` Just (PsString "carol")
+          other -> expectationFailure (show other)
 
         writeIORef tagsRef []
         okRes <- Mtl.runReaderT
           (Mtl.runExceptT (Mtl.withTransactionMtl (pure (7 :: Int) :: Mtl.ExceptT String (Mtl.ReaderT Connection IO) Int)))
           conn
         okRes `shouldBe` Right 7
-        readIORef tagsRef >>= (`shouldBe` [(0x11, Just (PsString "w")), (0x12, Nothing)])
+        readIORef tagsRef >>= (\ts -> tagModes ts `shouldBe` [(0x11, Just (PsString "w")), (0x12, Nothing)])
 
         writeIORef tagsRef []
         abortRes <- Mtl.runReaderT
           (Mtl.runExceptT (Mtl.withTransactionMtl (Mtl.throwError "tx-abort" :: Mtl.ExceptT String (Mtl.ReaderT Connection IO) Int)))
           conn
         abortRes `shouldBe` Left "tx-abort"
-        readIORef tagsRef >>= (`shouldBe` [(0x11, Just (PsString "w")), (0x13, Nothing)])
+        readIORef tagsRef >>= (\ts -> tagModes ts `shouldBe` [(0x11, Just (PsString "w")), (0x13, Nothing)])
+
+        -- IO-callback Mtl.withTxOutcome shim
+        writeIORef tagsRef []
+        outIoShim <- Mtl.runBoltMtl conn $ Mtl.withTxOutcome defaultTxConfig (\_ -> pure (11 :: Int, CommitTx))
+        case outIoShim of
+          TxCommitted 11 (Just "bm-mtl") -> pure ()
+          other -> expectationFailure (show other)
+        readIORef tagsRef >>= (\ts -> tagModes ts `shouldBe` [(0x11, Just (PsString "w")), (0x12, Nothing)])
 
         writeIORef tagsRef []
         outMtlRb <- Mtl.runBoltMtl conn $ Mtl.withTxOutcomeMtl defaultTxConfig (pure (8 :: Int, RollbackTx))
         case outMtlRb of
           TxRolledBack 8 -> pure ()
           other -> expectationFailure (show other)
-        readIORef tagsRef >>= (`shouldBe` [(0x11, Just (PsString "w")), (0x13, Nothing)])
+        readIORef tagsRef >>= (\ts -> tagModes ts `shouldBe` [(0x11, Just (PsString "w")), (0x13, Nothing)])
 
         writeIORef tagsRef []
         outMtlOk <- Mtl.runBoltMtl conn $ Mtl.withTxOutcomeMtl defaultTxConfig (pure (9 :: Int, CommitTx))

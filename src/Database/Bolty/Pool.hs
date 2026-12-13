@@ -52,6 +52,7 @@ module Database.Bolty.Pool
   , withConnectionBeginTx
   , PreBeginUnavailable(..)
   , retryTxLoop
+  , shouldInvalidateRouting
   , isConnectionError
   , computeMaxLifetimeNs
   , clampInitialDelay
@@ -197,7 +198,9 @@ firePoolEvent :: BoltPool -> PoolEvent -> IO ()
 firePoolEvent bp = firePoolEventTo (bpEventLogger bp)
 
 
--- | A pool of Neo4j connections with health-check and retry configuration.
+-- | A thread-safe pool of Neo4j connections with health-check and retry
+-- configuration. Intended to be created once and shared across concurrent
+-- worker threads.
 type BoltPool :: Type
 data BoltPool = BoltPool
   { bpPool           :: !(Pool Connection)
@@ -519,6 +522,13 @@ newtype PreBeginUnavailable = PreBeginUnavailable SomeException
 instance Exception PreBeginUnavailable
 
 
+-- | Check whether a Bolt 'Error' indicates that a cached cluster routing table
+-- should be invalidated ('RoutingTableError' or 'isRoutingError').
+shouldInvalidateRouting :: Error -> Bool
+shouldInvalidateRouting (RoutingTableError _) = True
+shouldInvalidateRouting err                   = isRoutingError err
+
+
 -- | Shared exponential-backoff transaction retry loop used by "Database.Bolty",
 -- "Database.Bolty.Routing", and "Database.Bolty.Session".
 retryTxLoop :: RetryConfig -> Maybe (IO ()) -> IO a -> IO a
@@ -530,13 +540,9 @@ retryTxLoop rc mOnInvalidate attempt =
         [ Handler $ \(PreBeginUnavailable orig) -> throwIO orig
         , Handler $ \(err :: Error) -> do
             forM_ mOnInvalidate $ \onInvalidate ->
-              when (shouldInvalidate err) onInvalidate
+              when (shouldInvalidateRouting err) onInvalidate
             throwIO err
         ]
-
-    shouldInvalidate err = case err of
-      RoutingTableError _ -> True
-      _                   -> isRoutingError err
 
     go n _ _ | n <= 0 = unwrapFinal
     go n delay maxD = do
@@ -552,7 +558,7 @@ retryTxLoop rc mOnInvalidate attempt =
             go (n - 1) (nextRetryDelay maxD delay) maxD
           Nothing -> throwIO orig
         Left (Left err)
-          | Just onInvalidate <- mOnInvalidate, shouldInvalidate err -> do
+          | Just onInvalidate <- mOnInvalidate, shouldInvalidateRouting err -> do
               onInvalidate
               threadDelay delay
               go (n - 1) (nextRetryDelay maxD delay) maxD
@@ -643,6 +649,12 @@ acquireConnection bp = mask $ \restore -> do
     }
 
 
+destroyCheckedOut :: BoltPool -> Pool.LocalPool Connection -> Connection -> IO ()
+destroyCheckedOut bp localPool conn =
+  Pool.destroyResource (bpPool bp) localPool conn
+    `finally` atomicModifyIORef' (bpActiveConns bp) (\x -> (x - 1, ()))
+
+
 -- | Release a connection back to the pool after successful use.
 -- Idempotent: subsequent calls on the same handle are a no-op.
 releaseConnection :: CheckedOutConnection -> IO ()
@@ -656,8 +668,7 @@ releaseConnection CheckedOutConnection{_cocConnection = conn, cocLocalPool, cocB
         returnOrDestroy cocBoltPool cocLocalPool conn True `finally`
           atomicModifyIORef' (bpActiveConns cocBoltPool) (\x -> (x - 1, ()))
       else
-        Pool.destroyResource (bpPool cocBoltPool) cocLocalPool conn `finally`
-          atomicModifyIORef' (bpActiveConns cocBoltPool) (\x -> (x - 1, ()))
+        destroyCheckedOut cocBoltPool cocLocalPool conn
 
 
 -- | Release a connection after an error, destroying it instead of returning
@@ -666,8 +677,7 @@ releaseConnectionOnError :: CheckedOutConnection -> IO ()
 releaseConnectionOnError CheckedOutConnection{_cocConnection = conn, cocLocalPool, cocBoltPool, cocReleased} = mask_ $ do
   alreadyReleased <- atomicModifyIORef' cocReleased (True,)
   unless alreadyReleased $
-    Pool.destroyResource (bpPool cocBoltPool) cocLocalPool conn
-      `finally` atomicModifyIORef' (bpActiveConns cocBoltPool) (\x -> (x - 1, ()))
+    destroyCheckedOut cocBoltPool cocLocalPool conn
 
 
 -- | Read a snapshot of the pool's lifetime counters.

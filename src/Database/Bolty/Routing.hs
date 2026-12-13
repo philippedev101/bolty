@@ -51,6 +51,7 @@ module Database.Bolty.Routing
   , isTableFresh
   , computeExpiresAtNs
   , withRoutingConnectionBeginTx
+  , maybeInvalidateRoutingErr
   , PreBeginUnavailable(..)
   ) where
 
@@ -157,7 +158,9 @@ data PoolLookupOutcome
   | PoolExisting !BoltPool
   | PoolInserted
 
--- | A routing-aware connection pool that directs connections based on access mode.
+-- | A thread-safe routing-aware connection pool that directs connections based
+-- on access mode. Intended to be created once and shared across concurrent
+-- worker threads.
 type RoutingPool :: Type
 data RoutingPool = RoutingPool
   { rpConfig        :: !ValidatedConfig
@@ -259,21 +262,8 @@ nextStartIdx RoutingPool{rpCounter} =
   atomicModifyIORef' rpCounter $ \n -> (n + 1, n)
 
 
-selectRoutedAddrs :: HasCallStack => RoutingPool -> AccessMode -> IO (V.Vector Text, Int)
-selectRoutedAddrs rp mode = withFrozenCallStack $ do
-  (rt, _) <- getOrRefreshTableWithSource rp
-  let addrs = case mode of
-        ReadAccess  -> readers rt
-        WriteAccess -> writers rt
-  when (V.null addrs) $ do
-    invalidateRoutingTable rp
-    throwIO $ RoutingTableError $ "No servers available for " <> T.pack (show mode)
-  startIdx <- nextStartIdx rp
-  pure (addrs, startIdx)
-
-
-selectRoutedAddrsForBegin :: HasCallStack => RoutingPool -> AccessMode -> IO (V.Vector Text, Int)
-selectRoutedAddrsForBegin rp mode = withFrozenCallStack $ do
+selectRoutedAddrs' :: HasCallStack => Bool -> RoutingPool -> AccessMode -> IO (V.Vector Text, Int)
+selectRoutedAddrs' wrapStaleEmpty rp mode = withFrozenCallStack $ do
   (rt, fromCache) <- getOrRefreshTableWithSource rp
   let addrs = case mode of
         ReadAccess  -> readers rt
@@ -282,12 +272,20 @@ selectRoutedAddrsForBegin rp mode = withFrozenCallStack $ do
     then do
       invalidateRoutingTable rp
       let err = RoutingTableError $ "No servers available for " <> T.pack (show mode)
-      if fromCache
+      if wrapStaleEmpty && fromCache
         then throwIO (PreBeginUnavailable (toException err))
         else throwIO err
     else do
       startIdx <- nextStartIdx rp
       pure (addrs, startIdx)
+
+
+selectRoutedAddrs :: HasCallStack => RoutingPool -> AccessMode -> IO (V.Vector Text, Int)
+selectRoutedAddrs = selectRoutedAddrs' False
+
+
+selectRoutedAddrsForBegin :: HasCallStack => RoutingPool -> AccessMode -> IO (V.Vector Text, Int)
+selectRoutedAddrsForBegin = selectRoutedAddrs' True
 
 
 tryRoundRobin
@@ -365,10 +363,7 @@ withRoutingConnectionBeginTx rp mode beginAction txBody = do
     pure res
   where
     isRoutingFailure :: SomeException -> Bool
-    isRoutingFailure e = case fromException @Error e of
-      Just (RoutingTableError _) -> True
-      Just err                   -> isRoutingError err
-      Nothing                    -> False
+    isRoutingFailure = maybe False shouldInvalidateRouting . fromException @Error
 
     acquireOnPool canRetryBegin pool = do
       coc <- acquireConnection pool
@@ -402,11 +397,12 @@ resolveRoutingDb rp mDb = withFrozenCallStack $ case (mDb, rpRoutingDb rp) of
     "TxConfig txDatabase (" <> tDb <> ") does not match RoutingPool routingDb (Nothing / default database)"
 
 
+-- | Invalidate the cached routing table if the given exception is a routing or
+-- routing-table 'Error', swallowing any synchronous invalidation error.
 maybeInvalidateRoutingErr :: RoutingPool -> SomeException -> IO ()
-maybeInvalidateRoutingErr rp err = case fromException @Error err of
-  Just (RoutingTableError _)    -> void $ P.trySync (invalidateRoutingTable rp)
-  Just e | isRoutingError e     -> void $ P.trySync (invalidateRoutingTable rp)
-  _                             -> pure ()
+maybeInvalidateRoutingErr rp err =
+  when (maybe False shouldInvalidateRouting (fromException @Error err)) $
+    void $ P.trySync (invalidateRoutingTable rp)
 
 
 -- | Run a retrying transaction routed by access mode.

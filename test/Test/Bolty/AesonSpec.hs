@@ -5,7 +5,7 @@ module Test.Bolty.AesonSpec
 
 import           Test.Sandwich
 
-import           Control.Monad.IO.Class      (MonadIO, liftIO)
+import           Control.Monad.IO.Class      (liftIO)
 import qualified Data.Aeson                  as Aeson
 import           Data.Aeson                  (fromJSON, toJSON)
 import qualified Data.Aeson.KeyMap           as KM
@@ -138,7 +138,7 @@ instance Arbitrary Bolt where
     , BoltPoint3D <$> arbitrary
     ]
 
-assertQC :: MonadIO m => QC.Result -> m ()
+assertQC :: QC.Result -> IO ()
 assertQC r
   | isSuccess r = pure ()
   | otherwise   = expectationFailure $ "QuickCheck: " <> show r
@@ -178,16 +178,16 @@ aesonSpec = describe "Aeson JSON interop (ToJSON / FromJSON / parsePs / propsToA
   it "QuickCheck: fromJSON . toJSON === id for Bolt, Node, Relationship, and Path" $ do
     rBolt <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 1000 } $ \(bolt :: Bolt) ->
       fromJSON (toJSON bolt) == Aeson.Success bolt
-    assertQC rBolt
+    liftIO $ assertQC rBolt
     rNode <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 300 } $ \(n :: Node) ->
       fromJSON (toJSON n) == Aeson.Success n
-    assertQC rNode
+    liftIO $ assertQC rNode
     rRel <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 300 } $ \(r :: Relationship) ->
       fromJSON (toJSON r) == Aeson.Success r
-    assertQC rRel
+    liftIO $ assertQC rRel
     rPath <- liftIO $ quickCheckWithResult stdArgs { maxSuccess = 300 } $ \(p :: Path) ->
       fromJSON (toJSON p) == Aeson.Success p
-    assertQC rPath
+    liftIO $ assertQC rPath
 
   it "parsePs / psToAeson and propsToAeson / propsFromAeson round-trip scalars, bytes, and temporal/spatial structures" $ do
     -- Direct psToAeson / parsePs round-trip across scalars and lists

@@ -14,8 +14,7 @@ import qualified Data.Vector                       as V
 import qualified Validation                        as Val
 
 import           Database.Bolty
-import           Database.Bolty.Connection         (queryIO)
-import           Database.Bolty.Value.Helpers      (supportsLogonLogoff, versionMajor, versionMinor)
+import           Database.Bolty.Internal           (queryIO, supportsLogonLogoff)
 
 import           Integration.Harness               (isAuthFailed, mkGetConfig, mkWithConn,
                                                     neo4j5Config, noAuthConfig, withCleanLabel)
@@ -55,8 +54,8 @@ logonLogoffTestSuite = do
       cfg <- liftIO getConf
       liftIO $ bracket (connect cfg) close $ \pipe -> do
         let ver = connectionVersion pipe
-        versionMajor ver `shouldBe` 5
-        (versionMinor ver >= 1) `shouldBe` True
+        ver.major `shouldBe` 5
+        (ver.minor >= 1) `shouldBe` True
         r <- queryIO pipe "RETURN 42 AS n"
         asInt (V.head $ V.head r) `shouldBe` Just 42
       liftIO $ withCleanLabel neo4j5Config "TestLogonTx" $ \lbl -> do

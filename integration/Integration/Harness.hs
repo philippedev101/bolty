@@ -25,7 +25,7 @@ import           Text.Read                  (readMaybe)
 import qualified Validation                 as Val
 
 import           Database.Bolty
-import           Database.Bolty.Connection  (queryIO)
+import           Database.Bolty.Internal    (queryIO)
 
 
 -- | Example type used to test 'FromBolt' decoding.

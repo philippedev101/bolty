@@ -1,5 +1,5 @@
 -- | Connection pooling with health-check validation, max-lifetime recycling,
--- observability hooks, and retry configuration.
+-- observability hooks, explicit-decision transactions, and retry configuration.
 --
 -- Typical setup:
 --
@@ -37,13 +37,16 @@ module Database.Bolty.Pool
   , createPool
   , destroyPool
   , withConnection
+  , withPoolTxConfig
+  , withPoolTxOutcome
   , CheckedOutConnection
   , cocConnection
   , acquireConnection
   , releaseConnection
   , releaseConnectionOnError
   , poolCounters
-    -- * Internals (exported for testing, routing, and sessions)
+  , isRetryableException
+    -- * Internals (exported for testing, routing, sessions, and companion packages)
   , validatePoolConfig
   , createPoolWithHint
   , withConnectionBeginTx
@@ -58,15 +61,15 @@ module Database.Bolty.Pool
   ) where
 
 import           Control.Concurrent             (threadDelay)
-import           Control.Exception              (Exception, Handler(..), IOException, SomeAsyncException,
-                                                 SomeException, bracket, catches, finally, fromException,
-                                                 mask, mask_, onException, throwIO, try,
-                                                 uninterruptibleMask_)
-import           Control.Monad                  (void, when)
+import           Control.Exception              (Exception, Handler(..), IOException,
+                                                 SomeAsyncException, SomeException, bracket,
+                                                 catches, finally, fromException, mask, mask_,
+                                                 onException, throwIO, try, uninterruptibleMask_)
+import           Control.Monad                  (unless, void, when)
 import           Data.Foldable                  (forM_)
 import           Data.Int                       (Int64)
-import           Data.IORef                     (IORef, atomicModifyIORef', atomicWriteIORef, newIORef,
-                                                 readIORef)
+import           Data.IORef                     (IORef, atomicModifyIORef', atomicWriteIORef,
+                                                 newIORef, readIORef)
 import           Data.Kind                      (Type)
 import           Data.Ord                       (clamp)
 import           Data.Pool                      (Pool)
@@ -78,19 +81,21 @@ import           GHC.Stack                      (HasCallStack, withFrozenCallSta
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Connection.Pipe (connectionCreatedAt, connectionLastActivity,
                                                  connectionServerIdleTimeout, touchConnection)
-import           Database.Bolty.Connection.Type (Connection(server_state), Error(..), ServerState(..),
+import           Database.Bolty.Connection.Type (Connection, Error(..), ServerState(..),
+                                                 TxConfig(..), TxDecision(..), TxOutcome(..),
                                                  ValidatedConfig(..), isRoutingError, isTransient)
+import           Database.Bolty.Internal.Wire   (txConfigToBegin)
 
 
 -- | Configuration for retry logic on transient failures.
 type RetryConfig :: Type
 data RetryConfig = RetryConfig
-  { maxRetries   :: !Int
-  -- ^ Maximum number of retry attempts. Default: 5.
-  , initialDelay :: !Int
-  -- ^ Initial delay in microseconds before first retry. Default: 200000 (200ms).
-  , maxDelay     :: !Int
-  -- ^ Maximum delay in microseconds between retries. Default: 5000000 (5s).
+  { maxRetries   :: {-# UNPACK #-} !Int
+  -- ^ Maximum number of retry attempts. Default: @5@.
+  , initialDelay :: {-# UNPACK #-} !Int
+  -- ^ Initial delay in microseconds before first retry. Default: @200000@ (200ms).
+  , maxDelay     :: {-# UNPACK #-} !Int
+  -- ^ Maximum delay in microseconds between retries. Default: @5000000@ (5s).
   }
   deriving stock (Show, Eq)
 
@@ -122,10 +127,9 @@ nextRetryDelay maxD curDelay =
 type ValidationStrategy :: Type
 data ValidationStrategy
   = AlwaysPing
-  -- ^ Always send RESET to verify connection health on checkout.
-  | PingIfIdle !Int
+  -- ^ Always send @RESET@ to verify connection health on checkout.
+  | PingIfIdle {-# UNPACK #-} !Int
   -- ^ Only ping if the connection has been idle for at least N seconds.
-  -- Avoids a round-trip on recently-used connections while still catching stale ones.
   | NeverPing
   -- ^ Never ping on checkout. Fastest, relies on stale-connection retry on error.
   deriving stock (Show, Eq)
@@ -134,53 +138,43 @@ data ValidationStrategy
 -- | Configuration for a connection pool.
 type PoolConfig :: Type
 data PoolConfig = PoolConfig
-  { maxConnections     :: !Int
-  -- ^ Maximum number of open connections in the pool. Default: 10.
-  , idleTimeout        :: !Double
-  -- ^ Seconds before an unused connection is closed. Default: 60.
-  , maxPingRetries     :: !Int
-  -- ^ How many stale connections to discard and retry before failing. Default: 1.
+  { maxConnections     :: {-# UNPACK #-} !Int
+  -- ^ Maximum number of open connections in the pool. Default: @10@.
+  , idleTimeout        :: {-# UNPACK #-} !Double
+  -- ^ Seconds before an unused connection is closed. Default: @60@.
+  , maxPingRetries     :: {-# UNPACK #-} !Int
+  -- ^ How many stale connections to discard and retry before failing. Default: @1@.
   , retryConfig        :: !RetryConfig
   -- ^ Retry configuration for transient transaction failures.
   , validationStrategy :: !ValidationStrategy
   -- ^ How to validate connections on checkout. Default: @PingIfIdle 30@.
-  , fetchSize          :: !Int64
-  -- ^ Maximum records per PULL batch (-1 for unlimited). Default: 1000.
-  , maxLifetime        :: !Double
-  -- ^ Maximum lifetime of a connection in seconds before it is proactively
-  -- recycled on checkout (even if actively used). Default: 3600 (1 hour).
-  -- Set to @0@ to disable lifetime recycling.
-  -- Prevents long-lived connections from accumulating server-side state or
-  -- hitting cloud load-balancer / NAT timeouts.
+  , fetchSize          :: {-# UNPACK #-} !Int64
+  -- ^ Maximum records per @PULL@ batch (@-1@ for unlimited). Default: @1000@.
+  , maxLifetime        :: {-# UNPACK #-} !Double
+  -- ^ Maximum lifetime of a connection in seconds before proactive recycling
+  -- on checkout. Default: @3600@ (1 hour). Set to @0@ to disable.
   , poolEventLogger    :: !(Maybe (PoolEvent -> IO ()))
-  -- ^ Optional callback fired on notable pool lifecycle events (connect
-  -- failures, ping validation failures, max-lifetime recycles, retry
-  -- exhaustion). Default: 'Nothing'.
-  --
-  -- Synchronous exceptions thrown by the callback are swallowed so an
-  -- observability bug can never break connection checkout; asynchronous
-  -- exceptions propagate normally.
+  -- ^ Optional callback fired on notable pool lifecycle events. Synchronous
+  -- callback exceptions are swallowed; asynchronous exceptions propagate.
   }
 
 -- | Notable pool lifecycle events emitted to 'poolEventLogger'.
 type PoolEvent :: Type
 data PoolEvent
   = PoolConnectFailed !SomeException
-  -- ^ Opening a new Bolt connection to the server failed (network error,
-  -- timeout, TLS\/auth failure). Fired right before the exception propagates.
+  -- ^ Opening a new Bolt connection to the server failed.
   | PoolValidationFailed
-  -- ^ A checked-out connection failed its health-check ping ('Database.Bolty.Connection.Pipe.ping') and
-  -- was discarded; the pool will acquire a replacement.
+  -- ^ A checked-out connection failed its health-check ping ('Database.Bolty.ping')
+  -- and was discarded.
   | PoolLifetimeRecycle
   -- ^ A checked-out connection exceeded 'maxLifetime' and was proactively
   -- discarded in favour of a fresh connection.
   | PoolRetriesExhausted
-  -- ^ 'maxPingRetries' consecutive checkout attempts failed validation;
-  -- 'withConnection' \/ 'acquireConnection' is about to fail.
+  -- ^ 'maxPingRetries' consecutive checkout attempts failed validation.
   deriving stock (Show)
 
 -- | Default pool configuration: 10 max connections, 60s idle timeout, 1 ping retry,
--- PingIfIdle 30s validation, fetchSize 1000, maxLifetime 3600s, no event logger.
+-- @PingIfIdle 30@ validation, fetchSize 1000, maxLifetime 3600s, no event logger.
 defaultPoolConfig :: PoolConfig
 defaultPoolConfig = PoolConfig
   { maxConnections     = 10
@@ -195,8 +189,7 @@ defaultPoolConfig = PoolConfig
 
 
 -- | Fire a 'PoolEvent' to the given optional callback. Synchronous exceptions
--- from the callback are swallowed so observability can never disrupt pool
--- checkout; asynchronous exceptions still propagate.
+-- from the callback are swallowed; asynchronous exceptions propagate.
 firePoolEventTo :: Maybe (PoolEvent -> IO ()) -> PoolEvent -> IO ()
 firePoolEventTo mCb ev = forM_ mCb (\cb -> void $ P.trySync (cb ev))
 
@@ -208,22 +201,15 @@ firePoolEvent bp = firePoolEventTo (bpEventLogger bp)
 type BoltPool :: Type
 data BoltPool = BoltPool
   { bpPool           :: !(Pool Connection)
-  , bpMaxConnections :: !Int
-  , bpMaxRetries     :: !Int
+  , bpMaxConnections :: {-# UNPACK #-} !Int
+  , bpMaxRetries     :: {-# UNPACK #-} !Int
   , _bpRetryConfig   :: !RetryConfig
   , bpValidation     :: !ValidationStrategy
-  , bpMaxLifetimeNs  :: !Word64
+  , bpMaxLifetimeNs  :: {-# UNPACK #-} !Word64
   , bpActiveConns    :: !(IORef Int)
   , bpTotalAcqs      :: !(IORef Int)
   , bpTotalWaitNs    :: !(IORef Word64)
-  , bpCheckedOut     :: !(IORef [Connection])
-  -- ^ Strong references to connections checked out via 'acquireConnection',
-  -- preventing GHC GC from running underlying Socket finalizers in the same
-  -- GC cycle as a caller's stream/bracket finalizer before 'releaseConnection'
-  -- returns the connection to the pool.
   , bpClosed         :: !(IORef Bool)
-  -- ^ Set to 'True' by 'destroyPool' so new checkouts fail fast and in-flight
-  -- connections are destroyed immediately on return rather than stranded idle.
   , bpEventLogger    :: !(Maybe (PoolEvent -> IO ()))
   }
 
@@ -236,11 +222,11 @@ bpRetryConfig = _bpRetryConfig
 -- | Snapshot of pool-level counters.
 type PoolCounters :: Type
 data PoolCounters = PoolCounters
-  { pcActive      :: !Int
+  { pcActive      :: {-# UNPACK #-} !Int
   -- ^ Number of connections currently checked out.
-  , pcTotalAcqs   :: !Int
+  , pcTotalAcqs   :: {-# UNPACK #-} !Int
   -- ^ Lifetime count of validated connection acquisitions.
-  , pcTotalWaitNs :: !Word64
+  , pcTotalWaitNs :: {-# UNPACK #-} !Word64
   -- ^ Cumulative time spent waiting to acquire connections, in nanoseconds.
   }
   deriving stock (Show, Eq)
@@ -253,16 +239,12 @@ data PoolCounters = PoolCounters
 createPool :: HasCallStack => ValidatedConfig -> PoolConfig -> IO BoltPool
 createPool = createPoolInternal True Nothing
 
--- | Internal pool creation with an already-known server idle-timeout hint
--- (skipping the initial probe). Used by "Database.Bolty.Routing" for
--- per-address pools.
+-- | Internal pool creation with an already-known server idle-timeout hint.
 createPoolWithHint :: HasCallStack => Maybe Int -> ValidatedConfig -> PoolConfig -> IO BoltPool
 createPoolWithHint = createPoolInternal False
 
 -- | Compute the effective connection max lifetime in nanoseconds from a
--- configured 'maxLifetime' (seconds) and an optional server idle timeout hint
--- (seconds). Returns @0@ when disabled (non-positive, @NaN@, or infinite), and
--- clamps extreme finite values to @maxBound :: Word64@.
+-- configured 'maxLifetime' (seconds) and an optional server idle timeout hint.
 computeMaxLifetimeNs :: Double -> Maybe Int -> Word64
 computeMaxLifetimeNs configured serverHint
   | isNaN configured || isInfinite configured || configured <= 0 = 0
@@ -283,8 +265,6 @@ computeMaxLifetimeNs configured serverHint
 
 -- | Validate 'PoolConfig' fields before creating a 'BoltPool' or
 -- t'Database.Bolty.Routing.RoutingPool'.
--- Throws 'WrongMessageFormat' if @fetchSize@ is @0@ or @< -1@, @maxConnections <= 0@,
--- or @idleTimeout@ is non-positive, @NaN@, or infinite.
 validatePoolConfig :: HasCallStack => PoolConfig -> IO ()
 validatePoolConfig PoolConfig{maxConnections, idleTimeout, fetchSize = fs} = withFrozenCallStack $ do
   when (fs == 0 || fs < -1) $
@@ -298,7 +278,7 @@ createPoolInternal :: HasCallStack => Bool -> Maybe Int -> ValidatedConfig -> Po
 createPoolInternal doProbe knownHint cfg0 pc = do
   validatePoolConfig pc
   let PoolConfig{maxConnections, idleTimeout, maxPingRetries, retryConfig, validationStrategy, fetchSize = fs, maxLifetime, poolEventLogger = eventLogger} = pc
-  let cfg = cfg0 { vcFetchSize = fs }
+      cfg = cfg0 { vcFetchSize = fs }
   closedRef <- newIORef False
   let connectRaw = P.connect cfg `catchConnectFailure` eventLogger
       create = do
@@ -318,8 +298,8 @@ createPoolInternal doProbe knownHint cfg0 pc = do
         Just serverSecs | serverSecs > 0 ->
           min idleTimeout (max 1 (fromIntegral (serverSecs - 5)))
         _ -> idleTimeout
-  let maxLifetimeNs = computeMaxLifetimeNs maxLifetime serverHint
-  let poolCfg = Pool.setNumStripes (Just 1)
+      maxLifetimeNs = computeMaxLifetimeNs maxLifetime serverHint
+      poolCfg = Pool.setNumStripes (Just 1)
               $ Pool.defaultPoolConfig
                   create
                   P.close
@@ -329,7 +309,6 @@ createPoolInternal doProbe knownHint cfg0 pc = do
   activeRef     <- newIORef 0
   acqRef        <- newIORef 0
   waitRef       <- newIORef 0
-  checkedOutRef <- newIORef []
   pure BoltPool
     { bpPool           = pool
     , bpMaxConnections = maxConnections
@@ -340,16 +319,13 @@ createPoolInternal doProbe knownHint cfg0 pc = do
     , bpActiveConns    = activeRef
     , bpTotalAcqs      = acqRef
     , bpTotalWaitNs    = waitRef
-    , bpCheckedOut     = checkedOutRef
     , bpClosed         = closedRef
     , bpEventLogger    = eventLogger
     }
 
 
 -- | Wrap a connect action so a synchronous failure fires 'PoolConnectFailed'
--- through the supplied logger (if any) and then re-raises the original
--- exception. Asynchronous exceptions propagate directly without firing
--- 'PoolConnectFailed'.
+-- through the supplied logger (if any) and then re-raises the original exception.
 catchConnectFailure :: IO a -> Maybe (PoolEvent -> IO ()) -> IO a
 catchConnectFailure action Nothing = action
 catchConnectFailure action mLogger = do
@@ -362,17 +338,12 @@ catchConnectFailure action mLogger = do
 
 
 -- | Destroy the pool, marking it closed and closing all idle connections.
--- Any connections still checked out keep their GC pins until released and are
--- destroyed immediately upon return rather than placed back in the pool.
 destroyPool :: BoltPool -> IO ()
 destroyPool BoltPool{bpPool, bpClosed} = mask_ $ do
   atomicWriteIORef bpClosed True
   Pool.destroyAllResources bpPool
 
--- | Return a healthy 'Ready' connection to the pool when @allowReturn@ is
--- 'True' and the pool is still open; otherwise destroy it immediately.
--- Re-checks 'bpClosed' after 'Pool.putResource' to close the TOCTOU window
--- against a concurrent 'destroyPool'. Must be called under 'mask' \/ 'mask_'.
+
 returnOrDestroy :: BoltPool -> Pool.LocalPool Connection -> Connection -> Bool -> IO ()
 returnOrDestroy BoltPool{bpPool, bpClosed} localPool conn allowReturn = do
   st <- P.getState conn
@@ -387,9 +358,6 @@ returnOrDestroy BoltPool{bpPool, bpClosed} localPool conn allowReturn = do
       Pool.destroyResource bpPool localPool conn
 
 
--- | Shared validated checkout core used by both 'withConnection' and
--- 'acquireConnection'. Must be called under 'mask', receiving its @restore@.
--- On success, 'bpActiveConns' has been incremented by 1 and 'bpTotalAcqs' by 1.
 checkoutValidated
   :: BoltPool
   -> (forall x. IO x -> IO x)
@@ -436,20 +404,23 @@ checkoutValidated bp@BoltPool{bpPool, bpMaxConnections, bpMaxRetries, bpValidati
 
 
 -- | Acquire a healthy connection from the pool, run an action, then release it.
--- Validates the connection using the configured 'ValidationStrategy'.
 -- On connection failure ('IOException' or 'TimeOut') during the action,
 -- discards the dead connection and retries once with a fresh one.
 --
 -- __Idempotency note:__ because a 'TimeOut' or transport drop can occur after
 -- the server has already processed a request, only use 'withConnection' directly
--- for idempotent operations (or handle idempotency yourself). Pooled explicit
--- transaction helpers ('Database.Bolty.withTransaction'',
--- 'Database.Bolty.withReadTransaction'', 'Database.Bolty.Routing.withRoutingTransaction',
--- 'Database.Bolty.Session.readTransaction', 'Database.Bolty.Session.writeTransaction',
--- and "Database.Bolty.Guarded" pool wrappers) retry dead idle connections only on
--- @BEGIN@ (via 'withConnectionBeginTx' \/ 'Database.Bolty.Routing.withRoutingConnectionBeginTx')
--- so a timeout during @COMMIT@ cannot silently re-execute a non-idempotent
--- transaction.
+-- for idempotent operations. Pooled explicit transaction helpers
+-- (@withTransaction'@, @withReadTransaction'@,
+-- 'withPoolTxConfig', 'withPoolTxOutcome',
+-- 'Database.Bolty.Routing.withRoutingTransaction',
+-- 'Database.Bolty.Routing.withRoutingTxConfig',
+-- 'Database.Bolty.Routing.withRoutingTxOutcome',
+-- 'Database.Bolty.Session.readTransaction',
+-- 'Database.Bolty.Session.writeTransaction',
+-- 'Database.Bolty.Session.withSessionTxConfig',
+-- 'Database.Bolty.Session.withSessionTxOutcome') retry dead idle connections
+-- only on @BEGIN@ so a timeout during @COMMIT@ cannot silently re-execute a
+-- non-idempotent transaction.
 withConnection :: HasCallStack => BoltPool -> (Connection -> IO a) -> IO a
 withConnection bp@BoltPool{bpPool, bpActiveConns} action = withFrozenCallStack $ go True
   where
@@ -471,14 +442,47 @@ withConnection bp@BoltPool{bpPool, bpActiveConns} action = withFrozenCallStack $
               restore $ throwIO e
 
 
+-- | Run a retrying explicit transaction against a 'BoltPool' using full
+-- 'TxConfig' options (mode, timeout, metadata, bookmarks, database,
+-- impersonated user) and the pool's 'bpRetryConfig'.
+withPoolTxConfig :: HasCallStack => TxConfig -> BoltPool -> (Connection -> IO a) -> IO a
+withPoolTxConfig txCfg pool action =
+  retryTxLoop (bpRetryConfig pool) Nothing $
+    withConnectionBeginTx pool
+      (\conn -> P.beginTx conn (txConfigToBegin txCfg))
+      $ \restore conn -> do
+          res <- restore (action conn) `onException` P.tryRollback conn
+          _ <- P.commitTx conn `onException` P.tryRollback conn
+          pure res
+
+
+-- | Run a single-attempt (non-retrying) explicit-decision transaction against
+-- a 'BoltPool' using full 'TxConfig' options.
+--
+-- Recovers a stale idle socket once before @BEGIN@ succeeds (never re-running
+-- the user callback), rolls back cleanly on exceptions or 'RollbackTx'
+-- (returning the healthy connection to the pool), propagates explicit server
+-- rejections ('ResponseErrorFailure') and pre-send 'InvalidState' errors as
+-- exceptions, and surfaces genuinely ambiguous wire\/timeout @COMMIT@ failures
+-- as 'TxCommitUnconfirmed' while marking the connection defunct so it is
+-- discarded from the pool.
+withPoolTxOutcome
+  :: HasCallStack
+  => TxConfig
+  -> BoltPool
+  -> (Connection -> IO (a, TxDecision))
+  -> IO (TxOutcome a)
+withPoolTxOutcome txCfg pool action =
+  withConnectionBeginTx pool
+    (\conn -> P.beginTx conn (txConfigToBegin txCfg))
+    $ \restore conn -> do
+        (val, decision) <- restore (action conn) `onException` P.tryRollback conn
+        P.finishTxOutcome conn restore (\_ -> pure ()) val decision
+
+
 -- | Acquire a validated connection and run a pre-action setup step (typically
--- @BEGIN@). If the setup step itself fails with 'isConnectionError' (e.g. a
--- stale idle socket closed by Neo4j\/NAT under 'PingIfIdle' or 'NeverPing',
--- before any user query executes), discards the dead connection and retries
--- once with a fresh one. Once setup succeeds, the transaction body runs under
--- 'mask' (receiving @restore@) and is never silently re-executed on transport
--- errors or timeouts. Cleanly rolled-back 'Ready' connections are returned to
--- the pool; any non-'Ready' connection is destroyed.
+-- @BEGIN@), retrying a stale idle socket once on 'isConnectionError' before
+-- running @txBody@.
 withConnectionBeginTx
   :: BoltPool
   -> (Connection -> IO ())
@@ -507,10 +511,7 @@ withConnectionBeginTx bp beginAction txBody = go True
           pure res
 
 
--- | Internal exception tagging a pre-@BEGIN@ server-unavailable failure
--- (before any user query ran) so 'Database.Bolty.Routing.withRoutingTransaction'
--- and "Database.Bolty.Session" can refresh the routing table and retry without
--- ever retrying post-@BEGIN@ timeouts or IO errors.
+-- | Internal exception tagging a pre-@BEGIN@ server-unavailable failure.
 type PreBeginUnavailable :: Type
 newtype PreBeginUnavailable = PreBeginUnavailable SomeException
   deriving stock (Show)
@@ -520,17 +521,6 @@ instance Exception PreBeginUnavailable
 
 -- | Shared exponential-backoff transaction retry loop used by "Database.Bolty",
 -- "Database.Bolty.Routing", and "Database.Bolty.Session".
---
--- When @mOnInvalidate@ is @Nothing@ (non-routed connections and pools), only
--- 'isTransient' errors are retried so non-transient routing client errors
--- (@NotALeader@, @ForbiddenOnReadOnlyDatabase@) fail fast without hammering the
--- same server, and 'PreBeginUnavailable' is immediately unwrapped and rethrown.
--- When @mOnInvalidate@ is @Just onInvalidate@ (routed pools), 'isRoutingError'
--- and 'RoutingTableError' trigger @onInvalidate@ and retry;
--- 'PreBeginUnavailable' also retries without invoking @onInvalidate@ a second
--- time (the thrower, e.g. routing round-robin checkout, has already invalidated
--- the routing table) and is unwrapped to its underlying exception when retries
--- are exhausted.
 retryTxLoop :: RetryConfig -> Maybe (IO ()) -> IO a -> IO a
 retryTxLoop rc mOnInvalidate attempt =
   go (maxRetries rc) (clampInitialDelay rc) (maxDelay rc)
@@ -572,7 +562,6 @@ retryTxLoop rc mOnInvalidate attempt =
           | otherwise -> throwIO err
 
 
--- | Overflow-safe total checkout attempt count (@1 + max 0 maxPingRetries@).
 maxPingAttempts :: Int -> Int
 maxPingAttempts r
   | r <= 0        = 1
@@ -591,7 +580,29 @@ isConnectionError e
   | otherwise = False
 
 
--- | Check if a connection needs a ping based on the validation strategy.
+-- | Check whether an exception represents a retryable transient, routing, or
+-- transport failure suitable for retrying an idempotent operation or
+-- pre-commit transaction attempt.
+--
+-- Returns 'False' for asynchronous exceptions ('SomeAsyncException') and
+-- non-retryable client\/database errors. Unwraps internal
+-- 'PreBeginUnavailable' wrappers if encountered.
+--
+-- Includes 'IOException', 'TimeOut', 'ResetFailed', 'isTransient' errors
+-- (including 'RoutingTableError'), and 'isRoutingError' errors. Do not blindly
+-- retry non-idempotent writes after an ambiguous 'TxCommitUnconfirmed' outcome.
+isRetryableException :: SomeException -> Bool
+isRetryableException e
+  | Just (_ :: SomeAsyncException)  <- fromException e = False
+  | Just (PreBeginUnavailable orig) <- fromException e = isRetryableException orig
+  | Just (_ :: IOException)         <- fromException e = True
+  | Just err <- fromException @Error e = case err of
+      TimeOut _   -> True
+      ResetFailed -> True
+      _           -> isTransient err || isRoutingError err
+  | otherwise = False
+
+
 needsPing :: ValidationStrategy -> Connection -> IO Bool
 needsPing AlwaysPing _    = pure True
 needsPing NeverPing _     = pure False
@@ -610,6 +621,7 @@ data CheckedOutConnection = CheckedOutConnection
   { _cocConnection :: !Connection
   , cocLocalPool   :: !(Pool.LocalPool Connection)
   , cocBoltPool    :: !BoltPool
+  , cocReleased    :: !(IORef Bool)
   }
 
 -- | Read-only accessor for the underlying Bolt 'Connection' borrowed from the pool.
@@ -619,60 +631,43 @@ cocConnection = _cocConnection
 
 -- | Acquire a validated connection from the pool. The caller is responsible
 -- for releasing it with 'releaseConnection' or 'releaseConnectionOnError'.
---
--- This is the low-level acquire\/release counterpart to 'withConnection' (used
--- internally by 'withConnectionBeginTx' and streaming). Prefer 'withConnection'
--- for simple request-response patterns, and use 'acquireConnection' when you
--- need the connection to outlive a callback (e.g. for streaming with
--- @bracketIO@).
 acquireConnection :: BoltPool -> IO CheckedOutConnection
 acquireConnection bp = mask $ \restore -> do
   (conn, localPool) <- checkoutValidated bp restore
-  atomicModifyIORef' (bpCheckedOut bp) $ \cs -> (conn : cs, ())
+  releasedRef <- newIORef False
   pure CheckedOutConnection
     { _cocConnection = conn
     , cocLocalPool   = localPool
     , cocBoltPool    = bp
+    , cocReleased    = releasedRef
     }
 
 
--- | Strictly remove the first matching connection (by 'server_state' IORef
--- pointer identity) so no thunk retains a reference to the removed connection.
-removeCheckedOut :: Connection -> [Connection] -> [Connection]
-removeCheckedOut target = go
-  where
-    targetRef = server_state target
-    go [] = []
-    go (c:cs)
-      | server_state c == targetRef = cs
-      | otherwise                   = let !rest = go cs in c : rest
-
-
 -- | Release a connection back to the pool after successful use.
--- If the connection is no longer in 'Ready' state or the pool has been
--- destroyed, it is destroyed immediately instead of being returned to the pool.
+-- Idempotent: subsequent calls on the same handle are a no-op.
 releaseConnection :: CheckedOutConnection -> IO ()
-releaseConnection coc@CheckedOutConnection{_cocConnection = conn, cocLocalPool, cocBoltPool} = mask_ $ do
-  st <- P.getState conn
-  closed <- readIORef (bpClosed cocBoltPool)
-  if st == Ready && not closed
-    then
-      returnOrDestroy cocBoltPool cocLocalPool conn True `finally` do
-        atomicModifyIORef' (bpCheckedOut cocBoltPool) $ \cs ->
-          let !cs' = removeCheckedOut conn cs in (cs', ())
-        atomicModifyIORef' (bpActiveConns cocBoltPool) $ \x -> (x - 1, ())
-    else
-      releaseConnectionOnError coc
+releaseConnection CheckedOutConnection{_cocConnection = conn, cocLocalPool, cocBoltPool, cocReleased} = mask_ $ do
+  alreadyReleased <- atomicModifyIORef' cocReleased (True,)
+  unless alreadyReleased $ do
+    st <- P.getState conn
+    closed <- readIORef (bpClosed cocBoltPool)
+    if st == Ready && not closed
+      then
+        returnOrDestroy cocBoltPool cocLocalPool conn True `finally`
+          atomicModifyIORef' (bpActiveConns cocBoltPool) (\x -> (x - 1, ()))
+      else
+        Pool.destroyResource (bpPool cocBoltPool) cocLocalPool conn `finally`
+          atomicModifyIORef' (bpActiveConns cocBoltPool) (\x -> (x - 1, ()))
 
 
 -- | Release a connection after an error, destroying it instead of returning
--- it to the pool (since it may be in a bad state).
+-- it to the pool. Idempotent: subsequent calls on the same handle are a no-op.
 releaseConnectionOnError :: CheckedOutConnection -> IO ()
-releaseConnectionOnError CheckedOutConnection{_cocConnection = conn, cocLocalPool, cocBoltPool} = mask_ $ do
-  atomicModifyIORef' (bpCheckedOut cocBoltPool) $ \cs ->
-    let !cs' = removeCheckedOut conn cs in (cs', ())
-  Pool.destroyResource (bpPool cocBoltPool) cocLocalPool conn
-    `finally` atomicModifyIORef' (bpActiveConns cocBoltPool) (\x -> (x - 1, ()))
+releaseConnectionOnError CheckedOutConnection{_cocConnection = conn, cocLocalPool, cocBoltPool, cocReleased} = mask_ $ do
+  alreadyReleased <- atomicModifyIORef' cocReleased (True,)
+  unless alreadyReleased $
+    Pool.destroyResource (bpPool cocBoltPool) cocLocalPool conn
+      `finally` atomicModifyIORef' (bpActiveConns cocBoltPool) (\x -> (x - 1, ()))
 
 
 -- | Read a snapshot of the pool's lifetime counters.
@@ -681,4 +676,4 @@ poolCounters BoltPool{bpActiveConns, bpTotalAcqs, bpTotalWaitNs} = do
   active <- readIORef bpActiveConns
   acqs   <- readIORef bpTotalAcqs
   waitNs <- readIORef bpTotalWaitNs
-  pure PoolCounters{pcActive = active, pcTotalAcqs = acqs, pcTotalWaitNs = waitNs}
+  pure PoolCounters { pcActive = active, pcTotalAcqs = acqs, pcTotalWaitNs = waitNs }

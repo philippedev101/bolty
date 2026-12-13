@@ -4,27 +4,42 @@ module Database.Bolty.Connection.Connection
   , close
   , send
   , receiveBytestring
-  , receiveBinary
+  , receiveWord16BE
+  , receiveWord32BE
   ) where
 
-import           Control.Exception                (Handler(..), IOException, SomeException,
-                                                   bracketOnError, catches, throwIO, toException)
-import           Data.Default                     (Default(..))
-import           Data.Persist                     (HasEndianness, runGet, getBE)
-import           Data.Word                        (Word16, Word64)
-import           GHC.Clock                        (getMonotonicTimeNSec)
-import           GHC.Stack                        (HasCallStack, withFrozenCallStack)
-import           Network.Connection               (Connection, ConnectionParams(..),
-                                                   connectFromSocket, connectionClose,
-                                                   connectionGetExact, connectionPut,
-                                                   initConnectionContext)
-import qualified Data.ByteString                  as BS
-import qualified Data.Text                        as T
-import qualified Network.Socket                   as NS
-import qualified System.Timeout                   as ST (timeout)
-import           TextShow                         (showt)
+import           Control.Concurrent.MVar        (MVar, modifyMVar, newMVar)
+import           Control.Exception              (Handler(..), IOException, SomeException,
+                                                 bracketOnError, catches, throwIO, toException)
+import           Data.Bits                      (shiftL, (.|.))
+import qualified Data.ByteString                as BS
+import           Data.Default                   (Default(..))
+import qualified Data.Text                      as T
+import           Data.Word                      (Word16, Word32, Word64)
+import           GHC.Clock                      (getMonotonicTimeNSec)
+import           GHC.Stack                      (HasCallStack, withFrozenCallStack)
+import           Network.Connection             (Connection, ConnectionContext,
+                                                 ConnectionParams(..), connectFromSocket,
+                                                 connectionClose, connectionGetExact, connectionPut,
+                                                 initConnectionContext)
+import qualified Network.Socket                 as NS
+import           System.IO.Unsafe               (unsafePerformIO)
+import qualified System.Timeout                 as ST (timeout)
 
-import           Database.Bolty.Connection.Type   (Error(TimeOut))
+import           Database.Bolty.Connection.Type (Error(TimeOut))
+import           Database.Bolty.Util            (showDecimal)
+
+
+{-# NOINLINE sharedConnectionContext #-}
+sharedConnectionContext :: MVar (Maybe ConnectionContext)
+sharedConnectionContext = unsafePerformIO (newMVar Nothing)
+
+getConnectionContext :: IO ConnectionContext
+getConnectionContext = modifyMVar sharedConnectionContext $ \case
+  Just ctx -> pure (Just ctx, ctx)
+  Nothing  -> do
+    ctx <- initConnectionContext
+    pure (Just ctx, ctx)
 
 
 timeoutThrow :: HasCallStack => Int -> T.Text -> IO a -> IO a
@@ -61,7 +76,7 @@ connect use_tls host port timeout = do
             let remNs = deadlineNs - now
                 remMs = ((remNs - 1) `div` 1_000_000) + 1
             in pure (fromIntegral (min remMs (fromIntegral (maxBound :: Int))))
-  ctx <- initConnectionContext
+  ctx <- getConnectionContext
   let params = ConnectionParams
         { connectionHostname  = T.unpack host
         , connectionPort      = fromIntegral port
@@ -78,7 +93,7 @@ connect use_tls host port timeout = do
   where
     tryAddrs _ _ _ [] = fail $ "Cannot connect to " ++ T.unpack host ++ ":" ++ show port
     tryAddrs remainingMs ctx params (addr:rest) = do
-      let label = "connecting to " <> host <> ":" <> showt port
+      let label = "connecting to " <> host <> ":" <> showDecimal port
       connMs <- remainingMs label
       let attemptMs = max 1 (connMs `div` (1 + length rest))
       res <- (Right <$>
@@ -109,20 +124,31 @@ close conn timeout = timeoutThrow timeout "closing connection" $ connectionClose
 -- | Receive exactly @size@ bytes from the connection with a timeout.
 receiveBytestring :: HasCallStack => Connection -> Int -> Int -> IO BS.ByteString
 receiveBytestring conn timeout size =
-  timeoutThrow timeout ("receiving " <> showt size <> " bytes") $ connectionGetExact conn size
+  timeoutThrow timeout ("receiving " <> showDecimal size <> " bytes") $ connectionGetExact conn size
 
 
--- | Receive and decode a big-endian binary value from the connection.
-receiveBinary :: forall a. (HasEndianness a, HasCallStack) => Connection -> Int -> Int -> IO a
-receiveBinary conn timeout size = do
-  bs <- timeoutThrow timeout "receiving data" $ connectionGetExact conn size
-  case runGet (getBE @a) bs of
-    Left e  -> fail $ "receiveBinary: " ++ e
-    Right a -> pure a
+-- | Receive a big-endian 16-bit unsigned integer from the connection.
+receiveWord16BE :: HasCallStack => Connection -> Int -> IO Word16
+receiveWord16BE conn timeout = do
+  bs <- timeoutThrow timeout "receiving 2 bytes" $ connectionGetExact conn 2
+  pure $
+    (fromIntegral (BS.index bs 0) `shiftL` 8)
+    .|. fromIntegral (BS.index bs 1)
+
+
+-- | Receive a big-endian 32-bit unsigned integer from the connection.
+receiveWord32BE :: HasCallStack => Connection -> Int -> IO Word32
+receiveWord32BE conn timeout = do
+  bs <- timeoutThrow timeout "receiving 4 bytes" $ connectionGetExact conn 4
+  pure $
+    (fromIntegral (BS.index bs 0) `shiftL` 24)
+    .|. (fromIntegral (BS.index bs 1) `shiftL` 16)
+    .|. (fromIntegral (BS.index bs 2) `shiftL` 8)
+    .|. fromIntegral (BS.index bs 3)
 
 
 -- | Send raw bytes over the connection with a timeout.
 send :: HasCallStack => Connection -> Int -> BS.ByteString -> IO ()
 send conn timeout bytes = do
-  let timeout_message = "sending " <> showt (BS.length bytes) <> " bytes"
-  timeoutThrow timeout timeout_message $ connectionPut conn bytes
+  let timeoutMessage = "sending " <> showDecimal (BS.length bytes) <> " bytes"
+  timeoutThrow timeout timeoutMessage $ connectionPut conn bytes

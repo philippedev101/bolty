@@ -1,5 +1,5 @@
 name:                bolty
-version:             0.4.0.0
+version:             0.5.0.0
 synopsis:            Haskell driver for Neo4j (BOLT protocol 4.4-5.4)
 description: |-
   Native Haskell driver for Neo4j graph database using the BOLT protocol.
@@ -27,6 +27,7 @@ default-extensions:
 - LambdaCase
 - OverloadedRecordDot
 - OverloadedStrings
+- PatternSynonyms
 - RecordWildCards
 - RoleAnnotations
 - TypeFamilies
@@ -68,6 +69,7 @@ library:
     - Database.Bolty
     - Database.Bolty.Mtl
     - Database.Bolty.AccessMode
+    - Database.Bolty.Aeson
     - Database.Bolty.Decode
     - Database.Bolty.Pool
     - Database.Bolty.Record
@@ -76,22 +78,23 @@ library:
     - Database.Bolty.Session
     - Database.Bolty.Logging
     - Database.Bolty.Notification
-    - Database.Bolty.Guarded
     - Database.Bolty.Plan
     - Database.Bolty.Stats
+    - Database.Bolty.Types
     - Database.Bolty.Value.Type
-    # Internal (exposed for bolty-streamly and tests; not part of the public API)
+    - Database.Bolty.Version
+    # Internal modules (exposed for companion packages and tests; not part of the stable public API)
+    - Database.Bolty.Internal
+    - Database.Bolty.Internal.Wire
+  other-modules:
     - Database.Bolty.Connection
+    - Database.Bolty.Connection.Config
+    - Database.Bolty.Connection.Connection
     - Database.Bolty.Connection.Pipe
     - Database.Bolty.Connection.Type
     - Database.Bolty.Connection.Version
-    - Database.Bolty.Message.Request
-    - Database.Bolty.Message.Response
-    - Database.Bolty.Value.Helpers
-  other-modules:
-    - Database.Bolty.Connection.Config
-    - Database.Bolty.Connection.Connection
     - Database.Bolty.Util
+    - Database.Bolty.Value.Helpers
     - Paths_bolty
   dependencies:
     - aeson              >= 2.1  && < 2.3
@@ -101,11 +104,9 @@ library:
     - exceptions         >= 0.10 && < 0.11
     - mtl                >= 2.2  && < 2.4
     - network            >= 3.1.2 && < 3.3
-    - packstream-bolt    >= 0.1.1.0 && < 0.2
-    - persist            >= 1.0  && < 1.1
+    - packstream-bolt    >= 0.2.0.0 && < 0.3
     - resource-pool      >= 0.4  && < 0.5
     - scientific         >= 0.3  && < 0.4
-    - text-show          >= 3.10 && < 3.12
     - time               >= 1.11 && < 1.15
     - unordered-containers >= 0.2.10 && < 0.3
     - uuid-types         >= 1.0  && < 1.1
@@ -122,7 +123,8 @@ tests:
       - exceptions       >= 0.10 && < 0.11
       - mtl              >= 2.2  && < 2.4
       - network          >= 3.1.2 && < 3.3
-      - packstream-bolt  >= 0.1.1.0 && < 0.2
+      - packstream-bolt  >= 0.2.0.0 && < 0.3
+      - time             >= 1.11 && < 1.15
       - vector           >= 0.13 && < 0.14
       - unordered-containers >= 0.2.10 && < 0.3
       - uuid-types       >= 1.0  && < 1.1
@@ -145,7 +147,7 @@ tests:
       - bolty
       - effectful-core   >= 2.3  && < 2.8
       - network          >= 3.1.2 && < 3.3
-      - packstream-bolt  >= 0.1.1.0 && < 0.2
+      - packstream-bolt  >= 0.2.0.0 && < 0.3
       - vector           >= 0.13 && < 0.14
       - unordered-containers >= 0.2.10 && < 0.3
     ghc-options:

@@ -41,6 +41,8 @@ module Database.Bolty.Routing
   , withRoutingConnection
   , acquireRoutingConnection
   , withRoutingTransaction
+  , withRoutingTxConfig
+  , withRoutingTxOutcome
   , invalidateRoutingTable
   , routingPoolCounters
     -- * Internals (exported for testing and sessions)
@@ -53,18 +55,21 @@ module Database.Bolty.Routing
   ) where
 
 import           Control.Concurrent.MVar         (MVar, newMVar, withMVar)
-import           Control.Exception               (SomeException, bracket, finally, fromException, mask,
-                                                  mask_, onException, throwIO, toException, try)
+import           Control.Exception               (SomeException, bracket, catch, finally,
+                                                  fromException, mask, mask_, onException, throwIO,
+                                                  toException, try)
 import           Control.Monad                   (void, when)
-import           Data.HashMap.Lazy               (HashMap)
-import qualified Data.HashMap.Lazy               as H
+import qualified Data.Foldable                   as F
+import           Data.HashMap.Strict             (HashMap)
+import qualified Data.HashMap.Strict             as HM
 import           Data.HashSet                    (HashSet)
 import qualified Data.HashSet                    as HS
 import           Data.Int                        (Int64)
-import           Data.IORef                      (IORef, atomicModifyIORef', newIORef, readIORef,
-                                                  writeIORef)
+import           Data.IORef                      (IORef, atomicModifyIORef', atomicWriteIORef,
+                                                  newIORef, readIORef)
 import           Data.Kind                       (Type)
 import qualified Data.List                       as L
+import           Data.PackStream.Ps              (Ps)
 import           Data.Text                       (Text)
 import qualified Data.Text                       as T
 import qualified Data.Text.Read                  as TR
@@ -73,23 +78,21 @@ import           Data.Word                       (Word16, Word64)
 import           GHC.Clock                       (getMonotonicTimeNSec)
 import           GHC.Stack                       (HasCallStack, withFrozenCallStack)
 
-import           Data.PackStream.Ps              (Ps)
 import           Database.Bolty.AccessMode       (AccessMode(..))
 import qualified Database.Bolty.Connection.Pipe  as P
 import           Database.Bolty.Connection.Type
 import qualified Database.Bolty.Connection.Type  as CT
-import           Database.Bolty.Message.Request  (Begin(..), Request(..), Route(..), RouteExtra(..))
-import           Database.Bolty.Message.Response (RoutingTable(..), parseRoutingTable)
+import           Database.Bolty.Internal.Wire   (Request(..), Route(..), RouteExtra(..),
+                                                 parseRoutingTable, txConfigToBegin)
 import           Database.Bolty.Pool
+import           Database.Bolty.Util             (showDecimal)
 
 
--- | Fetch the routing table from a Neo4j server using the BOLT ROUTE message.
+-- | Fetch the routing table from a Neo4j server using the BOLT @ROUTE@ message.
 -- Works on both clusters and standalone Neo4j 4.4+ servers.
 getRoutingTable :: HasCallStack => Connection -> Maybe Text -> IO RoutingTable
-getRoutingTable conn = getRoutingTableWithContext conn H.empty
+getRoutingTable conn = getRoutingTableWithContext conn HM.empty
 
--- | Internal: fetch the routing table passing a Bolt routing context map
--- (e.g. from 'RoutingSpec').
 getRoutingTableWithContext
   :: HasCallStack
   => Connection
@@ -114,9 +117,9 @@ data RoutingPoolConfig = RoutingPoolConfig
   { poolConfig    :: !PoolConfig
   -- ^ Pool configuration applied to each per-server pool.
   , routingDb     :: !(Maybe Text)
-  -- ^ Database name for routing table queries (Nothing = default database).
-  , refreshBuffer :: !Int
-  -- ^ Seconds before TTL expiry to proactively refresh the routing table. Default: 10.
+  -- ^ Database name for routing table queries ('Nothing' = default database).
+  , refreshBuffer :: {-# UNPACK #-} !Int
+  -- ^ Seconds before TTL expiry to proactively refresh the routing table. Default: @10@.
   }
 
 -- | Default routing pool configuration.
@@ -128,32 +131,25 @@ defaultRoutingPoolConfig = RoutingPoolConfig
   }
 
 
--- | Cached routing table with monotonic expiration timestamp (nanoseconds).
 type CachedRoutingTable :: Type
 data CachedRoutingTable = CachedRoutingTable
   { cachedTable :: !RoutingTable
-  , expiresAtNs :: !Word64
+  , expiresAtNs :: {-# UNPACK #-} !Word64
   }
 
--- | Atomic routing cache state: monotonic invalidation epoch, optional cached
--- table, and last known router addresses (retained across invalidations so
--- failover still reaches surviving routers even if the original seed is down).
 type CacheState :: Type
 data CacheState = CacheState
-  { csEpoch        :: !Word64
+  { csEpoch        :: {-# UNPACK #-} !Word64
   , csTable        :: !(Maybe CachedRoutingTable)
   , csKnownRouters :: ![Text]
   }
 
--- | Atomic state for the per-address pool map and the active address set
--- from the last committed routing table.
 type PoolsState :: Type
 data PoolsState = PoolsState
   { psActiveAddrs :: !(HashSet Text)
   , psPools       :: !(HashMap Text BoltPool)
   }
 
--- | Outcome of inserting a newly constructed per-address pool into 'rpPoolsRef'.
 type PoolLookupOutcome :: Type
 data PoolLookupOutcome
   = PoolClosed
@@ -167,11 +163,9 @@ data RoutingPool = RoutingPool
   { rpConfig        :: !ValidatedConfig
   , _rpPoolConfig   :: !PoolConfig
   , _rpRoutingDb    :: !(Maybe Text)
-  , rpRefreshBuf    :: !Int
+  , rpRefreshBuf    :: {-# UNPACK #-} !Int
   , rpCacheState    :: !(IORef CacheState)
-  -- ^ Single atomic state for invalidation epoch, cached table, and known routers.
   , rpPoolsRef      :: !(IORef (Maybe PoolsState))
-  -- ^ @Just state@ while open; @Nothing@ once 'destroyRoutingPool' has run.
   , rpRefreshLock   :: !(MVar ())
   , rpCounter       :: !(IORef Int)
   , rpServerHintRef :: !(IORef (Maybe Int))
@@ -197,7 +191,7 @@ createRoutingPool cfg@ValidatedConfig{vcConfig = Config{routing = cfgRouting}} R
         NoRouting -> setRouting cfg Routing
         _         -> cfg
   cacheStateRef <- newIORef CacheState { csEpoch = 0, csTable = Nothing, csKnownRouters = [] }
-  poolsRef      <- newIORef (Just PoolsState { psActiveAddrs = HS.empty, psPools = H.empty })
+  poolsRef      <- newIORef (Just PoolsState { psActiveAddrs = HS.empty, psPools = HM.empty })
   lock          <- newMVar ()
   counter       <- newIORef 0
   hintRef       <- newIORef Nothing
@@ -212,13 +206,10 @@ createRoutingPool cfg@ValidatedConfig{vcConfig = Config{routing = cfgRouting}} R
         , rpCounter       = counter
         , rpServerHintRef = hintRef
         }
-  -- Bootstrap: fetch routing table from seed
   _ <- refreshRoutingTable rp
   pure rp
 
 
--- | Destroy all pools in a container even if an asynchronous exception
--- interrupts teardown of an earlier pool.
 destroyPoolsAll :: Foldable t => t BoltPool -> IO ()
 destroyPoolsAll = foldr (\p acc -> void (P.trySync (destroyPool p)) `finally` acc) (pure ())
 
@@ -232,7 +223,6 @@ destroyRoutingPool RoutingPool{rpPoolsRef} = mask_ $ do
     Just PoolsState{psPools} -> destroyPoolsAll psPools
 
 
--- | Throw a non-transient 'InvalidState' error if this 'RoutingPool' has been destroyed.
 ensureNotClosed :: RoutingPool -> IO ()
 ensureNotClosed RoutingPool{rpPoolsRef} = do
   mPools <- readIORef rpPoolsRef
@@ -250,7 +240,7 @@ routingPoolCounters RoutingPool{rpPoolsRef} = do
     Nothing                  -> pure (PoolCounters 0 0 0)
     Just PoolsState{psPools} -> do
       snaps <- traverse poolCounters psPools
-      pure $ L.foldl' addCounters (PoolCounters 0 0 0) snaps
+      pure $ F.foldl' addCounters (PoolCounters 0 0 0) snaps
   where
     addCounters (PoolCounters a1 q1 w1) (PoolCounters a2 q2 w2) =
       PoolCounters (a1 + a2) (q1 + q2) (w1 + w2)
@@ -258,25 +248,20 @@ routingPoolCounters RoutingPool{rpPoolsRef} = do
 
 -- | Invalidate the cached routing table, forcing a refresh on the next operation
 -- while retaining previously discovered router addresses for failover.
--- Use this when a routing error (e.g. NotALeader) indicates the table is stale.
 invalidateRoutingTable :: RoutingPool -> IO ()
 invalidateRoutingTable RoutingPool{rpCacheState} =
   atomicModifyIORef' rpCacheState $ \CacheState{csEpoch, csKnownRouters} ->
     (CacheState { csEpoch = csEpoch + 1, csTable = Nothing, csKnownRouters }, ())
 
 
--- | Pick the next starting offset for round-robin iteration.
 nextStartIdx :: RoutingPool -> IO Int
 nextStartIdx RoutingPool{rpCounter} =
   atomicModifyIORef' rpCounter $ \n -> (n + 1, n)
 
 
--- | Select non-empty candidate addresses for the requested 'AccessMode' and a
--- round-robin start offset. Invalidates the cache and throws 'RoutingTableError'
--- if no servers hold that role.
 selectRoutedAddrs :: HasCallStack => RoutingPool -> AccessMode -> IO (V.Vector Text, Int)
 selectRoutedAddrs rp mode = withFrozenCallStack $ do
-  rt <- getOrRefreshTable rp
+  (rt, _) <- getOrRefreshTableWithSource rp
   let addrs = case mode of
         ReadAccess  -> readers rt
         WriteAccess -> writers rt
@@ -287,11 +272,24 @@ selectRoutedAddrs rp mode = withFrozenCallStack $ do
   pure (addrs, startIdx)
 
 
--- | Try an operation across candidate addresses in round-robin order, failing
--- over on 'isConnectionError'. When all addresses are unavailable, invalidates
--- the routing table and passes the final error to @onExhausted@. When a server
--- address or per-address pool has already been evicted by a newer routing
--- table refresh, invokes @onEvicted@ without invalidating the newer table.
+selectRoutedAddrsForBegin :: HasCallStack => RoutingPool -> AccessMode -> IO (V.Vector Text, Int)
+selectRoutedAddrsForBegin rp mode = withFrozenCallStack $ do
+  (rt, fromCache) <- getOrRefreshTableWithSource rp
+  let addrs = case mode of
+        ReadAccess  -> readers rt
+        WriteAccess -> writers rt
+  if V.null addrs
+    then do
+      invalidateRoutingTable rp
+      let err = RoutingTableError $ "No servers available for " <> T.pack (show mode)
+      if fromCache
+        then throwIO (PreBeginUnavailable (toException err))
+        else throwIO err
+    else do
+      startIdx <- nextStartIdx rp
+      pure (addrs, startIdx)
+
+
 tryRoundRobin
   :: RoutingPool
   -> V.Vector Text
@@ -324,10 +322,6 @@ tryRoundRobin rp addrs startIdx onExhausted onEvicted usePool = go 0
               | otherwise -> translateEvictedPool rp onEvicted e
 
 
--- | If a per-address 'BoltPool' was evicted mid-flight while this 'RoutingPool'
--- is still open, invoke @onEvicted@ with a 'RoutingTableError' instead of a
--- fatal 'InvalidState'. If the 'RoutingPool' itself has been destroyed,
--- propagate the non-transient @InvalidState Disconnected@.
 translateEvictedPool :: RoutingPool -> (SomeException -> IO a) -> SomeException -> IO a
 translateEvictedPool rp onEvicted e = case fromException e of
   Just (InvalidState Disconnected "BoltPool has been destroyed") -> do
@@ -337,8 +331,6 @@ translateEvictedPool rp onEvicted e = case fromException e of
 
 
 -- | Acquire a connection routed by access mode, run an action, then release.
--- On connection failure, tries the next address in round-robin order
--- until all addresses are exhausted.
 withRoutingConnection :: HasCallStack => RoutingPool -> AccessMode -> (Connection -> IO a) -> IO a
 withRoutingConnection rp mode action = do
   (addrs, startIdx) <- selectRoutedAddrs rp mode
@@ -347,21 +339,14 @@ withRoutingConnection rp mode action = do
 
 -- | Acquire a routed connection by access mode. Returns a
 -- 'CheckedOutConnection' that must be released by the caller.
--- Tries addresses in round-robin order, failing over on unavailable servers.
 acquireRoutingConnection :: HasCallStack => RoutingPool -> AccessMode -> IO CheckedOutConnection
 acquireRoutingConnection rp mode = do
   (addrs, startIdx) <- selectRoutedAddrs rp mode
   tryRoundRobin rp addrs startIdx throwIO throwIO acquireConnection
 
 
--- | Internal transaction-oriented routed checkout: acquires a connection and
--- executes a pre-action @BEGIN@ setup across cluster addresses in round-robin
--- order (retrying a stale idle connection once per address on 'isConnectionError').
--- If all addresses are unavailable before @BEGIN@ succeeds, invalidates the
--- routing table and throws 'PreBeginUnavailable' so outer transaction retry
--- loops can refresh routing and retry against a newly elected leader. Once
--- @BEGIN@ succeeds, @txBody@ runs under 'mask' (receiving @restore@) and is
--- never silently re-executed on transport errors or timeouts.
+-- | Internal transaction-oriented routed checkout with pre-@BEGIN@ round-robin
+-- failover.
 withRoutingConnectionBeginTx
   :: HasCallStack
   => RoutingPool
@@ -370,7 +355,7 @@ withRoutingConnectionBeginTx
   -> ((forall x. IO x -> IO x) -> Connection -> IO a)
   -> IO a
 withRoutingConnectionBeginTx rp mode beginAction txBody = do
-  (addrs, startIdx) <- selectRoutedAddrs rp mode
+  (addrs, startIdx) <- selectRoutedAddrsForBegin rp mode
   mask $ \restore -> do
     coc <- tryRoundRobin rp addrs startIdx (throwIO . PreBeginUnavailable) (throwIO . PreBeginUnavailable) (acquireOnPool True)
     let conn = cocConnection coc
@@ -379,6 +364,12 @@ withRoutingConnectionBeginTx rp mode beginAction txBody = do
     releaseConnection coc
     pure res
   where
+    isRoutingFailure :: SomeException -> Bool
+    isRoutingFailure e = case fromException @Error e of
+      Just (RoutingTableError _) -> True
+      Just err                   -> isRoutingError err
+      Nothing                    -> False
+
     acquireOnPool canRetryBegin pool = do
       coc <- acquireConnection pool
       beginRes <- P.trySync (beginAction (cocConnection coc))
@@ -389,6 +380,10 @@ withRoutingConnectionBeginTx rp mode beginAction txBody = do
           | canRetryBegin, isConnectionError e -> do
               releaseConnectionOnError coc
               acquireOnPool False pool
+          | isRoutingFailure e -> do
+              releaseConnection coc
+              invalidateRoutingTable rp
+              throwIO (PreBeginUnavailable e)
           | otherwise -> do
               if isConnectionError e
                 then releaseConnectionOnError coc
@@ -396,22 +391,80 @@ withRoutingConnectionBeginTx rp mode beginAction txBody = do
               throwIO e
 
 
+resolveRoutingDb :: HasCallStack => RoutingPool -> Maybe Text -> IO (Maybe Text)
+resolveRoutingDb rp mDb = withFrozenCallStack $ case (mDb, rpRoutingDb rp) of
+  (Nothing, rDb) -> pure rDb
+  (Just tDb, Just rDb)
+    | tDb == rDb -> pure (Just tDb)
+    | otherwise  -> throwIO $ WrongMessageFormat $
+        "TxConfig txDatabase (" <> tDb <> ") does not match RoutingPool routingDb (" <> rDb <> ")"
+  (Just tDb, Nothing) -> throwIO $ WrongMessageFormat $
+    "TxConfig txDatabase (" <> tDb <> ") does not match RoutingPool routingDb (Nothing / default database)"
+
+
+maybeInvalidateRoutingErr :: RoutingPool -> SomeException -> IO ()
+maybeInvalidateRoutingErr rp err = case fromException @Error err of
+  Just (RoutingTableError _)    -> void $ P.trySync (invalidateRoutingTable rp)
+  Just e | isRoutingError e     -> void $ P.trySync (invalidateRoutingTable rp)
+  _                             -> pure ()
+
+
 -- | Run a retrying transaction routed by access mode.
--- Re-acquires routing table and connection on each retry attempt, so that
--- routing errors (NotALeader, ForbiddenOnReadOnlyDatabase, DatabaseUnavailable)
--- invalidate the routing table and retry on the new leader.
--- Uses 'withRoutingConnectionBeginTx' so stale idle sockets and downed writers
--- recover before @BEGIN@ succeeds while post-@BEGIN@ timeouts never re-execute
--- an already-committed transaction.
 withRoutingTransaction :: HasCallStack => RoutingPool -> AccessMode -> (Connection -> IO a) -> IO a
-withRoutingTransaction rp mode action =
+withRoutingTransaction rp mode = withRoutingTxConfig rp defaultTxConfig { txMode = mode }
+
+
+-- | Run a retrying routed transaction with full 'TxConfig' options.
+-- When @txDatabase@ is 'Nothing', inherits @rpRoutingDb rp@; an explicit
+-- @Just db@ must match @rpRoutingDb rp@ or 'WrongMessageFormat' is thrown.
+withRoutingTxConfig :: HasCallStack => RoutingPool -> TxConfig -> (Connection -> IO a) -> IO a
+withRoutingTxConfig rp txCfg action = do
+  effectiveDb <- resolveRoutingDb rp (txDatabase txCfg)
+  let effectiveBegin = txConfigToBegin txCfg { txDatabase = effectiveDb }
   retryTxLoop (retryConfig (rpPoolConfig rp)) (Just (invalidateRoutingTable rp)) $
-    withRoutingConnectionBeginTx rp mode
-      (\conn -> P.beginTx conn $ Begin V.empty Nothing H.empty mode (rpRoutingDb rp) Nothing)
+    withRoutingConnectionBeginTx rp (txMode txCfg)
+      (\conn -> P.beginTx conn effectiveBegin)
       $ \restore conn -> do
           result <- restore (action conn) `onException` P.tryRollback conn
           _ <- P.commitTx conn `onException` P.tryRollback conn
           pure result
+
+
+-- | Run a single-attempt (non-retrying) explicit-decision routed transaction
+-- with full 'TxConfig' options.
+--
+-- Inherits or validates @txDatabase@ against 'rpRoutingDb', retries once after
+-- refreshing the routing table if all cached servers fail or a per-address pool
+-- is evicted before @BEGIN@ succeeds (never re-running the user callback),
+-- invalidates the cached routing table if a routing error occurs during
+-- execution or @COMMIT@, rolls back cleanly on exceptions or 'RollbackTx',
+-- propagates explicit server rejections ('ResponseErrorFailure') and pre-send
+-- 'InvalidState' errors as exceptions, and surfaces genuinely ambiguous
+-- wire\/timeout @COMMIT@ failures as 'TxCommitUnconfirmed' (marking the
+-- connection defunct).
+withRoutingTxOutcome
+  :: HasCallStack
+  => RoutingPool
+  -> TxConfig
+  -> (Connection -> IO (a, TxDecision))
+  -> IO (TxOutcome a)
+withRoutingTxOutcome rp txCfg action = do
+  effectiveDb <- resolveRoutingDb rp (txDatabase txCfg)
+  let effectiveBegin = txConfigToBegin txCfg { txDatabase = effectiveDb }
+      runOnce =
+        withRoutingConnectionBeginTx rp (txMode txCfg)
+          (\conn -> P.beginTx conn effectiveBegin)
+          (\restore conn -> do
+              bodyRes <- P.trySync (restore (action conn)) `onException` P.tryRollback conn
+              case bodyRes of
+                Left err -> do
+                  maybeInvalidateRoutingErr rp err
+                  P.tryRollback conn
+                  throwIO err
+                Right (val, decision) ->
+                  P.finishTxOutcome conn restore (maybeInvalidateRoutingErr rp) val decision)
+  runOnce `catch` \(PreBeginUnavailable _) ->
+    runOnce `catch` \(PreBeginUnavailable orig) -> throwIO orig
 
 
 -- | Check whether a cached routing table is still fresh using overflow-safe
@@ -432,23 +485,17 @@ computeExpiresAtNs now ttlSec =
        else fromInteger total
 
 
--- | Get the cached routing table, refreshing if expired.
-getOrRefreshTable :: RoutingPool -> IO RoutingTable
-getOrRefreshTable rp@RoutingPool{rpCacheState, rpRefreshBuf} = do
+getOrRefreshTableWithSource :: RoutingPool -> IO (RoutingTable, Bool)
+getOrRefreshTableWithSource rp@RoutingPool{rpCacheState, rpRefreshBuf} = do
   ensureNotClosed rp
   CacheState{csTable} <- readIORef rpCacheState
   now <- getMonotonicTimeNSec
   case csTable of
     Just CachedRoutingTable{cachedTable, expiresAtNs}
-      | isTableFresh now rpRefreshBuf expiresAtNs -> pure cachedTable
-    _ -> refreshRoutingTable rp
+      | isTableFresh now rpRefreshBuf expiresAtNs -> pure (cachedTable, True)
+    _ -> (, False) <$> refreshRoutingTable rp
 
 
--- | Refresh the routing table. Tries known router addresses (retained across
--- invalidations) first, then falls back to the seed address from the initial config.
--- If a concurrent invalidation bumps the cache epoch while a refresh is in flight,
--- retries with the updated epoch so the returned table is committed and
--- 'psActiveAddrs' is updated before callers acquire per-address pools.
 refreshRoutingTable :: RoutingPool -> IO RoutingTable
 refreshRoutingTable rp@RoutingPool{rpConfig, rpCacheState, rpRefreshLock} =
   withMVar rpRefreshLock $ \_ -> go (2 :: Int)
@@ -472,9 +519,6 @@ refreshRoutingTable rp@RoutingPool{rpConfig, rpCacheState, rpRefreshLock} =
                 "Routing table was continuously invalidated during refresh"
 
 
--- | Identify fatal non-connectivity router errors that should fail fast
--- instead of falling through to other routers or retrying as transient
--- 'RoutingTableError'.
 isFatalRouterError :: SomeException -> Bool
 isFatalRouterError e = case fromException e of
   Just AuthentificationFailed         -> True
@@ -483,12 +527,6 @@ isFatalRouterError e = case fromException e of
   _                                   -> False
 
 
--- | Try to refresh the routing table from a list of router addresses.
--- Tries each in order, falling through on connectivity\/transient failures.
--- Fails fast on fatal non-connectivity errors ('AuthentificationFailed',
--- 'UnsupportedServerVersion', and non-transient, non-routing @ROUTE@ server
--- failures). Returns the fetched table along with whether it was committed
--- (i.e. no concurrent invalidation bumped the cache epoch while in flight).
 tryRefreshFrom :: RoutingPool -> Word64 -> [Text] -> IO (RoutingTable, Bool)
 tryRefreshFrom _rp _startEpoch [] =
   throwIO $ RoutingTableError "Could not reach any router to refresh routing table"
@@ -506,11 +544,8 @@ tryRefreshFrom rp@RoutingPool{rpConfig, _rpPoolConfig, _rpRoutingDb, rpCacheStat
       let expiresAt  = computeExpiresAtNs now' (ttl rt)
           newRouters = V.toList (routers rt)
           activeSet  = HS.fromList (V.toList (routers rt) <> V.toList (readers rt) <> V.toList (writers rt))
-      writeIORef rpServerHintRef mHint
+      atomicWriteIORef rpServerHintRef mHint
       committed <- mask_ $ do
-        -- Additively admit new addresses into psActiveAddrs BEFORE publishing rt
-        -- to rpCacheState so lock-free readers never observe a newly added
-        -- server rejected by a stale psActiveAddrs.
         atomicModifyIORef' (rpPoolsRef rp) $ \case
           Nothing -> (Nothing, ())
           Just st@PoolsState{psActiveAddrs} ->
@@ -518,7 +553,7 @@ tryRefreshFrom rp@RoutingPool{rpConfig, _rpPoolConfig, _rpRoutingDb, rpCacheStat
         c <- atomicModifyIORef' rpCacheState $ \cur@CacheState{csEpoch, csKnownRouters} ->
           let mergedRouters = if null newRouters then csKnownRouters else newRouters
           in if csEpoch == startEpoch
-               then (CacheState csEpoch (Just CachedRoutingTable{cachedTable = rt, expiresAtNs = expiresAt}) mergedRouters, True)
+               then (CacheState csEpoch (Just CachedRoutingTable { cachedTable = rt, expiresAtNs = expiresAt }) mergedRouters, True)
                else (cur { csKnownRouters = mergedRouters }, False)
         when c $ evictStalePools rp rt
         pure c
@@ -530,9 +565,6 @@ tryRefreshFrom rp@RoutingPool{rpConfig, _rpPoolConfig, _rpRoutingDb, rpCacheStat
           "Could not reach any router to refresh routing table: " <> T.pack (show err)
 
 
--- | Atomically update the active-address set in 'rpPoolsRef' and evict\/destroy
--- per-address pools for servers no longer present in the committed
--- 'RoutingTable' (routers, readers, or writers).
 evictStalePools :: RoutingPool -> RoutingTable -> IO ()
 evictStalePools RoutingPool{rpPoolsRef} rt = mask_ $ do
   let activeSet = HS.fromList (V.toList (routers rt) <> V.toList (readers rt) <> V.toList (writers rt))
@@ -540,17 +572,12 @@ evictStalePools RoutingPool{rpPoolsRef} rt = mask_ $ do
   evicted <- atomicModifyIORef' rpPoolsRef $ \case
     Nothing -> (Nothing, [])
     Just PoolsState{psPools} ->
-      let keep  = H.intersection psPools activeMap
-          stale = H.elems (H.difference psPools activeMap)
-      in (Just PoolsState{psActiveAddrs = activeSet, psPools = keep}, stale)
+      let keep  = HM.intersection psPools activeMap
+          stale = HM.elems (HM.difference psPools activeMap)
+      in (Just PoolsState { psActiveAddrs = activeSet, psPools = keep }, stale)
   destroyPoolsAll evicted
 
 
--- | Get or create a pool for a given address.
--- Uses a single atomic @IORef (Maybe PoolsState)@ so concurrent
--- 'destroyRoutingPool', 'evictStalePools', or racing creators never leak or
--- re-insert an evicted 'BoltPool'. Skips the eager initial probe and applies
--- any server idle-timeout hint captured during routing table refresh.
 getOrCreatePool :: RoutingPool -> Text -> IO BoltPool
 getOrCreatePool RoutingPool{rpConfig, _rpPoolConfig, rpPoolsRef, rpServerHintRef} addr = do
   mState <- readIORef rpPoolsRef
@@ -559,7 +586,7 @@ getOrCreatePool RoutingPool{rpConfig, _rpPoolConfig, rpPoolsRef, rpServerHintRef
     Just PoolsState{psActiveAddrs, psPools}
       | not (HS.member addr psActiveAddrs) ->
           throwIO $ RoutingTableError $ "Server address no longer in active routing table: " <> addr
-      | Just pool <- H.lookup addr psPools -> pure pool
+      | Just pool <- HM.lookup addr psPools -> pure pool
       | otherwise -> mask $ \restore -> do
           let (h, p) = parseAddress addr
               cfg = setHostPort rpConfig h p
@@ -570,10 +597,10 @@ getOrCreatePool RoutingPool{rpConfig, _rpPoolConfig, rpPoolsRef, rpServerHintRef
             Just st@PoolsState{psActiveAddrs = curActive, psPools = ps}
               | not (HS.member addr curActive) ->
                   (Just st, PoolEvicted)
-              | Just existing <- H.lookup addr ps ->
+              | Just existing <- HM.lookup addr ps ->
                   (Just st, PoolExisting existing)
               | otherwise ->
-                  (Just st { psPools = H.insert addr newPool ps }, PoolInserted)
+                  (Just st { psPools = HM.insert addr newPool ps }, PoolInserted)
           case outcome of
             PoolClosed -> do
               destroyPool newPool
@@ -587,8 +614,8 @@ getOrCreatePool RoutingPool{rpConfig, _rpPoolConfig, rpPoolsRef, rpServerHintRef
             PoolInserted -> pure newPool
 
 
--- | Parse @"host:port"@ or @"[ipv6]:port"@ into @(host, port)@.
--- Falls back to default port 7687 when port is absent, non-numeric, or outside
+-- | Parse @\"host:port\"@ or @\"[ipv6]:port\"@ into @(host, port)@.
+-- Falls back to default port @7687@ when port is absent, non-numeric, or outside
 -- @[1..65535]@.
 parseAddress :: Text -> (Text, Word16)
 parseAddress addr
@@ -616,7 +643,7 @@ seedAddress ValidatedConfig{vcConfig = Config{host = h, port = p}} =
   let hPart
         | T.any (== ':') h && not ("[" `T.isPrefixOf` h) = "[" <> h <> "]"
         | otherwise = h
-  in hPart <> ":" <> T.pack (show p)
+  in hPart <> ":" <> showDecimal p
 
 
 setRouting :: ValidatedConfig -> Routing -> ValidatedConfig

@@ -8,15 +8,13 @@ module Database.Bolty.Notification
 
 import           Prelude
 
-import           Data.Int                      (Int64)
-import           Data.Kind                     (Type)
-import           Data.Maybe                    (fromMaybe)
-import qualified Data.HashMap.Lazy             as H
-import qualified Data.Text                     as T
-import qualified Data.Vector                   as V
-
-import           Data.PackStream.Ps            (Ps(..))
-import           Data.PackStream.Integer       (fromPSInteger)
+import qualified Data.HashMap.Strict as HM
+import           Data.Int            (Int64)
+import           Data.Kind           (Type)
+import           Data.Maybe          (fromMaybe)
+import           Data.PackStream.Ps  (Ps(..))
+import qualified Data.Text           as T
+import qualified Data.Vector         as V
 
 
 -- | A notification emitted by the server during query execution.
@@ -49,30 +47,29 @@ data Severity = SevWarning | SevInformation | SevUnknown !T.Text
 -- | Position in a Cypher query string.
 type Position :: Type
 data Position = Position
-  { offset :: !Int64
-  , line   :: !Int64
-  , col    :: !Int64
+  { offset :: {-# UNPACK #-} !Int64
+  , line   :: {-# UNPACK #-} !Int64
+  , col    :: {-# UNPACK #-} !Int64
   }
   deriving stock (Show, Eq)
 
 
--- | Parse the raw @notifications@ field from PULL SUCCESS metadata.
+-- | Parse the raw @notifications@ field from @PULL@ @SUCCESS@ metadata.
 -- Returns an empty vector if the field is 'Nothing' or not a list.
 parseNotifications :: Maybe Ps -> V.Vector Notification
-parseNotifications Nothing = V.empty
-parseNotifications (Just (PsList items)) = V.mapMaybe parseOne items
-parseNotifications (Just _) = V.empty
+parseNotifications Nothing                 = V.empty
+parseNotifications (Just (PsList items))   = V.mapMaybe parseOne items
+parseNotifications (Just _)                = V.empty
 
 
--- | Parse a single notification dictionary.
 parseOne :: Ps -> Maybe Notification
 parseOne (PsDictionary m) = do
   code <- lookupText "code" m
   title <- lookupText "title" m
   desc <- lookupText "description" m
-  let severity = parseSeverity $ H.lookup "severity" m
-  let category = fromMaybe "" (lookupText "category" m)
-  let position = parsePosition $ H.lookup "position" m
+  let severity = parseSeverity $ HM.lookup "severity" m
+      category = fromMaybe "" (lookupText "category" m)
+      position = parsePosition $ HM.lookup "position" m
   Just Notification
     { nCode        = code
     , nTitle       = title
@@ -84,8 +81,8 @@ parseOne (PsDictionary m) = do
 parseOne _ = Nothing
 
 
-lookupText :: T.Text -> H.HashMap T.Text Ps -> Maybe T.Text
-lookupText key m = case H.lookup key m of
+lookupText :: T.Text -> HM.HashMap T.Text Ps -> Maybe T.Text
+lookupText key m = case HM.lookup key m of
   Just (PsString t) -> Just t
   _                 -> Nothing
 
@@ -99,14 +96,14 @@ parseSeverity _                               = SevUnknown ""
 
 parsePosition :: Maybe Ps -> Maybe Position
 parsePosition (Just (PsDictionary m)) = do
-  off  <- lookupInt64 "offset" m
-  ln   <- lookupInt64 "line" m
-  c    <- lookupInt64 "column" m
-  Just Position{offset = off, line = ln, col = c}
+  off <- lookupInt64 "offset" m
+  ln  <- lookupInt64 "line" m
+  c   <- lookupInt64 "column" m
+  Just Position { offset = off, line = ln, col = c }
 parsePosition _ = Nothing
 
 
-lookupInt64 :: T.Text -> H.HashMap T.Text Ps -> Maybe Int64
-lookupInt64 key m = case H.lookup key m of
-  Just (PsInteger n) -> fromPSInteger n
+lookupInt64 :: T.Text -> HM.HashMap T.Text Ps -> Maybe Int64
+lookupInt64 key m = case HM.lookup key m of
+  Just (PsInteger n) -> Just n
   _                  -> Nothing

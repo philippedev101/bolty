@@ -1,46 +1,36 @@
--- | Multi-pass decoding of denormalized query results.
+-- | Multi-pass decoding of query results.
 --
--- When a Cypher query uses @OPTIONAL MATCH@, the result set is denormalized:
--- parent fields are repeated for each matched child row. 'ResultSet' bundles
--- field names with records so you can decode the same rows with different
--- decoders in multiple passes.
+-- 'ResultSet' bundles column header names with raw records so you can decode
+-- the same rows with multiple 'RowDecoder's (or inspect malformed rows via
+-- 'decodeResultSetEither') without re-running the query.
 --
--- __Preferred alternative:__ Use Cypher @COLLECT()@ or pattern comprehensions
--- to aggregate children server-side, avoiding denormalization entirely:
+-- For parent-child graphs, prefer Cypher @COLLECT()@ or pattern comprehensions
+-- to aggregate children server-side:
 --
 -- @
 -- MATCH (p:Parent)
 -- OPTIONAL MATCH (p)-[:HAS]->(c:Child)
 -- RETURN p, COLLECT(c) AS children
 -- @
---
--- When that isn't practical (e.g. multiple independent optional paths),
--- use 'groupByField' as an escape hatch:
---
--- @
--- rs \<- runBolt conn $ queryResult \"MATCH (p:Parent) OPTIONAL MATCH (p)-[:HAS]-\>(c:Child) RETURN p.id AS pid, c\" mempty
--- groups \<- either throwIO pure $ groupByField (field \"pid\" (nullable int64)) rs
--- -- groups :: Vector (Int64, ResultSet)
--- -- Each sub-ResultSet contains the rows for that parent.
--- @
 module Database.Bolty.ResultSet
   ( ResultSet(..)
   , decodeResultSet
+  , decodeResultSetEither
   , decodeHead
-  , groupByField
+  , decodeHeadMaybe
   ) where
 
-import           Data.Kind   (Type)
-import qualified Data.Text   as T
-import qualified Data.Vector as V
+import           Data.Kind             (Type)
+import qualified Data.Text             as T
+import qualified Data.Vector           as V
 
-import           Database.Bolty.Decode           (DecodeError(..), RowDecoder, decodeRow, decodeRows)
-import           Database.Bolty.Record           (Record)
+import           Database.Bolty.Decode (DecodeError(..), RowDecoder(..), decodeRows,
+                                        decodeRowsEither)
+import           Database.Bolty.Record (Record)
 
 
 -- | A query result: field (column) names paired with the result records.
--- Supports multi-pass decoding - decode the same rows with different
--- 'RowDecoder's without re-running the query.
+-- Supports multi-pass decoding without re-running the query.
 type ResultSet :: Type
 data ResultSet = ResultSet
   { fields  :: !(V.Vector T.Text)
@@ -48,48 +38,41 @@ data ResultSet = ResultSet
   } deriving stock (Show, Eq)
 
 
--- | Decode every record in a 'ResultSet' using a 'RowDecoder'.
--- Fails on the first 'DecodeError'.
+-- | Decode every record in a 'ResultSet' using a pre-compiled 'RowDecoder'.
+-- Validates column names even when 'records' is empty, and stops on the first
+-- 'DecodeError'.
 decodeResultSet :: RowDecoder a -> ResultSet -> Either DecodeError (V.Vector a)
 decodeResultSet decoder (ResultSet fs rs) = decodeRows decoder fs rs
 
 
--- | Decode the first record of a 'ResultSet', or fail with 'EmptyResultSet'.
-decodeHead :: RowDecoder a -> ResultSet -> Either DecodeError a
-decodeHead decoder (ResultSet fs rs) = case V.uncons rs of
-  Nothing       -> Left EmptyResultSet
-  Just (rec, _) -> decodeRow decoder fs rec
-
-
--- | Group consecutive records by a decoded key field.
---
--- Records whose key decodes to 'Nothing' (e.g. NULL from an @OPTIONAL MATCH@
--- with no match) are skipped. Grouping is consecutive, not global: if the same
--- key appears in non-adjacent runs, they become separate groups.
---
--- Each sub-'ResultSet' shares the parent's field names.
---
--- __Prefer Cypher @COLLECT()@__ when possible - this function is an escape
--- hatch for queries where server-side aggregation is impractical.
-groupByField
-  :: Eq k
-  => RowDecoder (Maybe k)
+-- | Decode every record in a 'ResultSet', keeping per-row failures paired with
+-- their raw 'Record' so callers can inspect or skip malformed rows.
+-- Schema-level column mismatches are returned in the outer @Left@.
+decodeResultSetEither
+  :: RowDecoder a
   -> ResultSet
-  -> Either DecodeError (V.Vector (k, ResultSet))
-groupByField keyDecoder (ResultSet fs rs) =
-    buildGroups =<< V.foldM' accumulate [] rs
-  where
-    accumulate acc rec = do
-      mk <- decodeRow keyDecoder fs rec
-      pure $ case mk of
-        Nothing -> acc  -- skip NULL keys
-        Just k  -> case acc of
-          (curK, curRecs) : rest
-            | curK == k -> (curK, rec : curRecs) : rest
-          _             -> (k, [rec]) : acc
+  -> Either DecodeError (V.Vector (Either (Record, DecodeError) a))
+decodeResultSetEither decoder (ResultSet fs rs) = decodeRowsEither decoder fs rs
 
-    buildGroups groups =
-      Right $ V.fromList
-        [ (k, ResultSet fs (V.fromList (reverse recs)))
-        | (k, recs) <- reverse groups
-        ]
+
+-- | Decode the first record of a 'ResultSet'. Validates column names first,
+-- returning @Left ('MissingField' ...)@ on schema mismatch or
+-- @Left 'EmptyResultSet'@ when the column headers match but zero rows were
+-- returned.
+decodeHead :: RowDecoder a -> ResultSet -> Either DecodeError a
+decodeHead decoder (ResultSet fs rs) = do
+  run <- compileRowDecoder decoder fs
+  case V.uncons rs of
+    Nothing       -> Left EmptyResultSet
+    Just (rec, _) -> run rec
+
+
+-- | Decode the first record of a 'ResultSet' if present. Validates column
+-- names first, returning @Left ('MissingField' ...)@ on schema mismatch or
+-- @Right Nothing@ when the column headers match and zero rows were returned.
+decodeHeadMaybe :: RowDecoder a -> ResultSet -> Either DecodeError (Maybe a)
+decodeHeadMaybe decoder (ResultSet fs rs) = do
+  run <- compileRowDecoder decoder fs
+  case V.uncons rs of
+    Nothing       -> Right Nothing
+    Just (rec, _) -> Just <$> run rec

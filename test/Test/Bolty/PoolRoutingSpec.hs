@@ -4,28 +4,25 @@ module Test.Bolty.PoolRoutingSpec
 
 import           Test.Sandwich
 
-import           Control.Exception                 (AsyncException(..), IOException, SomeException,
-                                                    fromException, throwIO, toException, try)
-import           Control.Monad.IO.Class            (liftIO)
-import           Data.Default                      (def)
-import qualified Data.HashMap.Lazy                 as H
-import           Data.Int                          (Int64)
-import           Data.IORef                        (modifyIORef, newIORef, readIORef, writeIORef)
-import qualified Data.Text                         as T
-import qualified Data.Vector                       as V
-import qualified Validation                        as Val
+import           Control.Exception       (AsyncException(..), IOException, SomeException,
+                                          fromException, throwIO, toException, try)
+import           Control.Monad.IO.Class  (liftIO)
+import           Data.Default            (def)
+import qualified Data.HashMap.Strict     as HM
+import           Data.IORef              (modifyIORef, newIORef, readIORef, writeIORef)
+import           Data.PackStream         (PackStreamError(UnexpectedEOF), Ps(..))
+import qualified Data.Text               as T
+import qualified Data.Vector             as V
+import qualified Validation              as Val
 
-import           Data.PackStream.Integer           (toPSInteger)
-import           Data.PackStream.Ps                (Ps(..))
-import           Database.Bolty hiding             (Error)
-import           Database.Bolty.Connection.Type    (Error(..))
-import           Database.Bolty.Message.Response   (RoutingTable(..), parseRoutingTable)
-import           Database.Bolty.Pool               (catchConnectFailure, clampInitialDelay,
-                                                    computeMaxLifetimeNs, firePoolEventTo,
-                                                    isConnectionError, nextRetryDelay)
-import           Database.Bolty.Routing            (computeExpiresAtNs, isTableFresh, parseAddress,
-                                                    seedAddress)
-import           Database.Bolty.Session            (getBookmarks, newBookmarkManager, updateBookmark)
+import           Database.Bolty
+import           Database.Bolty.Internal (PreBeginUnavailable(..), parseRoutingTable)
+import           Database.Bolty.Pool     (catchConnectFailure, clampInitialDelay,
+                                          computeMaxLifetimeNs, firePoolEventTo, isConnectionError,
+                                          nextRetryDelay)
+import           Database.Bolty.Routing  (computeExpiresAtNs, isTableFresh, parseAddress,
+                                          seedAddress)
+import           Database.Bolty.Session  (getBookmarks, newBookmarkManager, updateBookmark)
 
 
 poolRoutingSpec :: TopSpec
@@ -89,17 +86,15 @@ poolConfigAndEventsTests = describe "Pool config, lifetime math & event wrappers
     ref <- newIORef (Nothing :: Maybe String)
     let logger (PoolConnectFailed e) = writeIORef ref (Just (show e))
         logger _                     = pure ()
-    -- Success path with Just logger must NOT fire callback
     v2 <- catchConnectFailure (pure (100 :: Int)) (Just logger)
     v2 `shouldBe` 100
     readIORef ref >>= (`shouldBe` Nothing)
     r1 <- try @SomeException $ catchConnectFailure (throwIO (userError "tcp refused") :: IO Int) (Just logger)
     case r1 of
-      Left e -> show e `shouldBe` "user error (tcp refused)"
+      Left e  -> show e `shouldBe` "user error (tcp refused)"
       Right _ -> expectationFailure "Expected rethrow"
     readIORef ref >>= (`shouldBe` Just "user error (tcp refused)")
 
-    -- Async exception from action must not fire logger
     writeIORef ref Nothing
     r2 <- try @SomeException $ catchConnectFailure (throwIO UserInterrupt :: IO Int) (Just logger)
     case r2 of
@@ -107,11 +102,10 @@ poolConfigAndEventsTests = describe "Pool config, lifetime math & event wrappers
       other -> expectationFailure $ "Expected UserInterrupt, got: " <> show other
     readIORef ref >>= (`shouldBe` Nothing)
 
-    -- Sync exception inside logger must not mask original exception; async inside logger propagates
     r3 <- try @SomeException $
       catchConnectFailure (throwIO (userError "orig") :: IO Int) (Just (\_ -> throwIO (userError "cb")))
     case r3 of
-      Left e -> show e `shouldBe` "user error (orig)"
+      Left e  -> show e `shouldBe` "user error (orig)"
       Right _ -> expectationFailure "Expected original error"
     r4 <- try @SomeException $
       catchConnectFailure (throwIO (userError "orig") :: IO Int) (Just (\_ -> throwIO UserInterrupt))
@@ -136,7 +130,7 @@ retryAndErrorTests = describe "Retry logic, backoff clamping & error classificat
     nextRetryDelay (maxBound :: Int) ((maxBound :: Int) `div` 2) `shouldBe` ((maxBound :: Int) - 1)
     nextRetryDelay (maxBound :: Int) ((maxBound :: Int) `div` 2 + 1) `shouldBe` (maxBound :: Int)
 
-  it "isTransient, isRoutingError, and isConnectionError classify Bolt errors accurately" $ do
+  it "isTransient, isRoutingError, isConnectionError, and isRetryableException classify Bolt errors accurately" $ do
     isTransient (ResponseErrorFailure "Neo.TransientError.Transaction.DeadlockDetected" "deadlock") `shouldBe` True
     isTransient (ResponseErrorFailure "Neo.TransientError.General.DatabaseUnavailable" "stopped")   `shouldBe` True
     isTransient (ResponseErrorFailure "Neo.TransientError.Transaction.Terminated" "killed")         `shouldBe` False
@@ -158,24 +152,39 @@ retryAndErrorTests = describe "Retry logic, backoff clamping & error classificat
     isConnectionError (toException ThreadKilled)                                          `shouldBe` False
     isConnectionError (toException AuthentificationFailed)                                `shouldBe` False
     isConnectionError (toException ResetFailed)                                           `shouldBe` False
-    isConnectionError (toException (CannotReadResponse "bad data"))                       `shouldBe` False
+    isConnectionError (toException (CannotReadResponse UnexpectedEOF))                    `shouldBe` False
     isConnectionError (toException ResponseErrorRecords)                                  `shouldBe` False
+
+    -- Unified isRetryableException
+    isRetryableException (toException (userError "ECONNREFUSED" :: IOException))                       `shouldBe` True
+    isRetryableException (toException (TimeOut "connecting"))                                          `shouldBe` True
+    isRetryableException (toException ResetFailed)                                                     `shouldBe` True
+    isRetryableException (toException (RoutingTableError "stale"))                                     `shouldBe` True
+    isRetryableException (toException (ResponseErrorFailure "Neo.TransientError.Transaction.DeadlockDetected" "dl")) `shouldBe` True
+    isRetryableException (toException (ResponseErrorFailure "Neo.ClientError.Cluster.NotALeader" "ro")) `shouldBe` True
+    isRetryableException (toException (PreBeginUnavailable (toException (userError "eof" :: IOException)))) `shouldBe` True
+    isRetryableException (toException ThreadKilled)                                                    `shouldBe` False
+    isRetryableException (toException UserInterrupt)                                                   `shouldBe` False
+    isRetryableException (toException AuthentificationFailed)                                          `shouldBe` False
+    isRetryableException (toException (ResponseErrorFailure "Neo.ClientError.Statement.SyntaxError" "bad")) `shouldBe` False
+    isRetryableException (toException (ResponseErrorFailure "Neo.TransientError.Transaction.Terminated" "killed")) `shouldBe` False
+    isRetryableException (toException (ResponseErrorFailure "Neo.TransientError.Transaction.LockClientStopped" "t")) `shouldBe` False
 
 
 routingPureTests :: TopSpec
 routingPureTests = describe "Routing table parsing, parseAddress & seedAddress" $ do
   it "parseRoutingTable parses multi-role tables and rejects missing rt/servers" $ do
-    let meta = H.singleton "rt" $ PsDictionary $ H.fromList
-          [ ("ttl", PsInteger (toPSInteger (300 :: Int64)))
+    let meta = HM.singleton "rt" $ PsDictionary $ HM.fromList
+          [ ("ttl", PsInteger 300)
           , ("db", PsString "neo4j")
           , ("servers", PsList $ V.fromList
-              [ PsDictionary $ H.fromList
+              [ PsDictionary $ HM.fromList
                   [ ("role", PsString "ROUTE")
                   , ("addresses", PsList $ V.fromList [PsString "r1:7687", PsString "r2:7687"])
                   ]
-              , PsDictionary $ H.fromList
+              , PsDictionary $ HM.fromList
                   [ ("role", PsString "READ"), ("addresses", PsList $ V.singleton (PsString "rd1:7687")) ]
-              , PsDictionary $ H.fromList
+              , PsDictionary $ HM.fromList
                   [ ("role", PsString "WRITE"), ("addresses", PsList $ V.singleton (PsString "wr1:7687")) ]
               ])
           ]
@@ -188,10 +197,10 @@ routingPureTests = describe "Routing table parsing, parseAddress & seedAddress" 
         writers `shouldBe` V.singleton "wr1:7687"
       Left e -> expectationFailure (T.unpack e)
 
-    case parseRoutingTable (H.singleton "other" (PsString "v")) of
+    case parseRoutingTable (HM.singleton "other" (PsString "v")) of
       Left _  -> pure ()
       Right _ -> expectationFailure "expected failure for missing rt"
-    case parseRoutingTable (H.singleton "rt" (PsDictionary (H.singleton "ttl" (PsInteger 300)))) of
+    case parseRoutingTable (HM.singleton "rt" (PsDictionary (HM.singleton "ttl" (PsInteger 300)))) of
       Left _  -> pure ()
       Right _ -> expectationFailure "expected failure for missing servers"
 

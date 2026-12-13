@@ -7,6 +7,7 @@ module Database.Bolty.Connection
   , queryPWithFieldsIO
   , queryPMetaIO
   , requestRunStreamWithModeIO
+  , requestRunStreamWithModeDbIO
   , requestPullBatchIO
   , requestDiscardIO
   , fireStreamLogger
@@ -14,35 +15,36 @@ module Database.Bolty.Connection
   , fireErrorLogger
   , fireErrorLoggerTo
   , withTxMode
+  , withTxConfig
+  , withTxOutcome
   ) where
 
 import           Prelude
 
-import           Control.Exception                (SomeException, bracket_, mask, onException, throwIO)
-import           Control.Monad                    (unless, when)
-import           Data.Foldable                    (forM_)
-import qualified Data.HashMap.Lazy                as H
-import           Data.Int                         (Int64)
-import           Data.IORef                       (IORef, newIORef, readIORef, writeIORef)
-import           Data.Kind                        (Type)
-import           Data.PackStream.Ps               (Ps, fromPs)
-import           Data.PackStream.Result           (Result(..))
-import           Data.Text                        (Text)
-import qualified Data.Text                        as T
-import qualified Data.Vector                      as V
-import qualified Data.Vector.Mutable              as MV
-import           Data.Word                        (Word64)
-import           Debug.Trace                      (traceEventIO)
-import           GHC.Clock                        (getMonotonicTimeNSec)
-import           GHC.Stack                        (HasCallStack)
+import           Control.Exception              (SomeException, bracket_, mask, onException,
+                                                 throwIO)
+import           Control.Monad                  (unless, void, when)
+import           Data.Foldable                  (forM_)
+import qualified Data.HashMap.Strict            as HM
+import           Data.Int                       (Int64)
+import           Data.IORef                     (IORef, newIORef, readIORef, writeIORef)
+import           Data.Kind                      (Type)
+import           Data.PackStream.Ps             (Ps, fromPs)
+import           Data.Text                      (Text)
+import qualified Data.Text                      as T
+import qualified Data.Vector                    as V
+import qualified Data.Vector.Mutable            as MV
+import           Data.Word                      (Word64)
+import           Debug.Trace                    (traceEventIO)
+import           GHC.Clock                      (getMonotonicTimeNSec)
+import           GHC.Stack                      (HasCallStack)
 
-import           Database.Bolty.AccessMode        (AccessMode(..))
-import qualified Database.Bolty.Connection.Pipe   as P
-import           Database.Bolty.Connection.Pipe   (fireErrorLoggerTo, withErrorLogger)
+import           Database.Bolty.AccessMode      (AccessMode(..))
+import qualified Database.Bolty.Connection.Pipe as P
+import           Database.Bolty.Connection.Pipe (fireErrorLoggerTo, withErrorLogger)
 import           Database.Bolty.Connection.Type
 import           Database.Bolty.Logging
-import           Database.Bolty.Message.Request
-import           Database.Bolty.Message.Response
+import           Database.Bolty.Internal.Wire
 import           Database.Bolty.Record
 
 
@@ -53,47 +55,62 @@ import           Database.Bolty.Record
 type GrowVec :: Type -> Type
 type role GrowVec representational
 data GrowVec a = GrowVec
-  { gvBuf :: !(IORef (MV.IOVector a))
+  { gvBuf :: !(IORef (Maybe (MV.IOVector a)))
   , gvLen :: !(IORef Int)
   }
 
 newGrowVec :: IO (GrowVec a)
-newGrowVec = do
-  buf <- MV.new 64
-  GrowVec <$> newIORef buf <*> newIORef 0
+newGrowVec = GrowVec <$> newIORef Nothing <*> newIORef 0
 
 pushGrowVec :: GrowVec a -> a -> IO ()
 pushGrowVec GrowVec{gvBuf, gvLen} x = do
   i <- readIORef gvLen
-  buf <- readIORef gvBuf
-  buf' <- if i >= MV.length buf
-          then MV.unsafeGrow buf (MV.length buf)
-          else pure buf
+  mBuf <- readIORef gvBuf
+  buf' <- case mBuf of
+    Nothing -> do
+      b <- MV.new 16
+      writeIORef gvBuf (Just b)
+      pure b
+    Just buf
+      | i >= MV.length buf -> do
+          b <- MV.unsafeGrow buf (MV.length buf)
+          writeIORef gvBuf (Just b)
+          pure b
+      | otherwise -> pure buf
   MV.write buf' i x
-  writeIORef gvBuf buf'
   writeIORef gvLen (i + 1)
 
 freezeGrowVec :: GrowVec a -> IO (V.Vector a)
 freezeGrowVec GrowVec{gvBuf, gvLen} = do
   n <- readIORef gvLen
-  buf <- readIORef gvBuf
-  V.unsafeFreeze (MV.take n buf)
+  if n == 0
+    then pure V.empty
+    else do
+      mBuf <- readIORef gvBuf
+      case mBuf of
+        Nothing  -> pure V.empty
+        Just buf ->
+          let cap   = MV.length buf
+              slice = MV.take n buf
+          in if cap - n > max 32 (cap `div` 4)
+               then V.freeze slice
+               else V.unsafeFreeze slice
 
 
 -- | Run a query, return only records.
 queryIO :: HasCallStack => Connection -> Text -> IO (V.Vector Record)
-queryIO conn cypher = records <$> queryPIO' conn cypher H.empty
+queryIO conn cypher = records <$> queryPIO' conn cypher HM.empty
 
 -- | Run a parameterized query, return only records.
-queryPIO :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO (V.Vector Record)
+queryPIO :: HasCallStack => Connection -> Text -> HM.HashMap Text Ps -> IO (V.Vector Record)
 queryPIO conn cypher params = records <$> queryPIO' conn cypher params
 
 -- | Run a query, return full response.
 queryIO' :: HasCallStack => Connection -> Text -> IO SuccessPull
-queryIO' conn cypher = queryPIO' conn cypher H.empty
+queryIO' conn cypher = queryPIO' conn cypher HM.empty
 
 -- | Run a parameterized query, return full response.
-queryPIO' :: HasCallStack => Connection -> Text -> H.HashMap Text Ps -> IO SuccessPull
+queryPIO' :: HasCallStack => Connection -> Text -> HM.HashMap Text Ps -> IO SuccessPull
 queryPIO' conn cypher params = do
   (runResp, pullResp, clientNs) <- timedQuery conn cypher params
   fireLogger conn cypher params runResp pullResp clientNs
@@ -101,25 +118,29 @@ queryPIO' conn cypher params = do
   pure pullResp
 
 
--- | Send RUN for a streaming query with an explicit 'AccessMode' (used for
+-- | Send @RUN@ for a streaming query with an explicit 'AccessMode' (used for
 -- auto-commit queries; inside an explicit transaction, the transaction's own
 -- @BEGIN@ mode applies).
---
--- Inside an explicit transaction (@TXready@) the connection stays in @TXready@
--- once RUN completes because the wire is idle and Bolt 4+ allows interleaving
--- statements via @qid@. For auto-commit queries (@Ready@), the connection
--- transitions to @Streaming@. Returns @(runResponse, isExplicitTransaction)@.
 requestRunStreamWithModeIO
   :: HasCallStack
-  => Connection -> AccessMode -> Text -> H.HashMap Text Ps -> IO (SuccessRun, Bool)
-requestRunStreamWithModeIO conn accessMode cypher params =
+  => Connection -> AccessMode -> Text -> HM.HashMap Text Ps -> IO (SuccessRun, Bool)
+requestRunStreamWithModeIO conn accessMode =
+  requestRunStreamWithModeDbIO conn accessMode Nothing
+
+-- | Send @RUN@ for a streaming query with an explicit 'AccessMode' and
+-- optional target database (used for auto-commit queries; inside an explicit
+-- transaction, the transaction's own @BEGIN@ mode and database apply).
+requestRunStreamWithModeDbIO
+  :: HasCallStack
+  => Connection -> AccessMode -> Maybe Text -> Text -> HM.HashMap Text Ps -> IO (SuccessRun, Bool)
+requestRunStreamWithModeDbIO conn accessMode mDb cypher params =
   mask $ \restore -> do
     st <- P.getState conn
     P.requireStateIO conn [Ready, TXready] "RUN"
     let isExplicit = st == TXready
         request = if isExplicit
           then RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
-          else RRunAutoCommitTransaction $ mkRunAutoCommitWithMode accessMode cypher params
+          else RRunAutoCommitTransaction $ mkRunAutoCommitWithModeDb accessMode mDb cypher params
     response <- restore (P.sendRequestIO conn.rawConnection conn.timeout_milliseconds request
                          >> P.receiveResponseIO conn.rawConnection conn.timeout_milliseconds)
                   `onException` P.setState conn Defunct
@@ -138,20 +159,9 @@ requestRunStreamWithModeIO conn accessMode cypher params =
         P.setState conn Defunct
         throwIO ResponseErrorRecords
 
+
 -- | Pull a single batch of up to @batchSize@ records for an open stream cursor.
 -- @batchSize@ must be @> 0@ or @-1@ (pull all remaining records).
---
--- Once the batch's terminating @SUCCESS@ arrives, all wire frames for this
--- @PULL@ are drained:
---
--- * Inside an explicit transaction (@isExplicit = True@), the connection
---   returns to @TXready@ even when @has_more = true@, allowing interleaved
---   secondary queries on the same connection via Bolt 4+ @qid@.
--- * For auto-commit queries (@isExplicit = False@), the connection stays in
---   @Streaming@ while @has_more = true@ and transitions to @Ready@ on the
---   final batch.
---
--- Returns @(records, hasMore, finalMeta)@.
 requestPullBatchIO
   :: HasCallStack
   => Connection
@@ -190,10 +200,8 @@ requestPullBatchIO conn batchSize mQid isExplicit = do
             handleFailedOrIgnored restore conn isExplicit (ResponseErrorFailure code message)
     firstFetch >>= go
 
+
 -- | Discard all remaining records for an open stream cursor via Bolt @DISCARD@.
--- Requires a clean wire boundary: @TXready@ for explicit transactions or
--- @Streaming@ for auto-commit queries. Returns the final 'QueryMeta' and leaves
--- the connection in @Ready@ (auto-commit) or @TXready@ (explicit transaction).
 requestDiscardIO :: HasCallStack => Connection -> Maybe Int64 -> Bool -> IO QueryMeta
 requestDiscardIO conn mQid isExplicit =
   mask $ \restore -> do
@@ -221,8 +229,9 @@ requestDiscardIO conn mQid isExplicit =
               throwIO ResponseErrorRecords
     go
 
+
 -- | Run a parameterized query, returning column names alongside records.
-queryPWithFieldsIO :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record)
+queryPWithFieldsIO :: HasCallStack => Connection -> T.Text -> HM.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record)
 queryPWithFieldsIO conn cypher params = do
   (runResp, pullResp, clientNs) <- timedQuery conn cypher params
   fireLogger conn cypher params runResp pullResp clientNs
@@ -230,7 +239,7 @@ queryPWithFieldsIO conn cypher params = do
   pure (successFields runResp, records pullResp)
 
 -- | Run a parameterized query, returning field names, records, and metadata.
-queryPMetaIO :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record, QueryMeta)
+queryPMetaIO :: HasCallStack => Connection -> T.Text -> HM.HashMap T.Text Ps -> IO (V.Vector T.Text, V.Vector Record, QueryMeta)
 queryPMetaIO conn cypher params = do
   (runResp, pullResp, clientNs) <- timedQuery conn cypher params
   fireLogger conn cypher params runResp pullResp clientNs
@@ -242,11 +251,9 @@ queryPMetaIO conn cypher params = do
 -- Internal: pipelined RUN + PULL, timing & logging
 -- ---------------------------------------------------------------------------
 
-hasMoreMeta :: H.HashMap T.Text Ps -> Bool
-hasMoreMeta meta = case H.lookup "has_more" meta of
-  Just hm -> case fromPs hm of
-    Success True -> True
-    _            -> False
+hasMoreMeta :: HM.HashMap T.Text Ps -> Bool
+hasMoreMeta meta = case HM.lookup "has_more" meta of
+  Just hm -> fromPs hm == Right True
   Nothing -> False
 
 handleFailedOrIgnored
@@ -257,14 +264,9 @@ handleFailedOrIgnored
   -> IO a
 handleFailedOrIgnored restore conn isExplicit err = do
   P.setState conn Failed
-  -- Auto-commit queries recover to Ready immediately; explicit transactions
-  -- stay in Failed so subsequent queries cannot silently auto-commit.
   unless isExplicit $ restore (P.safeReset conn)
   throwIO err
 
--- | Drain the pipelined @PULL@ response (@RIgnored@) after @RUN@ failed or was
--- ignored. Marks 'Defunct' if the server responds with anything other than
--- @RIgnored@ or if draining fails.
 drainPipelinedPull :: (forall x. IO x -> IO x) -> Connection -> Bool -> IO ()
 drainPipelinedPull restore conn isExplicit = do
   P.setState conn Failed
@@ -301,10 +303,8 @@ parseRunResponse restore conn isExplicit runResponse = case runResponse of
     P.setState conn Defunct
     throwIO ResponseErrorRecords
 
--- | Run a query with monotonic clock timing, returning the responses and elapsed nanoseconds.
--- Uses Bolt pipelining: sends RUN + PULL before reading either response,
--- saving one network round-trip compared to the sequential approach.
-timedQuery :: HasCallStack => Connection -> T.Text -> H.HashMap T.Text Ps -> IO (SuccessRun, SuccessPull, Word64)
+-- | Run a query with monotonic clock timing, using Bolt pipelining (@RUN@ + @PULL@).
+timedQuery :: HasCallStack => Connection -> T.Text -> HM.HashMap T.Text Ps -> IO (SuccessRun, SuccessPull, Word64)
 timedQuery conn cypher params = do
   t0 <- getMonotonicTimeNSec
   let runWire = do
@@ -320,8 +320,7 @@ timedQuery conn cypher params = do
                   else RRunAutoCommitTransaction $ mkRunAutoCommit cypher params
                 pull = Pull { n = conn.fetchSize, qid = Nothing }
             runResponse <- restore
-              ( P.sendRequestIO conn.rawConnection conn.timeout_milliseconds runRequest
-                >> P.sendRequestIO conn.rawConnection conn.timeout_milliseconds (RPull pull)
+              ( P.sendRequestsIO conn.rawConnection conn.timeout_milliseconds [runRequest, RPull pull]
                 >> P.receiveResponseIO conn.rawConnection conn.timeout_milliseconds
               ) `onException` P.setState conn Defunct
             runResp <- parseRunResponse restore conn isExplicit runResponse
@@ -340,7 +339,6 @@ timedQuery conn cypher params = do
           fireErrorLogger conn cypher params err (t1 - t0)
           throwIO err
 
--- | Pull all records from an in-progress pipelined query while masked.
 pullRecordsMasked
   :: HasCallStack
   => (forall x. IO x -> IO x)
@@ -378,7 +376,7 @@ pullRecordsMasked restore conn isExplicit mQid gv =
 emitQueryLog
   :: Connection
   -> T.Text
-  -> H.HashMap T.Text Ps
+  -> HM.HashMap T.Text Ps
   -> SuccessRun
   -> Int
   -> QueryMeta
@@ -386,7 +384,7 @@ emitQueryLog
   -> IO ()
 emitQueryLog Connection{queryLogger} cypher params runResp rowCount infos clientNs =
   forM_ queryLogger $ \logger ->
-    logger QueryLog
+    void $ P.trySync $ logger QueryLog
       { qlCypher      = cypher
       , qlParameters  = params
       , qlRowCount    = rowCount
@@ -395,21 +393,20 @@ emitQueryLog Connection{queryLogger} cypher params runResp rowCount infos client
       , qlClientTime  = fromIntegral clientNs / 1_000_000
       } infos
 
--- | Fire the query logger callback if configured.
-fireLogger :: Connection -> T.Text -> H.HashMap T.Text Ps -> SuccessRun -> SuccessPull -> Word64 -> IO ()
+fireLogger :: Connection -> T.Text -> HM.HashMap T.Text Ps -> SuccessRun -> SuccessPull -> Word64 -> IO ()
 fireLogger conn cypher params runResp SuccessPull{records, infos} =
   emitQueryLog conn cypher params runResp (V.length records) infos
 
--- | Fire the query error logger callback if configured. Synchronous exceptions
--- from the callback are swallowed (async exceptions still propagate).
-fireErrorLogger :: Connection -> T.Text -> H.HashMap T.Text Ps -> SomeException -> Word64 -> IO ()
+-- | Fire the connection's optional 'queryErrorLogger' callback for a failed query.
+fireErrorLogger :: Connection -> T.Text -> HM.HashMap T.Text Ps -> SomeException -> Word64 -> IO ()
 fireErrorLogger Connection{queryErrorLogger} = fireErrorLoggerTo queryErrorLogger
 
--- | Fire the query logger and notification handler for a streaming query.
+-- | Fire the connection's optional 'queryLogger' and 'notificationHandler'
+-- callbacks after a streamed query finishes.
 fireStreamLogger
   :: Connection
   -> T.Text
-  -> H.HashMap T.Text Ps
+  -> HM.HashMap T.Text Ps
   -> SuccessRun
   -> Int
   -> QueryMeta
@@ -419,22 +416,44 @@ fireStreamLogger conn cypher params runResp rowCount infos clientNs = do
   emitQueryLog conn cypher params runResp rowCount infos clientNs
   fireNotificationsMeta conn infos
 
--- | Fire the notification handler for each parsed notification, if configured.
 fireNotifications :: Connection -> SuccessPull -> IO ()
 fireNotifications conn SuccessPull{infos} = fireNotificationsMeta conn infos
 
 fireNotificationsMeta :: Connection -> QueryMeta -> IO ()
 fireNotificationsMeta Connection{notificationHandler} QueryMeta{parsedNotifications} =
-  forM_ notificationHandler $ \handler -> V.mapM_ handler parsedNotifications
+  forM_ notificationHandler $ \handler ->
+    V.mapM_ (\n -> void $ P.trySync (handler n)) parsedNotifications
 
 
--- | Run an action inside an explicit transaction opened with the given
--- 'AccessMode'. Automatically commits on success and attempts a rollback
--- on failure.
-withTxMode :: HasCallStack => AccessMode -> Connection -> (Connection -> IO a) -> IO a
-withTxMode mode conn action =
+-- | Run an action inside an explicit transaction configured by 'TxConfig'.
+-- Commits on normal return and rolls back on exception.
+withTxConfig :: HasCallStack => TxConfig -> Connection -> (Connection -> IO a) -> IO a
+withTxConfig txCfg conn action =
   mask $ \restore -> do
-    P.beginTx conn (Begin V.empty Nothing H.empty mode Nothing Nothing)
+    P.beginTx conn (txConfigToBegin txCfg)
     result <- restore (action conn) `onException` P.tryRollback conn
     _ <- P.commitTx conn `onException` P.tryRollback conn
     pure result
+
+-- | Run an action inside an explicit transaction opened with the given
+-- 'AccessMode'. Commits on success and attempts rollback on failure.
+withTxMode :: HasCallStack => AccessMode -> Connection -> (Connection -> IO a) -> IO a
+withTxMode mode = withTxConfig defaultTxConfig { txMode = mode }
+
+-- | Run an action inside an explicit transaction configured by 'TxConfig',
+-- letting the action return 'CommitTx' or 'RollbackTx'. Explicit server
+-- rejections ('ResponseErrorFailure') and pre-send state errors
+-- ('InvalidState') propagate as exceptions (preserving a healthy 'Ready'
+-- connection); genuinely ambiguous wire\/timeout @COMMIT@ failures mark the
+-- connection 'Defunct' and return 'TxCommitUnconfirmed'.
+withTxOutcome
+  :: HasCallStack
+  => TxConfig
+  -> Connection
+  -> (Connection -> IO (a, TxDecision))
+  -> IO (TxOutcome a)
+withTxOutcome txCfg conn action =
+  mask $ \restore -> do
+    P.beginTx conn (txConfigToBegin txCfg)
+    (val, decision) <- restore (action conn) `onException` P.tryRollback conn
+    P.finishTxOutcome conn restore (\_ -> pure ()) val decision

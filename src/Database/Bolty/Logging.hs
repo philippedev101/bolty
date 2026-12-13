@@ -4,12 +4,12 @@ module Database.Bolty.Logging
   , QueryErrorLog(..)
   ) where
 
-import           Control.Exception       (SomeException)
-import           Data.Int                (Int64)
-import           Data.Kind               (Type)
-import qualified Data.HashMap.Lazy       as H
-import qualified Data.Text               as T
-import           Data.PackStream.Ps      (Ps)
+import           Control.Exception   (SomeException)
+import qualified Data.HashMap.Strict as HM
+import           Data.Int            (Int64)
+import           Data.Kind           (Type)
+import           Data.PackStream.Ps  (Ps)
+import qualified Data.Text           as T
 
 
 -- | Information about a completed query, passed to the 'Database.Bolty.queryLogger' callback.
@@ -17,18 +17,16 @@ type QueryLog :: Type
 data QueryLog = QueryLog
   { qlCypher      :: !T.Text
   -- ^ The Cypher query text.
-  , qlParameters  :: !(H.HashMap T.Text Ps)
+  , qlParameters  :: !(HM.HashMap T.Text Ps)
   -- ^ The query parameters (empty map if none).
-  , qlRowCount    :: !Int
+  , qlRowCount    :: {-# UNPACK #-} !Int
   -- ^ Number of result records returned.
-  -- Server-reported timing
-  , qlServerFirst :: !Int64
+  , qlServerFirst :: {-# UNPACK #-} !Int64
   -- ^ @t_first@: milliseconds until the first record was available on the server.
-  , qlServerLast  :: !Int64
+  , qlServerLast  :: {-# UNPACK #-} !Int64
   -- ^ @t_last@: milliseconds until the last record was consumed on the server.
-  -- Client-measured timing
-  , qlClientTime  :: !Double
-  -- ^ Wall-clock milliseconds for the full round-trip (RUN send to PULL complete),
+  , qlClientTime  :: {-# UNPACK #-} !Double
+  -- ^ Wall-clock milliseconds for the full round-trip (@RUN@ send to @PULL@ complete),
   -- measured with 'GHC.Clock.getMonotonicTimeNSec'. Includes network latency,
   -- serialization, and deserialization overhead.
   }
@@ -46,15 +44,15 @@ type QueryErrorLog :: Type
 data QueryErrorLog = QueryErrorLog
   { qelCypher     :: !T.Text
   -- ^ The Cypher query text that was being executed.
-  , qelParameters :: !(H.HashMap T.Text Ps)
+  , qelParameters :: !(HM.HashMap T.Text Ps)
   -- ^ The query parameters (empty map if none).
-  , qelClientTime :: !Double
+  , qelClientTime :: {-# UNPACK #-} !Double
   -- ^ Wall-clock milliseconds spent before the failure was observed,
   -- measured with 'GHC.Clock.getMonotonicTimeNSec'. Includes time spent
-  -- on the wire and in any pipelined PULL drain after a RUN failure.
+  -- on the wire and in any pipelined @PULL@ drain after a @RUN@ failure.
   , qelError      :: !SomeException
   -- ^ The exception that aborted the query. Typically a
-  -- t'Database.Bolty.Connection.Type.Error', but any 'SomeException'
-  -- raised on the query path is forwarded here.
+  -- t'Database.Bolty.Error', but any 'SomeException' raised on the query path
+  -- is forwarded here.
   }
   deriving stock (Show)

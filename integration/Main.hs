@@ -6,8 +6,8 @@ import Integration.CoreSpec                 (coreTestSuite, packstreamWireTestSu
                                              temporalTestSuite, validationTestSuite)
 import Integration.DecodePoolSpec           (decodeTestSuite, poolConfigTestSuite)
 import Integration.Harness                  (neo4j2026Config, neo4j44Config, neo4j5Config)
-import Integration.ObservabilityGuardedSpec (guardedTestSuite, loggingTestSuite,
-                                             notificationTestSuite, statsTestSuite)
+import Integration.ObservabilityTxSpec      (loggingTestSuite, notificationTestSuite,
+                                             statsTestSuite, txOutcomeTestSuite)
 import Integration.ProtocolV5Spec           (authSchemeTests, logonLogoffTestSuite,
                                              serverHintTestSuite, telemetryTestSuite)
 import Integration.RoutingSessionSpec       (failoverTests, routingEdgeCaseTests,
@@ -46,7 +46,7 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   loggingTestSuite
   notificationTestSuite
   statsTestSuite
-  guardedTestSuite
+  txOutcomeTestSuite
   serverHintTestSuite
   decodeTestSuite
   poolConfigTestSuite

@@ -1,31 +1,24 @@
--- | Internal wire module. Public type 'Version' is re-exported from "Database.Bolty".
+-- | Internal BOLT version negotiation helpers. Public type 'Version' and
+-- helpers ('formatVersion', 'decodeVersion', 'encodeVersion') are defined in
+-- "Database.Bolty.Version" and re-exported from "Database.Bolty".
 module Database.Bolty.Connection.Version
-  ( boltVersionsToSpec
-  , Version(..)
+  ( Version(..)
+  , formatVersion
+  , decodeVersion
+  , encodeVersion
+  , boltVersionsToSpec
   ) where
 
-import           Data.Bits          (shiftL, (.|.))
-import           Data.Kind          (Type)
-import qualified Data.List          as L
-import qualified Data.List.NonEmpty as NE
-import           Data.Maybe         (mapMaybe)
-import           Data.Ord           (Down(..), comparing)
-import           Data.Word          (Word8, Word32)
-import qualified Data.Text          as T
-import qualified Validation         as V
-import           TextShow           (showt)
+import           Data.Bits            (shiftL, (.|.))
+import qualified Data.List            as L
+import qualified Data.List.NonEmpty   as NE
+import           Data.Maybe           (mapMaybe)
+import           Data.Ord             (Down(..))
+import qualified Data.Text            as T
+import           Data.Word            (Word32, Word8)
+import qualified Validation           as V
 
-
--- | A BOLT protocol version (major.minor).
-type Version :: Type
-data Version = Version
-  { minor :: Word8
-  , major :: Word8
-  }
-  deriving stock (Eq)
-
-instance Ord Version where
-  compare = comparing major <> comparing minor
+import           Database.Bolty.Version (Version(..), decodeVersion, encodeVersion, formatVersion)
 
 
 validateVersion :: Version -> Maybe T.Text
@@ -43,17 +36,15 @@ boltVersionsToSpec [] = V.Failure ["Specify at least one protocol version"]
 boltVersionsToSpec versions =
   let errors :: [(Version, T.Text)]
       errors = mapMaybe (\x -> (x,) <$> validateVersion x) versions
-      versionErrorToString :: (Version, T.Text) -> T.Text
-      versionErrorToString (Version{minor, major}, err) = showt major <> "." <> showt minor <> ": " <> err
-  in if not (null errors) then
-        V.Failure $ map versionErrorToString errors
-      else
-        let ws = compactVersions versions
-        in if length ws > 4 then
-             V.Failure ["Could not make a version specification, try specifying less versions"]
-           else
-             V.Success $ ws <> replicate (4 - length ws) (0 :: Word32)
-
+      versionErrorToText :: (Version, T.Text) -> T.Text
+      versionErrorToText (ver, err) = formatVersion ver <> ": " <> err
+  in if not (null errors)
+       then V.Failure $ map versionErrorToText errors
+       else
+         let ws = compactVersions versions
+         in if length ws > 4
+              then V.Failure ["Could not make a version specification, try specifying less versions"]
+              else V.Success $ ws <> replicate (4 - length ws) (0 :: Word32)
 
 word8ToWord32 :: Word8 -> Word8 -> Word8 -> Word8 -> Word32
 word8ToWord32 a b c d
@@ -67,21 +58,21 @@ compactVersions versions =
   let dedupDesc = map NE.head (NE.group (L.sortOn Down versions))
       (trailing, acc) = L.foldl' f (Nothing, []) dedupDesc
   in acc <> maybe [] (\p -> [versionAndBelowToWord p]) trailing
-  where versionAndBelowToWord :: (Version, Word8) -> Word32
-        versionAndBelowToWord (Version{minor, major}, versions_below) = word8ToWord32 0 versions_below minor major
+  where
+    versionAndBelowToWord :: (Version, Word8) -> Word32
+    versionAndBelowToWord (Version{minor, major}, versionsBelow) =
+      word8ToWord32 0 versionsBelow minor major
 
-        f :: (Maybe (Version, Word8), [Word32]) -> Version -> (Maybe (Version, Word8), [Word32])
-        f (previous, acc) current@Version{minor = minorCurrent, major = majorCurrent} =
-            let supportsVersionCompression = (majorCurrent == 4 && minorCurrent >= 3) || majorCurrent > 4
-            in  if not supportsVersionCompression then
-                  case previous of
-                    Nothing -> (Nothing, acc <> [versionAndBelowToWord (current, 0)])
-                    Just p  -> (Nothing, acc <> [versionAndBelowToWord p, versionAndBelowToWord (current, 0)])
-                else
-                  case previous of
-                    Just (p@(Version{minor = minorLast, major = majorLast}), versions_below) ->
-                      if majorLast == majorCurrent && minorCurrent == minorLast - versions_below - 1 then
-                        (Just (p, versions_below + 1), acc)
-                      else
-                        (Just (current, 0), acc <> [versionAndBelowToWord (p, versions_below)])
-                    Nothing -> (Just (current, 0), acc)
+    f :: (Maybe (Version, Word8), [Word32]) -> Version -> (Maybe (Version, Word8), [Word32])
+    f (previous, acc) current@Version{minor = minorCurrent, major = majorCurrent} =
+      let supportsVersionCompression = (majorCurrent == 4 && minorCurrent >= 3) || majorCurrent > 4
+      in if not supportsVersionCompression
+           then case previous of
+             Nothing -> (Nothing, acc <> [versionAndBelowToWord (current, 0)])
+             Just p  -> (Nothing, acc <> [versionAndBelowToWord p, versionAndBelowToWord (current, 0)])
+           else case previous of
+             Just (p@Version{minor = minorLast, major = majorLast}, versionsBelow) ->
+               if majorLast == majorCurrent && minorCurrent == minorLast - versionsBelow - 1
+                 then (Just (p, versionsBelow + 1), acc)
+                 else (Just (current, 0), acc <> [versionAndBelowToWord (p, versionsBelow)])
+             Nothing -> (Just (current, 0), acc)

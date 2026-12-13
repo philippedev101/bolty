@@ -11,18 +11,16 @@ import           Control.Exception                 (SomeException, bracket, from
 import           Control.Monad                     (forM_, void, when)
 import           Control.Monad.IO.Class            (liftIO)
 import qualified Data.ByteString                   as BS
-import qualified Data.HashMap.Lazy                 as H
+import qualified Data.HashMap.Strict               as H
 import           Data.Int                          (Int64)
 import qualified Data.Text                         as T
 import qualified Data.Vector                       as V
 
-import           Data.PackStream.Integer           (toPSInteger)
 import           Data.PackStream.Ps                (PackStream(..), Ps(..))
 import           Database.Bolty
-import           Database.Bolty.Connection         (queryIO, queryIO', queryPIO)
 import           Database.Bolty.Decode             (DecodeError(..))
-import           Database.Bolty.Message.Response   (SuccessPull(..))
-import qualified Database.Bolty.Message.Response   as Resp
+import           Database.Bolty.Internal           (SuccessPull(..), queryIO, queryIO', queryPIO)
+import qualified Database.Bolty.Internal           as Internal
 import           Database.Bolty.Stats              (QueryStats(..))
 import           Database.Bolty.Value.Type         (Date(..), DateTime(..), DateTimeZoneId(..),
                                                     Duration(..), LocalDateTime(..), LocalTime(..),
@@ -63,7 +61,7 @@ coreTestSuite label mkConfig = do
 
     it "runs query with full metadata" $ do
       result <- liftIO $ wp $ \p -> queryIO' p "RETURN 42 AS answer"
-      V.length (Resp.records result) `shouldBe` 1
+      V.length (Internal.records result) `shouldBe` 1
 
   describe (label ++ " - Parameterized queries") $ do
     it "passes integer, string, boolean, null, float, multiple, and list parameters" $ do
@@ -315,7 +313,7 @@ packstreamWireTestSuite label mkConfig = do
           res <- queryPIO conn "RETURN $s AS s, size($s) AS len" (H.singleton "s" (PsString s))
           let rec = V.head res
           asText (rec V.! 0) `shouldBe` Just s
-          asInt  (rec V.! 1) `shouldBe` Just (toPSInteger sz)
+          asInt  (rec V.! 1) `shouldBe` Just (fromIntegral sz)
       let emoji = T.replicate 20000 "\x1F600"
       rEmoji <- liftIO $ wp $ \conn -> queryPIO conn "RETURN $s AS s" (H.singleton "s" (PsString emoji))
       asText (V.head (V.head rEmoji)) `shouldBe` Just emoji
@@ -334,23 +332,23 @@ packstreamWireTestSuite label mkConfig = do
           asBytes (V.head (V.head res)) `shouldBe` Just bs
 
         forM_ [0, 15, 16, 255, 256, 5000, 65536 :: Int] $ \sz -> do
-          let xs = V.generate sz (\i -> PsInteger (toPSInteger i))
+          let xs = V.generate sz (\i -> PsInteger (fromIntegral i))
           res <- queryPIO conn "RETURN size($xs) AS len, $xs AS echoed" (H.singleton "xs" (PsList xs))
           let rec = V.head res
-          asInt (rec V.! 0) `shouldBe` Just (toPSInteger sz)
+          asInt (rec V.! 0) `shouldBe` Just (fromIntegral sz)
           case asList (rec V.! 1) of
             Just ys -> do
               V.length ys `shouldBe` sz
               when (sz > 0) $ do
                 asInt (V.head ys) `shouldBe` Just 0
-                asInt (V.last ys) `shouldBe` Just (toPSInteger (sz - 1))
+                asInt (V.last ys) `shouldBe` Just (fromIntegral (sz - 1))
             Nothing -> expectationFailure "Expected BoltList"
 
         forM_ [0, 15, 16, 255, 256, 1000 :: Int] $ \sz -> do
           let m = H.fromList [(T.pack ("k_" <> show i), PsString (T.replicate 80 "v")) | i <- [0 .. sz - 1]]
           res <- queryPIO conn "RETURN size(keys($m)) AS cnt, $m AS echoed" (H.singleton "m" (PsDictionary m))
           let rec = V.head res
-          asInt (rec V.! 0) `shouldBe` Just (toPSInteger sz)
+          asInt (rec V.! 0) `shouldBe` Just (fromIntegral sz)
           case asDict (rec V.! 1) of
             Just dm -> H.size dm `shouldBe` sz
             Nothing -> expectationFailure "Expected BoltDictionary"
@@ -363,8 +361,8 @@ packstreamWireTestSuite label mkConfig = do
           fltVals = [0.0, -1.5, 3.141592653589793, 1e100, -1e-100, 1e308]
       liftIO $ wp $ \conn -> do
         forM_ intVals $ \n -> do
-          res <- queryPIO conn "RETURN $n AS n" (H.singleton "n" (PsInteger (toPSInteger n)))
-          asInt (V.head (V.head res)) `shouldBe` Just (toPSInteger n)
+          res <- queryPIO conn "RETURN $n AS n" (H.singleton "n" (PsInteger n))
+          asInt (V.head (V.head res)) `shouldBe` Just n
         forM_ fltVals $ \d -> do
           res <- queryPIO conn "RETURN $d AS d" (H.singleton "d" (PsFloat d))
           asFloat (V.head (V.head res)) `shouldBe` Just d
@@ -386,13 +384,13 @@ packstreamWireTestSuite label mkConfig = do
           ( (,,,,,,,,)
               <$> field "d"   day
               <*> field "lt"  timeOfDay
-              <*> field "t"   timeOfDay
-              <*> field "dt"  utcTime
+              <*> field "t"   offsetTime
+              <*> field "dt"  zonedTime
               <*> field "dtz" utcTime
-              <*> field "ldt" utcTime
-              <*> field "dur" (Decode $ \case BoltDuration x -> Right x; _ -> Left (TypeMismatch "Duration" "other"))
-              <*> field "p2"  (Decode $ \case BoltPoint2D x  -> Right x; _ -> Left (TypeMismatch "Point2D" "other"))
-              <*> field "p3"  (Decode $ \case BoltPoint3D x  -> Right x; _ -> Left (TypeMismatch "Point3D" "other"))
+              <*> field "ldt" localDateTime
+              <*> field "dur" duration
+              <*> field "p2"  point2D
+              <*> field "p3"  point3D
           )
           "RETURN $d AS d, $lt AS lt, $t AS t, $dt AS dt, $dtz AS dtz, $ldt AS ldt, $dur AS dur, $p2 AS p2, $p3 AS p3"
           params
@@ -402,10 +400,10 @@ packstreamWireTestSuite label mkConfig = do
             let (d', lt', t', dt', dtz', ldt', dur', p2', p3') = V.head rows
             show d'   `shouldBe` "2024-01-15"
             show lt'  `shouldBe` "12:30:00.123456789"
-            show t'   `shouldBe` "12:30:00"
-            show dt'  `shouldBe` "2024-01-15 12:30:00.123456789 UTC"
+            show t'   `shouldBe` "(12:30:00,+0100)"
+            show dt'  `shouldBe` "2024-01-15 13:30:00.123456789 +0100"
             show dtz' `shouldBe` "2024-01-15 12:30:00.5 UTC"
-            show ldt' `shouldBe` "2024-01-15 12:30:00.987654321 UTC"
+            show ldt' `shouldBe` "2024-01-15 12:30:00.987654321"
             (dur', p2', p3') `shouldBe` (dur, p2, p3)
 
     it "live CREATE reports parsedStats.containsUpdates == True and EXPLAIN/PROFILE parse cleanly" $ liftIO $ do

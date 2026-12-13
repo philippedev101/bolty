@@ -17,33 +17,32 @@ module Test.Bolty.MockServer
   , mkRoutingTableRespFull
   ) where
 
-import           Control.Concurrent               (MVar, ThreadId, forkIO, forkIOWithUnmask,
-                                                   killThread, newEmptyMVar, putMVar, readMVar,
-                                                   takeMVar, tryPutMVar)
-import           Control.Exception                (Exception, IOException, SomeAsyncException, SomeException,
-                                                   bracket, fromException, mask_, throwIO, try)
-import           Control.Monad                    (void)
-import           System.IO.Error                  (isUserError)
-import qualified Control.Monad.Catch              as MC
-import qualified Data.ByteString                  as BS
-import           Data.Default                     (def)
-import qualified Data.HashMap.Lazy                as H
-import           Data.IORef                       (atomicModifyIORef', newIORef, readIORef)
-import           Data.Int                         (Int64)
-import           Data.Kind                        (Type)
-import           Data.PackStream                  (pack, unpack')
-import           Data.PackStream.Ps               (Ps(..), PackStream(..))
-import qualified Data.Text                        as T
-import qualified Data.Vector                      as V
-import           Data.Word                        (Word8, Word16)
-import qualified Network.Socket                   as NS
-import qualified Network.Socket.ByteString        as NSB
-import qualified Validation                       as Val
+import           Control.Concurrent        (MVar, ThreadId, forkIO, forkIOWithUnmask, killThread,
+                                            newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
+import           Control.Exception         (Exception, IOException, SomeAsyncException,
+                                            SomeException, bracket, fromException, mask_, throwIO,
+                                            try)
+import           Control.Monad             (void)
+import qualified Control.Monad.Catch       as MC
+import qualified Data.ByteString           as BS
+import           Data.Default              (def)
+import qualified Data.HashMap.Strict       as HM
+import           Data.Int                  (Int64)
+import           Data.IORef                (atomicModifyIORef', newIORef, readIORef)
+import           Data.Kind                 (Type)
+import           Data.PackStream           (PackStream(..), Ps(..), pack, renderPackStreamError,
+                                            unpack')
+import qualified Data.Text                 as T
+import qualified Data.Vector               as V
+import           Data.Word                 (Word16, Word8)
+import qualified Network.Socket            as NS
+import qualified Network.Socket.ByteString as NSB
+import           System.IO.Error           (isUserError)
+import qualified Validation                as Val
 
-import           Database.Bolty                   (Config(..), ValidatedConfig, validateConfig)
-import           Database.Bolty.Connection.Pipe   (chunkMessage)
-import           Database.Bolty.Logging           (QueryErrorLog)
-import           Database.Bolty.Message.Response  (Response(..))
+import           Database.Bolty            (Config(..), ValidatedConfig, validateConfig)
+import           Database.Bolty.Internal   (Response(..), chunkMessage)
+import           Database.Bolty.Logging    (QueryErrorLog)
 
 
 -- | Framing or protocol error raised by the mock server on malformed client input.
@@ -56,21 +55,17 @@ instance Exception MockServerError
 -- | What the mock Bolt server should do in response to a received message.
 type MockReply :: Type
 data MockReply
-  = MockSend ![Response]        -- ^ Send 0 or more Bolt responses in order and continue.
-  | MockSendRaw !BS.ByteString  -- ^ Send raw pre-framed bytes and continue.
-  | MockClose                   -- ^ Close the socket immediately.
+  = MockSend ![Response]
+  | MockSendRaw !BS.ByteString
+  | MockClose
 
 -- | Full configuration for a mock loopback Bolt server.
 type MockServerOpts :: Type
 data MockServerOpts = MockServerOpts
   { msNegotiatedBytes :: !BS.ByteString
-    -- ^ 4-byte Bolt version reply (default: @[0x00, 0x00, 0x04, 0x05]@ for Bolt 5.4).
   , msOnHandshake     :: !(BS.ByteString -> IO ())
-    -- ^ Hook receiving the client's 20-byte Bolt handshake.
   , msOnGoodbye       :: !(IO ())
-    -- ^ Hook invoked when the client sends @GOODBYE@ (@0x02@).
   , msHandler         :: !((Word8, V.Vector Ps) -> IO MockReply)
-    -- ^ Message handler invoked for each non-@GOODBYE@ request.
   }
 
 defaultMockOpts :: ((Word8, V.Vector Ps) -> IO MockReply) -> MockServerOpts
@@ -93,8 +88,6 @@ recvExact sock total = go total []
         else go (remBytes - BS.length bs) (bs : acc)
 
 -- | Read a single Bolt chunked message from the socket.
--- Returns @Right Nothing@ on clean EOF, @Right (Just (tag, fields))@ on a valid
--- PackStream structure, or @Left err@ on malformed PackStream framing.
 recvBoltMsg :: NS.Socket -> IO (Either String (Maybe (Word8, V.Vector Ps)))
 recvBoltMsg sock = readChunks []
   where
@@ -112,7 +105,7 @@ recvBoltMsg sock = readChunks []
                       else case unpack' payload of
                         Right (PsStructure tag fs) -> pure (Right (Just (tag, fs)))
                         Right other                -> pure (Left ("MockServer: expected PsStructure, got " <> show other))
-                        Left err                   -> pure (Left ("MockServer: PackStream unpack failed: " <> T.unpack err))
+                        Left err                   -> pure (Left ("MockServer: PackStream unpack failed: " <> T.unpack (renderPackStreamError err)))
                else do
                  mBody <- recvExact sock sz
                  case mBody of
@@ -141,9 +134,6 @@ withMockBoltServerOnGoodbye onGoodbye handler =
       pure $ maybe MockClose (\r -> MockSend [r]) mResp
 
 -- | Fully configurable mock loopback Bolt TCP server.
--- Captures unexpected synchronous exceptions raised by handler hooks or
--- malformed client framing and rethrows them on teardown so broken mock
--- handlers can never produce silent false positives.
 withMockBoltServerCustom :: MockServerOpts -> (Word16 -> IO a) -> IO a
 withMockBoltServerCustom MockServerOpts{..} action =
   bracket openListen NS.close $ \listenSock -> do
@@ -200,10 +190,10 @@ withMockBoltServerCustom MockServerOpts{..} action =
     msgLoop clientSock = do
       eMsg <- recvBoltMsg clientSock
       case eMsg of
-        Left err             -> throwIO (MockServerError err)
-        Right Nothing        -> pure ()
+        Left err               -> throwIO (MockServerError err)
+        Right Nothing          -> pure ()
         Right (Just (0x02, _)) -> msOnGoodbye
-        Right (Just msg)     -> do
+        Right (Just msg)       -> do
           reply <- msHandler msg
           case reply of
             MockClose -> pure ()
@@ -281,19 +271,19 @@ mkRoutingTableResp ttlSecs rtRouters rtReaders rtWriters =
 
 mkRoutingTableRespFull :: Int64 -> T.Text -> [T.Text] -> [T.Text] -> [T.Text] -> Response
 mkRoutingTableRespFull ttlSecs dbName rtRouters rtReaders rtWriters =
-  RSuccess $ H.singleton "rt" $ PsDictionary $ H.fromList
-    [ ("ttl", PsInteger (fromIntegral ttlSecs))
+  RSuccess $ HM.singleton "rt" $ PsDictionary $ HM.fromList
+    [ ("ttl", PsInteger ttlSecs)
     , ("db", PsString dbName)
     , ("servers", PsList $ V.fromList
-        [ PsDictionary $ H.fromList
+        [ PsDictionary $ HM.fromList
             [ ("role", PsString "ROUTE")
             , ("addresses", PsList $ V.fromList (map PsString rtRouters))
             ]
-        , PsDictionary $ H.fromList
+        , PsDictionary $ HM.fromList
             [ ("role", PsString "READ")
             , ("addresses", PsList $ V.fromList (map PsString rtReaders))
             ]
-        , PsDictionary $ H.fromList
+        , PsDictionary $ HM.fromList
             [ ("role", PsString "WRITE")
             , ("addresses", PsList $ V.fromList (map PsString rtWriters))
             ]

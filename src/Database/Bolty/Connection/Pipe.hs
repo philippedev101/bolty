@@ -23,12 +23,14 @@ module Database.Bolty.Connection.Pipe
   , commitTx
   , rollbackTx
   , tryRollback
+  , finishTxOutcome
   , safeReset
   -- * Plain IO wire & error-logging helpers
   , requireStateIO
   , flushIO
   , fetchIO
   , sendRequestIO
+  , sendRequestsIO
   , receiveResponseIO
   , roundTripIO
   , roundTripSuccessIO
@@ -40,37 +42,35 @@ module Database.Bolty.Connection.Pipe
   , chunkMessage
   ) where
 
-import           Control.Exception                (SomeAsyncException, SomeException, bracketOnError,
-                                                   finally, fromException, mask, onException, throwIO, try)
-import           Control.Monad                    (unless, void, when)
-import           Data.Bits                        (shiftR, (.&.))
-import qualified Data.ByteString                  as BS
-import qualified Data.ByteString.Builder          as BB
-import qualified Data.ByteString.Lazy             as BSL
-import           Data.Foldable                    (forM_)
-import qualified Data.HashMap.Lazy                as H
-import           Data.IORef                       (newIORef, readIORef, writeIORef)
-import qualified Data.PackStream                  as PS
-import           Data.PackStream.Integer          (fromPSInteger)
-import           Data.PackStream.Ps               (Ps(..))
-import           Data.Persist                     (putBE)
-import qualified Data.Persist                     as P
-import qualified Data.Text                        as T
-import qualified Data.Vector                      as V
-import           Data.Word                        (Word8, Word16, Word32, Word64)
-import           GHC.Clock                        (getMonotonicTimeNSec)
-import           GHC.Stack                        (HasCallStack, withFrozenCallStack)
-import qualified Network.Connection               as NC
+import           Control.Exception                    (SomeAsyncException, SomeException,
+                                                       bracketOnError, finally, fromException, mask,
+                                                       onException, throwIO, try)
+import           Control.Monad                        (unless, void, when)
+import           Data.Bits                            (shiftR, toIntegralSized, (.&.))
+import qualified Data.ByteString                      as BS
+import qualified Data.ByteString.Builder              as BB
+import qualified Data.ByteString.Lazy                 as BSL
+import           Data.Foldable                        (forM_)
+import qualified Data.HashMap.Strict                  as HM
+import           Data.IORef                           (atomicModifyIORef', newIORef, readIORef,
+                                                       writeIORef)
+import qualified Data.PackStream                      as PS
+import           Data.PackStream.Ps                   (Ps(..), structFromDict)
+import qualified Data.Text                            as T
+import           Data.Word                            (Word16, Word32, Word64, Word8)
+import           GHC.Clock                            (getMonotonicTimeNSec)
+import           GHC.Stack                            (HasCallStack, withFrozenCallStack)
+import qualified Network.Connection                   as NC
 import           Prelude
 
 import qualified Database.Bolty.Connection.Connection as C
 import           Database.Bolty.Connection.Type
-import           Database.Bolty.Logging           (QueryErrorLog(..))
-import           Database.Bolty.Message.Request
-import           Database.Bolty.Message.Response
-import           Database.Bolty.Util              (chunksOfBSL, encodeStrict)
-import           Database.Bolty.Value.Helpers     (isNewVersion, supportsLogonLogoff, supportsTelemetry,
-                                                   versionMajor, versionMinor)
+import           Database.Bolty.Internal.Wire
+import           Database.Bolty.Logging               (QueryErrorLog(..))
+import           Database.Bolty.Util                  (chunksOfBSL)
+import           Database.Bolty.Value.Helpers         (isNewVersion, supportsLogonLogoff,
+                                                       supportsTelemetry, versionMajor,
+                                                       versionMinor)
 
 
 -- | Run an 'IO' action catching only /synchronous/ exceptions.
@@ -90,7 +90,7 @@ trySync action = do
 fireErrorLoggerTo
   :: Maybe (QueryErrorLog -> IO ())
   -> T.Text
-  -> H.HashMap T.Text Ps
+  -> HM.HashMap T.Text Ps
   -> SomeException
   -> Word64
   -> IO ()
@@ -112,7 +112,7 @@ fireErrorLoggerTo mLogger cypher params err clientNs =
 withErrorLogger
   :: Maybe (QueryErrorLog -> IO ())
   -> T.Text
-  -> H.HashMap T.Text Ps
+  -> HM.HashMap T.Text Ps
   -> IO a
   -> IO a
 withErrorLogger Nothing _ _ action = action
@@ -156,7 +156,7 @@ connect vc@ValidatedConfig{vcConfig = Config{..}, vcFetchSize} =
         }
 
 
--- | Send GOODBYE (if supported and the connection is not already 'Defunct')
+-- | Send @GOODBYE@ (if supported and the connection is not already 'Defunct')
 -- and close the connection. No-op if already 'Disconnected'.
 -- Swallows synchronous transport errors during shutdown, while preserving
 -- asynchronous exceptions. Note that the socket close timeout relies on
@@ -165,15 +165,13 @@ connect vc@ValidatedConfig{vcConfig = Config{..}, vcFetchSize} =
 close :: HasCallStack => Connection -> IO ()
 close Connection{rawConnection, timeout_milliseconds, version, server_state} =
   mask $ \restore -> do
-    st <- readIORef server_state
+    st <- atomicModifyIORef' server_state (\s -> (Disconnected, s))
     unless (st == Disconnected) $ do
-      writeIORef server_state Defunct
       let sendGoodbye =
             when (st /= Defunct && isNewVersion version) $
               void $ trySync (restore (sendRequestIO rawConnection timeout_milliseconds RGoodbye))
       sendGoodbye `finally`
-        (void (trySync (C.close rawConnection timeout_milliseconds))
-          `finally` writeIORef server_state Disconnected)
+        void (trySync (C.close rawConnection timeout_milliseconds))
 
 
 -- | States in which Bolt permits sending a @RESET@ message.
@@ -181,12 +179,10 @@ resettableStates :: [ServerState]
 resettableStates = [Ready, Streaming, TXready, TXstreaming, Failed, Interrupted]
 
 
--- | Send RESET and transition the connection back to the Ready state.
+-- | Send @RESET@ and transition the connection back to 'Ready'.
 -- Rejects 'Defunct', 'Disconnected', 'Authentication', and 'Connected'
--- connections with 'InvalidState' so an out-of-sync, closed, or logged-off
--- socket cannot be resurrected or killed by a Bolt 5.1+ protocol violation.
--- Marks the connection 'Defunct' if the reset fails or any exception
--- (synchronous or asynchronous) interrupts the wire round-trip.
+-- connections with 'InvalidState'. Marks 'Defunct' if the reset fails or any
+-- exception interrupts the wire round-trip.
 reset :: HasCallStack => Connection -> IO ()
 reset conn@Connection{rawConnection, timeout_milliseconds, server_state} =
   mask $ \restore -> do
@@ -201,11 +197,10 @@ reset conn@Connection{rawConnection, timeout_milliseconds, server_state} =
         throwIO ResetFailed
 
 
--- | Check if a 'Connection' is alive by sending RESET and expecting SUCCESS.
--- Returns False immediately without wire I\/O if the connection is not in a
--- resettable state ('Disconnected', 'Defunct', 'Authentication', or 'Connected').
--- Returns True if healthy, False on synchronous errors. Asynchronous
--- exceptions mark the connection 'Defunct' and propagate.
+-- | Check if a 'Connection' is alive by sending @RESET@ and expecting @SUCCESS@.
+-- Returns 'False' immediately without wire I\/O if the connection is not in a
+-- resettable state. Asynchronous exceptions mark the connection 'Defunct' and
+-- propagate.
 ping :: Connection -> IO Bool
 ping Connection{rawConnection, timeout_milliseconds, server_state} =
   mask $ \restore -> do
@@ -238,18 +233,21 @@ getState :: Connection -> IO ServerState
 getState Connection{server_state} = readIORef server_state
 
 
--- | Perform the Bolt binary handshake and protocol-version-specific HELLO (+ LOGON on 5.1+).
-handshake :: HasCallStack => NC.Connection -> Int -> ValidatedConfig -> IO (Word32, T.Text, T.Text, Bool, Maybe Int)
+-- | Perform the Bolt binary handshake and protocol-version-specific @HELLO@
+-- (+ @LOGON@ on Bolt 5.1+).
+handshake :: HasCallStack => NC.Connection -> Int -> ValidatedConfig -> IO (Version, T.Text, T.Text, Bool, Maybe Int)
 handshake rawConn tout ValidatedConfig{vcConfig = Config{user_agent, scheme = authScheme, routing}, vcVersions} = do
   -- https://neo4j.com/docs/bolt/current/bolt/handshake/#_bolt_identification
-  C.send rawConn tout (encodeStrict (0x6060B017 :: Word32))
-  C.send rawConn tout (P.runPut $ mapM_ putBE vcVersions)
-  serverVersion :: Word32 <- C.receiveBinary rawConn tout 4
-  unless (versionAccepted serverVersion vcVersions) $
-    throwIO $ UnsupportedServerVersion serverVersion
-  if supportsLogonLogoff serverVersion
-    then handshakeV51 rawConn tout serverVersion user_agent authScheme routing
-    else handshakeLegacy rawConn tout serverVersion user_agent authScheme routing
+  let handshakeBytes = BSL.toStrict $ BB.toLazyByteString $
+        BB.word32BE 0x6060B017 <> foldMap BB.word32BE vcVersions
+  C.send rawConn tout handshakeBytes
+  serverVersionWord <- C.receiveWord32BE rawConn tout
+  unless (versionAccepted serverVersionWord vcVersions) $
+    throwIO $ UnsupportedServerVersion serverVersionWord
+  let serverVer = decodeVersion serverVersionWord
+  if supportsLogonLogoff serverVer
+    then handshakeV51 rawConn tout serverVer user_agent authScheme routing
+    else handshakeLegacy rawConn tout serverVer user_agent authScheme routing
 
 
 authFailureError :: T.Text -> Response -> Error
@@ -261,19 +259,19 @@ authFailureError msg _ = WrongMessageFormat ("Unexpected response to " <> msg)
 
 handshakeV51
   :: HasCallStack
-  => NC.Connection -> Int -> Word32 -> UserAgent -> Scheme -> Routing
-  -> IO (Word32, T.Text, T.Text, Bool, Maybe Int)
+  => NC.Connection -> Int -> Version -> UserAgent -> Scheme -> Routing
+  -> IO (Version, T.Text, T.Text, Bool, Maybe Int)
 handshakeV51 rawConn tout serverVersion userAgent authScheme routing = do
   -- Bolt 5.1+: HELLO without credentials (no scheme/principal/credentials fields)
-  let helloDict = PsDictionary $ H.fromList $
+  let helloMap = HM.fromList $
         ("user_agent", PS.toPs userAgent) :
         -- Bolt 5.3+ requires bolt_agent dictionary
-        [("bolt_agent", PsDictionary $ H.singleton "product" (PS.toPs userAgent))
-        | (versionMajor serverVersion, versionMinor serverVersion) >= (5, 3)] <>
+        [("bolt_agent", PsDictionary $ HM.singleton "product" (PS.toPs userAgent))
+        | serverVersion >= Version { major = 5, minor = 3 }] <>
         (case routing of
           NoRouting -> []
           r         -> [("routing", PsDictionary (routingContextMap r))])
-  sendPsIO rawConn tout (PsStructure 0x01 $ V.singleton helloDict)
+  sendPsIO rawConn tout (structFromDict 0x01 helloMap)
   helloResponse <- receiveResponseIO rawConn tout
   case helloResponse of
     RSuccess meta -> do
@@ -289,12 +287,11 @@ handshakeV51 rawConn tout serverVersion userAgent authScheme routing = do
 
 handshakeLegacy
   :: HasCallStack
-  => NC.Connection -> Int -> Word32 -> UserAgent -> Scheme -> Routing
-  -> IO (Word32, T.Text, T.Text, Bool, Maybe Int)
+  => NC.Connection -> Int -> Version -> UserAgent -> Scheme -> Routing
+  -> IO (Version, T.Text, T.Text, Bool, Maybe Int)
 handshakeLegacy rawConn tout serverVersion userAgent authScheme routing = do
-  -- Bolt 4.4 (the only supported 4.x version; patch_bolt applies to 4.3/4.4):
-  -- include patch_bolt=["utc"] to receive UTC-based DateTime (0x49/0x69).
-  let needsPatch = versionMajor serverVersion == 4
+  -- Bolt 4.4: include patch_bolt=["utc"] to receive UTC-based DateTime (0x49/0x69).
+  let needsPatch = serverVersion.major == 4
   sendRequestIO rawConn tout (RHello $ Hello userAgent authScheme routing needsPatch)
   response <- receiveResponseIO rawConn tout
   case response of
@@ -304,19 +301,19 @@ handshakeLegacy rawConn tout serverVersion userAgent authScheme routing = do
     other -> throwIO (authFailureError "HELLO" other)
 
 
-extractHelloMeta :: H.HashMap T.Text Ps -> (T.Text, T.Text, Bool, Maybe Int)
+extractHelloMeta :: HM.HashMap T.Text Ps -> (T.Text, T.Text, Bool, Maybe Int)
 extractHelloMeta meta = (agent, connId, telem, idleTO)
   where
-    agent  = psToText $ H.lookupDefault (PsString "") "server" meta
-    connId = psToText $ H.lookupDefault (PsString "") "connection_id" meta
-    telem  = case H.lookup "hints" meta of
-      Just (PsDictionary hints) -> case H.lookup "telemetry.enabled" hints of
+    agent  = psToText $ HM.lookupDefault (PsString "") "server" meta
+    connId = psToText $ HM.lookupDefault (PsString "") "connection_id" meta
+    telem  = case HM.lookup "hints" meta of
+      Just (PsDictionary hints) -> case HM.lookup "telemetry.enabled" hints of
         Just (PsBoolean b) -> b
         _                  -> False
       _ -> False
-    idleTO = case H.lookup "hints" meta of
-      Just (PsDictionary hints) -> case H.lookup "connection.recv_timeout_seconds" hints of
-        Just (PsInteger n) -> fromPSInteger n :: Maybe Int
+    idleTO = case HM.lookup "hints" meta of
+      Just (PsDictionary hints) -> case HM.lookup "connection.recv_timeout_seconds" hints of
+        Just (PsInteger n) -> toIntegralSized n
         _                  -> Nothing
       _ -> Nothing
     psToText (PsString t) = t
@@ -324,11 +321,9 @@ extractHelloMeta meta = (agent, connId, telem, idleTO)
 
 
 -- | Check if a server version response matches any of the client's version specs.
--- The client sends compact version specs: word32 = [0, range, minor, major].
--- The server responds with: word32 = [0, 0, minor, major] (or 0 if no version
+-- The client sends compact version specs: word32 = @[0, range, minor, major]@.
+-- The server responds with: word32 = @[0, 0, minor, major]@ (or @0@ if no version
 -- could be negotiated).
--- A server version matches a non-zero spec if the upper 16 bits are zero, the
--- majors match, and the server minor falls in [spec_minor - range, spec_minor].
 versionAccepted :: Word32 -> [Word32] -> Bool
 versionAccepted 0 _ = False
 versionAccepted serverVer specs
@@ -363,7 +358,7 @@ receiveResponseIO rawConn tout = readMessage
           Right response -> pure response
 
     readChunks acc = do
-      size :: Word16 <- C.receiveBinary rawConn tout 2
+      size <- C.receiveWord16BE rawConn tout
       if size == 0
         then pure acc
         else do
@@ -375,25 +370,33 @@ receiveResponseIO rawConn tout = readMessage
 sendRequestIO :: HasCallStack => NC.Connection -> Int -> Request -> IO ()
 sendRequestIO rawConn tout request = sendPsIO rawConn tout (PS.toPs request)
 
+-- | Plain-IO core: serialize and send multiple pipelined BOLT requests in a
+-- single coalesced write (avoiding split TCP segments under @TCP_NODELAY@).
+sendRequestsIO :: HasCallStack => NC.Connection -> Int -> [Request] -> IO ()
+sendRequestsIO rawConn tout reqs =
+  C.send rawConn tout $ BSL.toStrict $ BB.toLazyByteString $
+    foldMap (chunkMessageBuilder . PS.pack . PS.toPs) reqs
+
 sendPsIO :: HasCallStack => NC.Connection -> Int -> Ps -> IO ()
 sendPsIO rawConn tout ps = C.send rawConn tout (chunkMessage (PS.pack ps))
 
--- | Frame a serialized PackStream message into Bolt 16-bit length-prefixed
--- chunks (max 65,535 bytes each), terminated by a 0x0000 end-of-message marker.
-chunkMessage :: BSL.ByteString -> BS.ByteString
-chunkMessage bs =
-  let chunks = chunksOfBSL 65_535 bs
-      builder = foldMap addChunkHeader chunks <> BB.word16BE 0
-  in BSL.toStrict (BB.toLazyByteString builder)
+chunkMessageBuilder :: BSL.ByteString -> BB.Builder
+chunkMessageBuilder bs =
+  foldMap addChunkHeader (chunksOfBSL 65_535 bs) <> BB.word16BE 0
   where
     addChunkHeader :: BSL.ByteString -> BB.Builder
     addChunkHeader chunk =
       let size = fromIntegral (BSL.length chunk) :: Word16
       in BB.word16BE size <> BB.lazyByteString chunk
 
+-- | Frame a serialized PackStream message into Bolt 16-bit length-prefixed
+-- chunks (max 65,535 bytes each), terminated by a @0x0000@ end-of-message marker.
+chunkMessage :: BSL.ByteString -> BS.ByteString
+chunkMessage = BSL.toStrict . BB.toLazyByteString . chunkMessageBuilder
 
--- | Send LOGOFF, expect SUCCESS, transition to Authentication state.
--- Only valid on Bolt 5.1+ connections in Ready state.
+
+-- | Send @LOGOFF@, expect @SUCCESS@, transition to 'Authentication' state.
+-- Only valid on Bolt 5.1+ connections in 'Ready' state.
 logoff :: HasCallStack => Connection -> IO ()
 logoff conn@Connection{version, server_state} = do
   unless (supportsLogonLogoff version) $
@@ -402,8 +405,8 @@ logoff conn@Connection{version, server_state} = do
     writeIORef server_state Authentication
 
 
--- | Send LOGON with credentials, expect SUCCESS, transition to Ready state.
--- Only valid on Bolt 5.1+ connections in Authentication state.
+-- | Send @LOGON@ with credentials, expect @SUCCESS@, transition to 'Ready' state.
+-- Only valid on Bolt 5.1+ connections in 'Authentication' state.
 logon :: HasCallStack => Connection -> Scheme -> IO ()
 logon conn@Connection{version, server_state} authScheme = do
   unless (supportsLogonLogoff version) $
@@ -416,7 +419,7 @@ logon conn@Connection{version, server_state} authScheme = do
         throwIO (authFailureError "LOGON" other)
 
 
--- | Send a TELEMETRY message if the server supports it.
+-- | Send a @TELEMETRY@ message if the server supports it (Bolt 5.4+).
 -- No-op if telemetry is not enabled or version < 5.4.
 sendTelemetry :: HasCallStack => Connection -> TelemetryApi -> IO ()
 sendTelemetry conn@Connection{telemetry_enabled, version} api
@@ -429,8 +432,8 @@ sendTelemetry conn@Connection{telemetry_enabled, version} api
 -- Connection accessors
 -- ---------------------------------------------------------------------------
 
--- | Get the negotiated BOLT protocol version.
-connectionVersion :: Connection -> Word32
+-- | Get the negotiated BOLT protocol 'Version'.
+connectionVersion :: Connection -> Version
 connectionVersion Connection{version} = version
 
 -- | Get the server agent string.
@@ -469,11 +472,9 @@ connectionCreatedAt Connection{createdAt} = createdAt
 -- ---------------------------------------------------------------------------
 
 -- | Try to reset a connection after a failure; if reset fails with a
--- synchronous error (e.g. server closed the socket after a fatal protocol
--- error), mark the connection 'Defunct' instead of masking the original error.
--- No-op if the connection is not in a resettable state ('Defunct',
--- 'Disconnected', 'Authentication', or 'Connected').
--- Asynchronous exceptions propagate (marking 'Defunct' if wire I\/O had begun).
+-- synchronous error, mark the connection 'Defunct' instead of masking the
+-- original error. No-op if not in a resettable state. Asynchronous exceptions
+-- propagate.
 safeReset :: Connection -> IO ()
 safeReset conn = do
   st <- getState conn
@@ -488,10 +489,10 @@ safeReset conn = do
 -- through 'queryErrorLogger' when configured.
 withTxErrorLog :: Connection -> T.Text -> IO a -> IO a
 withTxErrorLog Connection{queryErrorLogger} label =
-  withErrorLogger queryErrorLogger label H.empty
+  withErrorLogger queryErrorLogger label HM.empty
 
 
--- | Begin an explicit transaction with bookmarks and access mode.
+-- | Begin an explicit transaction.
 beginTx :: HasCallStack => Connection -> Begin -> IO ()
 beginTx conn@Connection{server_state} params = withTxErrorLog conn "BEGIN" $
   roundTripSuccessIO conn [Ready] "BEGIN" (RBegin params) $ \_ ->
@@ -504,25 +505,20 @@ commitTx conn@Connection{server_state} = withTxErrorLog conn "COMMIT" $
     writeIORef server_state Ready
     pure $ extractBookmark meta
 
--- | Unlogged ROLLBACK primitive used by both 'rollbackTx' and 'tryRollback'.
+-- | Unlogged @ROLLBACK@ primitive used by both 'rollbackTx' and 'tryRollback'.
 rollbackTxRaw :: HasCallStack => Connection -> IO ()
 rollbackTxRaw conn@Connection{server_state} =
   roundTripSuccessIO conn [TXready] "ROLLBACK" RRollback $ \_ ->
     writeIORef server_state Ready
 
--- | Rollback the current transaction.
+-- | Roll back the current transaction.
 rollbackTx :: HasCallStack => Connection -> IO ()
 rollbackTx conn = withTxErrorLog conn "ROLLBACK" (rollbackTxRaw conn)
 
 
--- | Try to rollback the current transaction, ignoring synchronous errors.
+-- | Try to roll back the current transaction, ignoring synchronous errors.
 -- Used as cleanup in transaction exception\/abort handlers without firing
 -- 'queryErrorLogger'.
--- When in @TXready@, sends @ROLLBACK@ (falling back to @RESET@ only if
--- recovery did not already leave the connection @Ready@, @Defunct@, or
--- @Disconnected@).
--- When in @TXstreaming@ or @Failed@, sends @RESET@ to abort the transaction
--- and discard any open result stream (marking 'Defunct' if reset fails).
 tryRollback :: Connection -> IO ()
 tryRollback conn = do
   st <- getState conn
@@ -535,18 +531,56 @@ tryRollback conn = do
           st' <- getState conn
           unless (st' == Ready || st' == Defunct || st' == Disconnected) $
             safeReset conn
-    TXstreaming ->
-      safeReset conn
-    Failed ->
-      safeReset conn
-    _ -> pure ()
+    TXstreaming -> safeReset conn
+    Failed      -> safeReset conn
+    _           -> pure ()
+
+
+-- | Complete an explicit-decision transaction ('RollbackTx' or 'CommitTx').
+--
+-- * 'RollbackTx': rolls back cleanly and returns @'TxRolledBack' val@.
+-- * 'CommitTx': sends @COMMIT@ under the supplied @restore@ wrapper.
+--   Explicit server rejections ('ResponseErrorFailure') and pre-send state
+--   errors ('InvalidState') propagate as exceptions (keeping the connection
+--   healthy in 'Ready' whenever reset succeeds), while genuinely ambiguous
+--   wire\/timeout\/framing failures mark the connection 'Defunct' and return
+--   @'TxCommitUnconfirmed' val err@.
+finishTxOutcome
+  :: HasCallStack
+  => Connection
+  -> (forall x. IO x -> IO x)
+  -> (SomeException -> IO ())
+  -> a
+  -> TxDecision
+  -> IO (TxOutcome a)
+finishTxOutcome conn _restore _onErr val RollbackTx = do
+  tryRollback conn
+  pure (TxRolledBack val)
+finishTxOutcome conn restore onErr val CommitTx = do
+  commitRes <- trySync (restore (commitTx conn))
+  case commitRes of
+    Right mBm -> pure (TxCommitted val mBm)
+    Left err -> case fromException @Error err of
+      Just (ResponseErrorFailure _ _) -> do
+        onErr err
+        throwIO err
+      Just ResponseErrorIgnored -> do
+        onErr err
+        throwIO err
+      Just (InvalidState _ _) -> do
+        tryRollback conn
+        throwIO err
+      _ -> do
+        onErr err
+        setState conn Defunct
+        pure (TxCommitUnconfirmed val err)
 
 
 -- ---------------------------------------------------------------------------
 -- Plain IO wire helpers
 -- ---------------------------------------------------------------------------
 
--- | Check the connection state, throw InvalidState if wrong.
+-- | Check the connection state, throwing 'InvalidState' if wrong.
 requireStateIO :: HasCallStack => Connection -> [ServerState] -> T.Text -> IO ()
 requireStateIO conn allowed action = withFrozenCallStack $ do
   st <- getState conn
@@ -573,15 +607,13 @@ roundTripIO conn@Connection{rawConnection, timeout_milliseconds} allowed label r
     handleResp response restore
 
 -- | Masked wire round-trip for control messages expecting @RSuccess@.
--- Handles @RFailure@ (set @Failed@ + 'safeReset'), @RIgnored@ (set @Failed@ +
--- 'safeReset'), and unexpected @RRecord@ (set @Defunct@) uniformly.
 roundTripSuccessIO
   :: HasCallStack
   => Connection
   -> [ServerState]
   -> T.Text
   -> Request
-  -> (H.HashMap T.Text Ps -> IO a)
+  -> (HM.HashMap T.Text Ps -> IO a)
   -> IO a
 roundTripSuccessIO conn@Connection{server_state} allowed label req onSuccess =
   roundTripIO conn allowed label req $ \response restore ->
@@ -594,7 +626,7 @@ roundTripSuccessIO conn@Connection{server_state} allowed label req onSuccess =
       RIgnored -> do
         writeIORef server_state Failed
         restore (safeReset conn)
-        throwIO $ WrongMessageFormat ("Unexpected IGNORED response to " <> label)
+        throwIO ResponseErrorIgnored
       RRecord _ -> do
         writeIORef server_state Defunct
         throwIO $ WrongMessageFormat ("Unexpected RECORD response to " <> label)
@@ -611,7 +643,7 @@ flushIO conn@Connection{rawConnection, timeout_milliseconds} req =
   sendRequestIO rawConnection timeout_milliseconds req
     `onException` markDefunctIfOpen conn
 
--- | Receive a response, throwing on wire/parse error and marking the connection
+-- | Receive a response, throwing on wire\/parse error and marking the connection
 -- 'Defunct' (unless already 'Disconnected').
 fetchIO :: HasCallStack => Connection -> IO Response
 fetchIO conn@Connection{rawConnection, timeout_milliseconds} =

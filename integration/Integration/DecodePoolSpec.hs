@@ -11,7 +11,7 @@ import           Control.Exception                 (IOException, SomeException, 
 import           Control.Monad                     (void)
 import           Control.Monad.IO.Class            (liftIO)
 import           Data.Default                      (def)
-import qualified Data.HashMap.Lazy                 as H
+import qualified Data.HashMap.Strict               as H
 import           Data.Int                          (Int64)
 import           Data.IORef                        (modifyIORef', newIORef, readIORef)
 import           Data.Maybe                        (isJust)
@@ -22,8 +22,8 @@ import qualified Effectful.State.Static.Local      as EState
 
 import           Data.PackStream.Ps                (Ps(..))
 import           Database.Bolty
-import           Database.Bolty.Connection         (queryIO)
 import           Database.Bolty.Decode             (DecodeError(..))
+import           Database.Bolty.Internal           (queryIO)
 import qualified Database.Bolty.Mtl                as Mtl
 
 import           Integration.Harness               (PersonResult(..), mkGetConfig, mkWithConn,
@@ -84,6 +84,9 @@ decodeTestSuite = do
 
         rMaybeNone <- queryMaybe @PersonResult "UNWIND [] AS x RETURN 'a' AS name, 1 AS age" mempty
         liftIO $ rMaybeNone `shouldBe` Right Nothing
+
+        rMissingZero <- queryWith (field "missing_col" int64) "UNWIND [] AS x RETURN 1 AS n" mempty
+        liftIO $ rMissingZero `shouldBe` Left (MissingField "missing_col")
 
 
 poolConfigTestSuite :: TopSpec

@@ -5,13 +5,13 @@ Native Haskell driver for [Neo4j](https://neo4j.com/) using the BOLT protocol (v
 ## Features
 
 - **Static-dispatch `effectful` API** (`Bolty :> es`, `BoltM`, `runBolty`) plus a full `Database.Bolty.Mtl` shim for `mtl` / `transformers` stacks
-- **Connection pooling** with configurable idle timeout, max lifetime, health checks, validation strategies, and live counters
+- **Connection pooling** with configurable idle timeout, max lifetime, health checks, validation strategies, live counters, and `isRetryableException`
 - **Cluster routing** - automatic server discovery, read/write splitting, and leader failover for Neo4j causal clusters
 - **Sessions** with bookmark-based causal consistency across transactions
-- **Transactions** with automatic retry on transient errors (exponential backoff) and guarded read-only / confirmed-write helpers (`Database.Bolty.Guarded`)
-- **Type-safe record decoding** - composable `Decode` / `RowDecoder` combinators, `FromBolt`, and single-row helpers (`queryOne`, `queryMaybe`)
-- **All Neo4j types** - nodes, relationships, paths, temporal (date, time, datetime, duration), spatial (point2D, point3D), and `aeson` JSON interop
-- **Query metadata & observability** - server timing, query statistics, notifications, EXPLAIN/PROFILE plans, query/error/pool event hooks
+- **Transactions** with automatic retry on transient errors (exponential backoff), per-transaction `TxConfig` (access mode, timeout, metadata, database, bookmarks), and explicit commit-or-rollback decisions via `TxDecision` / `TxOutcome`
+- **Type-safe compiled record decoding** - `RowDecoder` compiles column lookups once per result set (failing fast on missing columns even when 0 rows return), composable `Decode` combinators, strict temporal and spatial decoders, `FromBolt`, and single-row helpers (`queryOne`, `queryMaybe`)
+- **All Neo4j types** - `Int64` integers, nodes, relationships, paths, lossless unknown structures (`BoltStructure`), temporal (date, time, datetime, duration), spatial (point2D, point3D), and `Database.Bolty.Aeson` JSON interop (both typed and plain non-magic)
+- **Query metadata & observability** - server timing, query statistics (`hasAnyUpdates`, `formatStatsLine`), notifications, EXPLAIN/PROFILE plans (`renderPlan`, `renderProfile`, `ToJSON`), and query/error/pool event hooks
 - **TLS support** via `crypton-connection`
 - **Multi-auth** - basic, bearer token, and Kerberos schemes, plus LOGON/LOGOFF for Bolt 5.1+
 
@@ -54,7 +54,7 @@ case validateConfig cfg of
   Success vc   -> bracket (connect vc) close $ \conn -> ...
 ```
 
-Default config: `127.0.0.1:7687`, no auth, TLS on, 10s timeout, BOLT 5.4 down to 4.4. Timeouts throw a structured `TimeOut` (`Error`).
+Default config: `127.0.0.1:7687`, no auth, TLS on, 10s timeout, BOLT 5.4 down to 4.4. Timeouts throw a structured `TimeOut` (`Error`). Inspect the negotiated protocol version on any connection with `connectionVersion :: Connection -> Version` and `formatVersion :: Version -> Text`.
 
 ### Authentication schemes
 
@@ -70,7 +70,7 @@ Kerberos "base64-ticket"      -- Kerberos service ticket
 Queries run in any `effectful` stack with the static-dispatch `Bolty` effect (`Bolty :> es`). You do not need `IOE :> es` in your business logic functions, so query code stays cleanly constrained to database operations and composes with other `effectful` effects such as `State`, `Error`, or logging:
 
 ```haskell
-import qualified Data.HashMap.Lazy             as H
+import qualified Data.HashMap.Strict           as H
 import           Data.PackStream.Ps            (toPs)
 import           Data.Text                     (Text)
 import           Database.Bolty
@@ -97,10 +97,10 @@ runBolt  :: Connection -> BoltM a -> IO a
 
 ### `mtl` / `transformers` applications (`Database.Bolty.Mtl`)
 
-If your application uses `mtl` instead of `effectful`, import `Database.Bolty.Mtl` for `BoltMtl` (`runBoltMtl`), `(MonadIO m, MonadReader Connection m)` query wrappers (`query`, `queryWith`, `queryOne`, `queryMaybe`, `execute`, etc.), and `(MonadIO m, MonadReader Connection m, MonadMask m)` transaction helpers (`withTransactionMtl`, `withReadTransactionMtl`, `withTxModeMtl`):
+If your application uses `mtl` instead of `effectful`, import `Database.Bolty.Mtl` for `BoltMtl` (`runBoltMtl`), `(MonadIO m, MonadReader Connection m)` query wrappers (`query`, `queryWith`, `queryOne`, `queryMaybe`, `execute`, etc.), and `(MonadIO m, MonadReader Connection m, MonadMask m)` transaction helpers (`withTransactionMtl`, `withReadTransactionMtl`, `withTxModeMtl`, `withTxConfigMtl`, `withTxOutcomeMtl`):
 
 ```haskell
-import qualified Data.HashMap.Lazy   as H
+import qualified Data.HashMap.Strict as H
 import           Data.PackStream.Ps  (toPs)
 import           Data.Text           (Text)
 import           Database.Bolty      (Connection, DecodeError, field, text)
@@ -121,7 +121,7 @@ createAndFetch conn = BoltMtl.runBoltMtl conn $
 query          :: forall a es. (Bolty :> es, FromBolt a) => Text -> HashMap Text Ps -> Eff es (Either DecodeError (Vector a))
 queryWith      :: forall a es. Bolty :> es => RowDecoder a -> Text -> HashMap Text Ps -> Eff es (Either DecodeError (Vector a))
 
--- Single-row helpers (O(1) decode of row 0 only; queryOne fails with EmptyResultSet on 0 rows)
+-- Single-row helpers (validates headers up front, O(1) decode of row 0; queryOne fails with EmptyResultSet on 0 rows)
 queryOne       :: forall a es. (Bolty :> es, FromBolt a) => Text -> HashMap Text Ps -> Eff es (Either DecodeError a)
 queryOneWith   :: forall a es. Bolty :> es => RowDecoder a -> Text -> HashMap Text Ps -> Eff es (Either DecodeError a)
 queryMaybe     :: forall a es. (Bolty :> es, FromBolt a) => Text -> HashMap Text Ps -> Eff es (Either DecodeError (Maybe a))
@@ -137,19 +137,21 @@ execute :: Bolty :> es => Text -> HashMap Text Ps -> Eff es ()
 withBoltTransaction     :: forall a es. Bolty :> es => Eff es a -> Eff es a
 withBoltReadTransaction :: forall a es. Bolty :> es => Eff es a -> Eff es a
 withBoltTxMode          :: forall a es. Bolty :> es => AccessMode -> Eff es a -> Eff es a
+withBoltTxConfig        :: forall a es. Bolty :> es => TxConfig -> Eff es a -> Eff es a
+withBoltTxOutcome       :: forall a es. Bolty :> es => TxConfig -> Eff es (a, TxDecision) -> Eff es (TxOutcome a)
 ```
 
 Pass `mempty` for no parameters.
 
 ### Parameters
 
-Use `Data.PackStream.Ps.toPs` (or `Ps` constructors directly) to build parameter maps:
+Use `Data.PackStream.Ps.toPs` (or `Ps` constructors directly) with strict `Data.HashMap.Strict.HashMap` to build parameter maps:
 
 ```haskell
-import qualified Data.HashMap.Lazy  as H
-import           Data.Int           (Int64)
-import           Data.PackStream.Ps (toPs)
-import           Data.Text          (Text)
+import qualified Data.HashMap.Strict as H
+import           Data.Int            (Int64)
+import           Data.PackStream.Ps  (toPs)
+import           Data.Text           (Text)
 
 queryWith decoder
   "MATCH (p:Person) WHERE p.age > $minAge AND p.city = $city RETURN p.name AS name"
@@ -158,17 +160,21 @@ queryWith decoder
 
 ## Record decoding
 
-bolty provides composable, type-safe decoders. A `Decode a` extracts a single value from a `Bolt` cell; a `RowDecoder a` maps column names to decoders for a full row.
+bolty provides composable, type-safe decoders. A `Decode a` extracts a single value from a `Bolt` cell; a `RowDecoder a` compiles column lookups once against the query's `fields` header (`O(1)` vector indexing per row) and fails fast with `MissingField` even when a query returns 0 rows.
 
-### Primitive decoders
+### Primitive decoders and refinement
 
 ```haskell
-bool   :: Decode Bool
-int    :: Decode PSInteger
-int64  :: Decode Int64
-float  :: Decode Double
-text   :: Decode Text
-bytes  :: Decode ByteString
+raw        :: Decode Bolt
+bool       :: Decode Bool
+int        :: Decode Int            -- bounds-checked Int64 -> Int conversion
+int64      :: Decode Int64
+float      :: Decode Double
+text       :: Decode Text
+bytes      :: Decode ByteString
+failDecode :: Text -> Decode a
+refine     :: (a -> Either Text b) -> Decode a -> Decode b
+refineRow  :: (a -> Either Text b) -> RowDecoder a -> RowDecoder b
 ```
 
 ### Combining with RowDecoder
@@ -187,7 +193,7 @@ result <- runBolt conn $
 
 ### Single-row lookups
 
-Use `queryOneWith` when a query must return a row (returning `Left EmptyResultSet` if empty), or `queryMaybeWith` for optional lookups:
+Use `queryOneWith` when a query must return a row (returning `Left EmptyResultSet` if empty), or `queryMaybeWith` for optional lookups. Both compile column headers first so misspelled column names are caught immediately even on 0 rows:
 
 ```haskell
 mPerson <- runBolt conn $
@@ -212,20 +218,29 @@ personDecoder = field "p" $
          <*> nodeProperty "age"  int64
 ```
 
-### Other decoders
+### Graph, temporal, spatial, and JSON decoders
+
+Temporal decoders are strict about timezone presence and validate nanosecond and offset bounds so timezone-less values are never silently treated as UTC and timezone offsets are never silently discarded:
 
 ```haskell
-nullable     :: Decode a -> Decode (Maybe a) -- NULL-safe
-list         :: Decode a -> Decode (Vector a) -- list values
-dict         :: Decode (HashMap Text Bolt)    -- raw dictionary
-node         :: Decode Node                   -- graph node
-relationship :: Decode Relationship           -- graph relationship
-path         :: Decode Path                   -- graph path
-uuid         :: Decode UUID                   -- UUID from string
-utcTime      :: Decode UTCTime                -- DateTime -> UTCTime
-day          :: Decode Day                    -- Date -> Day
-timeOfDay    :: Decode TimeOfDay              -- LocalTime / Time -> TimeOfDay
-aesonValue   :: Decode Aeson.Value            -- Bolt -> aeson Value
+nullable       :: Decode a -> Decode (Maybe a)           -- NULL-safe
+list           :: Decode a -> Decode (Vector a)          -- list values
+dict           :: Decode (HashMap Text Bolt)             -- raw dictionary
+node           :: Decode Node                            -- graph node
+relationship   :: Decode Relationship                    -- graph relationship
+path           :: Decode Path                            -- graph path
+uuid           :: Decode UUID                            -- UUID from string
+utcTime        :: Decode UTCTime                         -- DateTime / DateTimeZoneId / ISO-8601 (rejects LocalDateTime)
+zonedTime      :: Decode ZonedTime                       -- DateTime / ISO-8601 with fixed offset
+localDateTime  :: Decode LocalTime                       -- LocalDateTime / ISO-8601 local datetime
+day            :: Decode Day                             -- Date / ISO-8601 date
+timeOfDay      :: Decode TimeOfDay                       -- LocalTime / ISO-8601 local time (rejects BoltTime)
+offsetTime     :: Decode (TimeOfDay, TimeZone)           -- BoltTime / ISO-8601 offset time
+dateTimeZoneId :: Decode DateTimeZoneId                  -- raw DateTimeZoneId (with IANA zone name)
+duration       :: Decode Duration                        -- Neo4j Duration
+point2D        :: Decode Point2D                         -- 2D spatial point
+point3D        :: Decode Point3D                         -- 3D spatial point
+aesonValue     :: Decode Aeson.Value                     -- Bolt -> aeson Value
 ```
 
 ### Result sets
@@ -235,42 +250,51 @@ For multi-pass decoding (e.g. denormalized `OPTIONAL MATCH` results):
 ```haskell
 rs <- runBolt conn $ queryResult "MATCH (p:Person) RETURN p.name AS name, p.age AS age" mempty
 
--- Decode all rows
+-- Decode all rows (fails on first error)
 people <- either throwIO pure $ decodeResultSet personDecoder rs
 
--- Decode just the first row
+-- Decode every row independently (preserves per-row errors)
+perRow <- either throwIO pure $ decodeResultSetEither personDecoder rs
+
+-- Decode just the first row (fails with EmptyResultSet on 0 rows)
 first <- either throwIO pure $ decodeHead personDecoder rs
 
--- Group by a key field (consecutive grouping)
-groups <- either throwIO pure $ groupByField (field "dept" (nullable text)) rs
+-- Decode the first row optionally (Right Nothing on 0 rows, still validates columns)
+mFirst <- either throwIO pure $ decodeHeadMaybe personDecoder rs
 ```
 
-### Aeson JSON interop
+### Aeson JSON interop (`Database.Bolty.Aeson`)
 
-`Database.Bolty.Value.Type` (and `Database.Bolty`) provides lossless conversions between Neo4j PackStream/Bolt values and `aeson` `Value` / `Object`, preserving temporal and spatial structures:
+`Database.Bolty.Aeson` (also re-exported from `Database.Bolty`) provides both lossless Neo4j-typed JSON conversions and plain non-magic JSON conversions:
 
 ```haskell
 import qualified Data.Aeson                as Aeson
 import           Data.Aeson.Types          (Parser)
-import           Data.HashMap.Lazy         (HashMap)
+import           Data.HashMap.Strict       (HashMap)
 import           Data.Text                 (Text)
 import           Database.Bolty
 import           Database.Bolty.Value.Type (Node(..))
 
--- Convert a JSON object Value into Cypher parameters
+-- Typed JSON object -> Cypher parameters (reconstructs Neo4j temporal/spatial encodings)
 paramsFromJson :: Aeson.Value -> Parser (HashMap Text Ps)
 paramsFromJson = propsFromAeson
+
+-- Plain JSON object -> Cypher parameters (never rewrites user objects into Neo4j structs)
+plainParamsFromJson :: Aeson.Value -> Parser (HashMap Text Ps)
+plainParamsFromJson = propsFromAesonPlain
 
 -- Convert a Bolt node's property map directly to JSON
 nodePropsJson :: Node -> Aeson.Value
 nodePropsJson Node{properties} = propsToAeson properties
 ```
 
+Use `aesonToPsPlain` / `parsePsPlain` / `propsFromAesonPlain` for untrusted or arbitrary user JSON so maps that happen to share keys with Neo4j types (such as `{"days": 5}` or `{"x": 1, "y": 2, "srid": 4326}`) remain ordinary PackStream dictionaries.
+
 ## Transactions
 
 ### Effect-polymorphic and `IO` transactions
 
-Inside `Eff es` (with `Bolty :> es`), use `withBoltTransaction` or `withBoltReadTransaction` to keep transaction blocks inside your effect stack without needing `IOE`. Both commit on normal return and roll back automatically on exceptions or `ExceptT`/`MaybeT` early aborts. For callback-style `IO` code, use `withTransaction` / `withReadTransaction`:
+Inside `Eff es` (with `Bolty :> es`), use `withBoltTransaction`, `withBoltReadTransaction`, or `withBoltTxConfig` to keep transaction blocks inside your effect stack without needing `IOE`. All commit on normal return and roll back automatically on exceptions or `ExceptT`/`MaybeT` early aborts. For callback-style `IO` code, use `withTransaction`, `withReadTransaction`, or `withTxConfig`:
 
 ```haskell
 -- Inside Eff es (Bolty :> es)
@@ -278,10 +302,34 @@ runBolt conn $ withBoltTransaction $ do
   execute "CREATE (p:Person {name: 'Alice'})" mempty
   execute "CREATE (p:Person {name: 'Bob'})" mempty
 
--- Or in IO on a Connection (withReadTransaction enforces read-only mode on Neo4j 5+)
-withTransaction conn $ \txConn -> do
+-- With explicit transaction metadata, timeout, and database
+let txCfg = defaultTxConfig
+      { txMode     = WriteAccess
+      , txTimeout  = Just 5000
+      , txMetadata = H.singleton "request_id" (toPs ("req-42" :: Text))
+      }
+withTxConfig txCfg conn $ \txConn ->
   runBolt txConn $ execute "CREATE (p:Person {name: 'Alice'})" mempty
-  runBolt txConn $ execute "CREATE (p:Person {name: 'Bob'})" mempty
+```
+
+### Explicit commit-or-rollback decisions (`TxDecision` / `TxOutcome`)
+
+When a workflow needs to inspect query results or `QueryStats` before deciding whether to commit or roll back (for example dry runs, migration sanity checks, or verifying `hasAnyUpdates`), or needs to distinguish a clean commit from a genuinely ambiguous wire/timeout `COMMIT` failure (`TxCommitUnconfirmed`), use `withTxOutcome`, `withBoltTxOutcome`, `withPoolTxOutcome`, `withRoutingTxOutcome`, or `withSessionTxOutcome` instead of throwing sentinel exceptions (explicit server `RFailure` rejections on `COMMIT` propagate as `ResponseErrorFailure` while keeping the connection healthy):
+
+```haskell
+outcome <- withTxOutcome defaultTxConfig conn $ \txConn -> do
+  (_, meta) <- runBolt txConn $
+    queryResultMeta "MATCH (p:Person {inactive: true}) DETACH DELETE p" mempty
+  let stats = parsedStats meta
+      decision = case stats of
+        Just st | nodesDeleted st <= 10 -> CommitTx
+        _                               -> RollbackTx
+  pure (stats, decision)
+
+case outcome of
+  TxCommitted stats mBookmark    -> ...
+  TxRolledBack stats             -> ...
+  TxCommitUnconfirmed stats err  -> ...
 ```
 
 ### Retry on transient errors
@@ -293,31 +341,7 @@ withRetryTransaction defaultRetryConfig conn $ \txConn ->
 -- (excluding explicitly terminated or timed-out transactions per the Neo4j driver spec)
 ```
 
-`RetryConfig` controls `maxRetries` (default 5), `initialDelay` (200ms), and `maxDelay` (5s). Use `withRetryTransactionMode ReadAccess` for read-only retried transactions.
-
-### Guarded transactions (`Database.Bolty.Guarded`)
-
-For CLIs, migration tools, and LLM/agent query runners that need extra safety invariants on top of standard transactions, import `Database.Bolty.Guarded` explicitly (pool variants `withReadOnlyTransaction'` and `withConfirmedWriteTransaction'` are also provided):
-
-```haskell
-import Control.Exception (SomeException)
-import Data.Int (Int64)
-import Data.Text (Text)
-import Database.Bolty
-import Database.Bolty.Guarded
-
--- Read-only guard: opens a read transaction and rolls back if stats report any write
-readCheck :: Connection -> Text -> IO (Either SomeException ReadOutcome)
-readCheck conn cypher =
-  withReadOnlyTransaction conn cypher mempty
-
--- Two-step dry-run / confirmed-write workflow:
--- 1) Dry-run with an intentionally impossible expected count (-1) -> rolls back & reports actual
--- 2) Re-run with expected = actual -> commits iff actual affected == expected, else rolls back
-runMigration :: Connection -> Text -> Int64 -> IO (Either SomeException WriteOutcome)
-runMigration conn cypher expected =
-  withConfirmedWriteTransaction conn cypher mempty expected
-```
+`RetryConfig` controls `maxRetries` (default 5), `initialDelay` (200ms), and `maxDelay` (5s). Use `withRetryTransactionMode ReadAccess` for read-only retried transactions, or `isRetryableException :: SomeException -> Bool` when implementing custom retry loops.
 
 ## Connection pooling
 
@@ -329,7 +353,7 @@ bracket (createPool validatedConfig defaultPoolConfig) destroyPool $ \pool -> do
   withConnection pool $ \conn ->
     runBolt conn $ query @Person "MATCH (p:Person) RETURN p" mempty
 
-  -- Convenience: pool + retry transaction in one call (also withReadTransaction')
+  -- Convenience: pool + retry transaction in one call (also withReadTransaction', withPoolTxConfig, withPoolTxOutcome)
   withTransaction' pool $ \conn ->
     runBolt conn $ execute "CREATE (n:Test)" mempty
 ```
@@ -367,7 +391,7 @@ bracket (createRoutingPool validatedConfig rpc) destroyRoutingPool $ \routingPoo
     runBolt conn $ queryWith decoder "MATCH (n) RETURN n" mempty
 ```
 
-The routing pool automatically discovers servers via the `ROUTE` message, caches routing tables with TTL, evicts removed servers, and retries on different servers when a routing error occurs.
+The routing pool automatically discovers servers via the `ROUTE` message, caches routing tables with TTL, evicts removed servers, and retries on different servers when a routing error occurs. `withRoutingTxConfig` and `withRoutingTxOutcome` also validate/inherit `rpRoutingDb` and retry on routing/transient failures.
 
 ## Sessions
 
@@ -387,7 +411,7 @@ readTransaction session $ \conn ->
 bookmarks <- getLastBookmarks session
 ```
 
-When creating a routing session with `createRoutingSession rp cfg`, setting `database = Nothing` inherits `rp`'s `routingDb`; passing an explicit `database = Just db` must match `rp`'s `routingDb` (or `WrongMessageFormat` is thrown).
+When creating a routing session with `createRoutingSession rp cfg`, setting `database = Nothing` inherits `rp`'s `routingDb`; passing an explicit `database = Just db` must match `rp`'s `routingDb` (or `WrongMessageFormat` is thrown). Use `withSessionTxConfig` and `withSessionTxOutcome` when session transactions need custom `TxConfig` options (timeout, metadata, impersonation) or explicit commit/rollback decisions.
 
 ## Streaming large result sets
 
@@ -399,19 +423,19 @@ When creating a routing session with `createRoutingSession rp cfg`, setting `dat
 (result, meta) <- runBolt conn $ queryMetaWith decoder cypher params
 -- meta :: QueryMeta contains:
 --   parsedNotifications :: Vector Notification  -- warnings, deprecations
---   parsedStats :: Maybe QueryStats             -- nodes/rels created/deleted
---   parsedPlan :: Maybe PlanNode                -- EXPLAIN plan
---   parsedProfile :: Maybe ProfileNode          -- PROFILE with execution stats
+--   parsedStats :: Maybe QueryStats             -- nodes/rels created/deleted (hasAnyUpdates, formatStatsLine)
+--   parsedPlan :: Maybe PlanNode                -- EXPLAIN plan (renderPlan, ToJSON)
+--   parsedProfile :: Maybe ProfileNode          -- PROFILE with execution stats (renderProfile, ToJSON)
 --   bookmark, db, t_last, type_                 -- timing and metadata
 
 -- EXPLAIN a query without executing it, and render the plan tree
--- (using Data.Text.IO.putStr; renderPlan includes trailing newlines)
+-- (using Data.Text.IO.putStr; renderPlan and renderProfile include trailing newlines)
 mPlan <- runBolt conn $ queryExplain "MATCH (n) RETURN n" mempty
 mapM_ (TIO.putStr . renderPlan 0) mPlan
 
 -- PROFILE a query with actual execution statistics (requires a FromBolt instance)
 (rows, profile) <- runBolt conn $ queryProfile @Person "MATCH (n:Person) RETURN n.name AS name, n.age AS age" mempty
--- formatStatsLine formats a QueryStats into a compact single-line summary
+TIO.putStr (renderProfile 0 profile)
 ```
 
 ## Query logging & observability
@@ -439,7 +463,7 @@ Use `poolCounters` (for `BoltPool`) or `routingPoolCounters` (for `RoutingPool`)
 
 ## Error handling
 
-Driver and server errors are raised as `Error` exceptions (while record decoding failures are returned as `Either DecodeError a`):
+Driver and server errors are raised as `Error` exceptions (while record decoding failures are returned as `Either DecodeError a`). Both `Error` and `DecodeError` provide clean human-readable `renderError` / `renderDecodeError` formatters and `displayException` instances:
 
 ```haskell
 import Control.Exception (try)
@@ -451,10 +475,10 @@ try @Error (runBolt conn $ execute "INVALID CYPHER" mempty) >>= \case
   Left err | isRoutingError err        -> putStrLn "Stale routing table"
            | isTransient err           -> putStrLn "Retryable transient failure"
   Left (ResponseErrorFailure code msg) -> putStrLn $ "Neo4j error " <> show code <> ": " <> show msg
-  Left err                             -> putStrLn $ "Driver error: " <> show err
+  Left err                             -> putStrLn $ "Driver error: " <> T.unpack (renderError err)
 ```
 
-`isTransient :: Error -> Bool` identifies retryable transient errors (excluding `Neo.TransientError.Transaction.Terminated` and `Neo.TransientError.Transaction.LockClientStopped` per the Neo4j driver specification), and `isRoutingError :: Error -> Bool` identifies stale-routing failures (`NotALeader`, `ForbiddenOnReadOnlyDatabase`, `DatabaseUnavailable`).
+`isTransient :: Error -> Bool` identifies retryable transient errors (excluding `Neo.TransientError.Transaction.Terminated` and `Neo.TransientError.Transaction.LockClientStopped` per the Neo4j driver specification), `isRoutingError :: Error -> Bool` identifies stale-routing failures (`NotALeader`, `ForbiddenOnReadOnlyDatabase`, `DatabaseUnavailable`), and `isRetryableException :: SomeException -> Bool` classifies arbitrary exceptions for retry loops.
 
 ## Bolt value types
 
@@ -464,7 +488,7 @@ Every cell in a query result is a `Bolt` value:
 |---|---|---|
 | null | `BoltNull` | (unit / no payload) |
 | boolean | `BoltBoolean` | `Bool` |
-| integer | `BoltInteger` | `PSInteger` |
+| integer | `BoltInteger` | `Int64` |
 | float | `BoltFloat` | `Double` |
 | bytes | `BoltBytes` | `ByteString` |
 | string | `BoltString` | `Text` |
@@ -483,15 +507,16 @@ Every cell in a query result is a `Bolt` value:
 | duration | `BoltDuration` | `Duration` (months, days, seconds, nanos) |
 | point (2d) | `BoltPoint2D` | `Point2D` (srid, x, y) |
 | point (3d) | `BoltPoint3D` | `Point3D` (srid, x, y, z) |
+| unknown structure | `BoltStructure` (pattern) | `Tag` and `Vector Bolt` (construct via `mkBoltStructure`) |
 
-## Upgrading from 0.3.x to 0.4.0
+## Upgrading from 0.4.x to 0.5.0
 
-1. **Effect system (`effectful` by default, `mtl` via `Database.Bolty.Mtl`):** `BoltM` changed from a `newtype` to `type BoltM = Eff '[Bolty, IOE]` (still supporting `MonadIO` and `MonadMask`), and query functions are now polymorphic over `Bolty :> es`. Existing `runBolt conn $ ...` code continues to work; if you want `mtl` / `ReaderT Connection` stacks or a concrete `newtype` monad (`BoltMtl`), import `Database.Bolty.Mtl`.
-2. **Concrete `IO` connection helpers, routing sessions, and new config fields:** Connection management functions (`connect`, `close`, `reset`, `ping`, `logon`, `logoff`, `sendTelemetry`, etc.) now return concrete `IO` (call via `liftIO` inside `MonadIO` stacks). `Config` gained `queryErrorLogger`, `PoolConfig` gained `poolEventLogger`, and `Scheme.Kerberos` now takes a `!Credentials` ticket argument (`def` and `defaultPoolConfig` still work unchanged). `createRoutingSession` now inherits `rpRoutingDb` when `database = Nothing` and rejects an explicit `database = Just db` that does not match `rpRoutingDb` with `WrongMessageFormat` (`Session` is exported abstractly from `Database.Bolty.Session`).
-3. **Guarded transactions moved:** `Database.Bolty.Admin` was renamed to `Database.Bolty.Guarded` and is no longer re-exported from `Database.Bolty`. Import `Database.Bolty.Guarded` directly for `withReadOnlyTransaction`, `withConfirmedWriteTransaction`, and their pool variants.
-4. **Timeouts:** Wire timeouts now throw `TimeOut` (`Database.Bolty.Connection.Type.Error`) instead of `userError` `IOException`. Catch `TimeOut` instead of matching `IOException` text.
-5. **Removed dead/unused APIs:** Removed `ToBolt` (use `Data.PackStream.Ps.toPs` directly), `SessionConfig.accessMode` (pass `ReadAccess`/`WriteAccess` via `readTransaction`/`writeTransaction`), `Error.NonboltyError` (unhandled non-`Error` exceptions already propagate directly), and `psDecode`.
-6. **Internal modules hidden:** `Database.Bolty.Util`, `Database.Bolty.Connection.Config`, and `Database.Bolty.Connection.Connection` are now internal (`other-modules`), and the orphan instances in `Database.Bolty.Connection.Instances` were folded directly into `Database.Bolty.Connection.Type`.
+1. **`packstream-bolt 0.2.0.0`, `Int64`, and strict `HashMap`:** `BoltInteger` now holds `Int64` directly instead of `PSInteger`, and all public parameter/property/metadata maps use `Data.HashMap.Strict.HashMap` (instead of `Data.HashMap.Lazy`). Update imports from `Data.HashMap.Lazy` to `Data.HashMap.Strict` and replace `toPSInteger` calls with plain `Int64` values. `Decode.int` now decodes bounds-checked `Int` (`int64` decodes `Int64`).
+2. **Strict temporal decoders and compiled `RowDecoder`:** `utcTime` now rejects timezone-less `BoltLocalDateTime` (use `localDateTime`) and `timeOfDay` rejects offset-bearing `BoltTime` (use `offsetTime`); `zonedTime`, `dateTimeZoneId`, `duration`, `point2D`, and `point3D` are now built-in decoders. `RowDecoder` now compiles column lookups once per result set and fails fast with `MissingField` even when 0 rows return; custom `RowDecoder` construction uses `compileRowDecoder` (or prefer `field`, `column`, `refineRow`, and `Applicative` combinators).
+3. **`Database.Bolty.Guarded` and `ResultSet.groupByField` removed:** Replace `Guarded` with the general `TxConfig` + `TxDecision` + `TxOutcome` transaction helpers (`withTxOutcome`, `withBoltTxOutcome`, `withPoolTxOutcome`, `withRoutingTxOutcome`, `withSessionTxOutcome`) combined with `Stats.hasAnyUpdates`.
+4. **Aeson helpers moved to `Database.Bolty.Aeson`:** `psToAeson`, `parsePs`, `propsToAeson`, and `propsFromAeson` now live in `Database.Bolty.Aeson` (still re-exported from `Database.Bolty`), alongside non-magic `aesonToPsPlain`, `parsePsPlain`, and `propsFromAesonPlain`.
+5. **Typed `Version` and `PackStreamError`:** `connectionVersion` now returns `Version` (with `formatVersion`, `major`, `minor`) instead of `Word32`, and `Error.CannotReadResponse` carries `PackStreamError` instead of `Text`.
+6. **Public types and internal wire modules:** Core public types (`Config`, `Error`, `Scheme`, `Routing`, `UserAgent`, `TxConfig`, `TxDecision`, `TxOutcome`, `ServerState`, `TelemetryApi`, `QueryMeta`, `RoutingTable`) now live in `Database.Bolty.Types` and `Version` in `Database.Bolty.Version` (all re-exported from `Database.Bolty`). The 7 legacy wire/message modules (`Connection`, `Connection.Pipe`, `Connection.Type`, `Connection.Version`, `Message.Request`, `Message.Response`, `Value.Helpers`) are replaced by `Database.Bolty.Internal` (with wire codecs in `Database.Bolty.Internal.Wire`) for companion packages and tests.
 
 ## Module structure
 
@@ -501,21 +526,23 @@ Every cell in a query result is a `Bolt` value:
 |---|---|
 | `Database.Bolty` | Main entry point, re-exports the core API (`effectful` `Bolty` effect) |
 | `Database.Bolty.Mtl` | `mtl` / `transformers` shim (`BoltMtl` and `MonadReader Connection` wrappers) |
+| `Database.Bolty.Types` | Core configuration, error, transaction (`TxConfig`/`TxDecision`/`TxOutcome`), and metadata types |
+| `Database.Bolty.Version` | BOLT protocol `Version` type and wire word encoding/decoding |
 | `Database.Bolty.AccessMode` | Read/write transaction and routing access modes |
-| `Database.Bolty.Guarded` | Guarded read-only and confirmed-write transaction helpers |
-| `Database.Bolty.Decode` | Record decoders (`Decode`, `RowDecoder`, `FromBolt`) |
-| `Database.Bolty.Pool` | Connection pooling |
+| `Database.Bolty.Aeson` | Typed and plain non-magic `aeson` JSON <-> PackStream conversions |
+| `Database.Bolty.Decode` | Compiled record decoders (`Decode`, `RowDecoder`, `FromBolt`, temporal/spatial decoders) |
+| `Database.Bolty.Pool` | Connection pooling, counters, and `isRetryableException` |
 | `Database.Bolty.Routing` | Cluster routing |
 | `Database.Bolty.Session` | Sessions with bookmark management |
 | `Database.Bolty.ResultSet` | Multi-pass result set decoding |
 | `Database.Bolty.Logging` | Query and error log types |
 | `Database.Bolty.Notification` | Server notifications |
-| `Database.Bolty.Plan` | EXPLAIN/PROFILE plan types |
-| `Database.Bolty.Stats` | Query statistics types |
+| `Database.Bolty.Plan` | EXPLAIN/PROFILE plan types, text renderers, and `ToJSON` |
+| `Database.Bolty.Stats` | Query statistics types, `hasAnyUpdates`, and `formatStatsLine` |
 | `Database.Bolty.Record` | Record type alias and field lookup |
-| `Database.Bolty.Value.Type` | Bolt value constructors, graph/temporal/spatial record fields, and Aeson interop |
+| `Database.Bolty.Value.Type` | Bolt value constructors, `BoltStructure`, graph/temporal/spatial types, and JSON instances |
 
-`Database.Bolty.Connection`, `Database.Bolty.Connection.Type`, `Database.Bolty.Connection.Pipe`, `Database.Bolty.Connection.Version`, `Database.Bolty.Message.Request`, `Database.Bolty.Message.Response`, and `Database.Bolty.Value.Helpers` are **internal** (exposed for companion packages such as `bolty-streamly` and `bolty-otel`, not part of the stable API).
+`Database.Bolty.Internal` (together with `Database.Bolty.Internal.Wire`, which it re-exports) is the **internal** surface exposed for companion packages such as `bolty-streamly` and `bolty-otel`; it is not part of the stable public API.
 
 ## Supported GHC & Neo4j versions
 

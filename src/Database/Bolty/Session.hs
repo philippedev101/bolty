@@ -5,7 +5,7 @@
 --
 -- @
 -- import Control.Monad (void)
--- import qualified Data.HashMap.Lazy as H
+-- import qualified Data.HashMap.Strict as HM
 -- import Data.PackStream.Ps (toPs)
 -- import Data.Text (Text)
 -- import Database.Bolty
@@ -15,7 +15,7 @@
 --   -- Inherits rp's target database (rpRoutingDb); explicit Just db must match rpRoutingDb.
 --   sess <- createRoutingSession rp defaultSessionConfig
 --   writeTransaction sess $ \\conn ->
---     runBolt conn $ execute \"CREATE (:Note {body: $b})\" (H.singleton \"b\" (toPs (\"hi\" :: Text)))
+--     runBolt conn $ execute \"CREATE (:Note {body: $b})\" (HM.singleton \"b\" (toPs (\"hi\" :: Text)))
 --   -- Subsequent readTransaction receives the write's bookmark automatically,
 --   -- guaranteeing causal consistency even when routed to a read replica.
 --   void $ readTransaction sess $ \\conn ->
@@ -38,6 +38,8 @@ module Database.Bolty.Session
     -- * Managed transactions
   , readTransaction
   , writeTransaction
+  , withSessionTxConfig
+  , withSessionTxOutcome
     -- * Querying
   , getLastBookmarks
     -- * Internals (exported for companion packages such as @bolty-streamly@)
@@ -49,10 +51,10 @@ module Database.Bolty.Session
   , sTelemetrySent
   ) where
 
-import           Control.Exception              (onException, throwIO)
+import           Control.Exception              (SomeException, catch, fromException, onException,
+                                                 throwIO)
 import           Control.Monad                  (unless, void)
 import           Data.Foldable                  (forM_)
-import qualified Data.HashMap.Lazy              as H
 import           Data.IORef                     (IORef, atomicModifyIORef', atomicWriteIORef,
                                                  newIORef, readIORef)
 import           Data.Kind                      (Type)
@@ -62,8 +64,10 @@ import           GHC.Stack                      (HasCallStack, withFrozenCallSta
 
 import           Database.Bolty.AccessMode      (AccessMode(..))
 import qualified Database.Bolty.Connection.Pipe as P
-import           Database.Bolty.Connection.Type (Connection, Error(WrongMessageFormat))
-import           Database.Bolty.Message.Request (Begin(Begin), TelemetryApi(..))
+import           Database.Bolty.Connection.Type (Connection, Error(..), TelemetryApi(..),
+                                                 TxConfig(..), TxDecision, TxOutcome(..),
+                                                 defaultTxConfig, isRoutingError)
+import           Database.Bolty.Internal.Wire   (txConfigToBegin)
 import           Database.Bolty.Pool
 import           Database.Bolty.Routing         (RoutingPool, invalidateRoutingTable, rpPoolConfig,
                                                  rpRoutingDb, withRoutingConnectionBeginTx)
@@ -75,8 +79,7 @@ import           Database.Bolty.Routing         (RoutingPool, invalidateRoutingT
 
 -- | Mutable bookmark holder for causal consistency across transactions.
 -- Within a session, each committed transaction produces a bookmark that
--- supersedes all previous bookmarks. The manager tracks the latest
--- bookmark(s) so they can be passed to the next transaction's BEGIN.
+-- supersedes all previous bookmarks.
 type BookmarkManager :: Type
 newtype BookmarkManager = BookmarkManager (IORef [Text])
 
@@ -88,7 +91,7 @@ newBookmarkManager initial = BookmarkManager <$> newIORef initial
 getBookmarks :: BookmarkManager -> IO [Text]
 getBookmarks (BookmarkManager ref) = readIORef ref
 
--- | Replace the current bookmarks with the new one from a COMMIT response.
+-- | Replace the current bookmarks with the new one from a @COMMIT@ response.
 updateBookmark :: BookmarkManager -> Text -> IO ()
 updateBookmark (BookmarkManager ref) bm = atomicWriteIORef ref [bm]
 
@@ -121,8 +124,6 @@ data SessionPool
   | RoutedPool !RoutingPool
 
 -- | A session bundles a connection pool with bookmark management and configuration.
--- Sessions track bookmarks automatically across managed transactions
--- ('readTransaction', 'writeTransaction') to ensure causal consistency.
 type Session :: Type
 data Session = Session
   { _sPool          :: !SessionPool
@@ -140,7 +141,7 @@ sPool = _sPool
 sBookmarks :: Session -> BookmarkManager
 sBookmarks = _sBookmarks
 
--- | Read-only accessor for the effective session configuration, including resolved target database (internal).
+-- | Read-only accessor for the effective session configuration (internal).
 sConfig :: Session -> SessionConfig
 sConfig = _sConfig
 
@@ -170,8 +171,7 @@ createSession pool cfg = do
 -- | Create a session using a routing-aware connection pool.
 -- When @database cfg@ is 'Nothing', the session inherits the routing pool's
 -- target database ('rpRoutingDb'). When @database cfg@ is @Just db@, it must
--- match 'rpRoutingDb' or 'WrongMessageFormat' is thrown so transactions cannot
--- silently route using one database's topology while executing against another.
+-- match 'rpRoutingDb' or 'WrongMessageFormat' is thrown.
 createRoutingSession :: HasCallStack => RoutingPool -> SessionConfig -> IO Session
 createRoutingSession rp cfg = withFrozenCallStack $ do
   effectiveDb <- case (database cfg, rpRoutingDb rp) of
@@ -203,51 +203,123 @@ getLastBookmarks Session{_sBookmarks} = getBookmarks _sBookmarks
 -- Managed transactions
 -- ---------------------------------------------------------------------------
 
--- | Run a read transaction. Uses 'ReadAccess' for routing (directs to
--- read replicas in a cluster). Automatically handles BEGIN, COMMIT,
--- ROLLBACK, bookmark propagation, and retries on transient failures.
+-- | Run a read transaction. Uses 'ReadAccess' for routing. Automatically
+-- handles @BEGIN@, @COMMIT@, @ROLLBACK@, bookmark propagation, and retries on
+-- transient failures.
 readTransaction :: HasCallStack => Session -> (Connection -> IO a) -> IO a
-readTransaction session = managedTransaction session ReadAccess
+readTransaction session = withSessionTxConfig session defaultTxConfig { txMode = ReadAccess }
 
 
--- | Run a write transaction. Uses 'WriteAccess' for routing (directs to
--- the leader in a cluster). Automatically handles BEGIN, COMMIT,
--- ROLLBACK, bookmark propagation, and retries on transient failures.
+-- | Run a write transaction. Uses 'WriteAccess' for routing. Automatically
+-- handles @BEGIN@, @COMMIT@, @ROLLBACK@, bookmark propagation, and retries on
+-- transient failures.
 writeTransaction :: HasCallStack => Session -> (Connection -> IO a) -> IO a
-writeTransaction session = managedTransaction session WriteAccess
+writeTransaction session = withSessionTxConfig session defaultTxConfig { txMode = WriteAccess }
 
 
--- | Internal: run a managed transaction with the given access mode.
--- Re-acquires a connection on each retry so that routing errors (NotALeader,
--- DatabaseUnavailable) result in fresh routing table lookups.
-managedTransaction :: HasCallStack => Session -> AccessMode -> (Connection -> IO a) -> IO a
-managedTransaction Session{_sPool, _sBookmarks, _sConfig, _sRetry, _sTelemetrySent} mode action =
+resolveSessionDb :: HasCallStack => Session -> Maybe Text -> IO (Maybe Text)
+resolveSessionDb Session{_sPool, _sConfig} mDb = withFrozenCallStack $
+  case (mDb, database _sConfig) of
+    (Nothing, sDb) -> pure sDb
+    (Just tDb, Just sDb)
+      | tDb == sDb -> pure (Just tDb)
+      | otherwise  -> throwIO $ WrongMessageFormat $
+          "TxConfig txDatabase (" <> tDb <> ") does not match Session database (" <> sDb <> ")"
+    (Just tDb, Nothing) -> case _sPool of
+      DirectPool _ -> pure (Just tDb)
+      RoutedPool _ -> throwIO $ WrongMessageFormat $
+        "TxConfig txDatabase (" <> tDb <> ") does not match RoutingPool routingDb (Nothing / default database)"
+
+
+mergeSessionBookmarks :: BookmarkManager -> V.Vector Text -> IO (V.Vector Text)
+mergeSessionBookmarks bmMgr extraBms = do
+  sessionBms <- getBookmarks bmMgr
+  let base = V.fromList sessionBms
+  pure $ if V.null extraBms then base else base <> extraBms
+
+
+sendSessionTelemetryOnce :: IORef Bool -> (forall x. IO x -> IO x) -> Connection -> IO ()
+sendSessionTelemetryOnce sentRef restore conn = do
+  alreadySent <- atomicModifyIORef' sentRef (True,)
+  unless alreadySent $
+    void $ P.trySync (restore (P.sendTelemetry conn ManagedTransactions))
+
+
+maybeInvalidateSessionPool :: SessionPool -> SomeException -> IO ()
+maybeInvalidateSessionPool (DirectPool _) _ = pure ()
+maybeInvalidateSessionPool (RoutedPool rp) err = case fromException @Error err of
+  Just (RoutingTableError _) -> void $ P.trySync (invalidateRoutingTable rp)
+  Just e | isRoutingError e  -> void $ P.trySync (invalidateRoutingTable rp)
+  _                          -> pure ()
+
+
+-- | Run a retrying managed transaction on a 'Session' with full 'TxConfig'
+-- options (mode, timeout, metadata, extra bookmarks, database, impersonation).
+--
+-- Inherits the session's database when @txDatabase@ is 'Nothing' (rejecting
+-- mismatched explicit databases with 'WrongMessageFormat'), merges session
+-- bookmarks with @txBookmarks@, updates the session bookmark on commit, and
+-- sends @ManagedTransactions@ telemetry once.
+withSessionTxConfig :: HasCallStack => Session -> TxConfig -> (Connection -> IO a) -> IO a
+withSessionTxConfig sess@Session{_sPool, _sBookmarks, _sRetry, _sTelemetrySent} txCfg action = do
+  effectiveDb <- resolveSessionDb sess (txDatabase txCfg)
+  let beginWithBookmarks conn = do
+        bms <- mergeSessionBookmarks _sBookmarks (txBookmarks txCfg)
+        P.beginTx conn $ txConfigToBegin txCfg { txDatabase = effectiveDb, txBookmarks = bms }
+      invalidatePool (RoutedPool rp) = Just (invalidateRoutingTable rp)
+      invalidatePool (DirectPool _)  = Nothing
   retryTxLoop _sRetry (invalidatePool _sPool) $
-    withSessionBeginTx _sPool mode beginWithBookmarks $ \restore conn -> do
+    withSessionBeginTx _sPool (txMode txCfg) beginWithBookmarks $ \restore conn -> do
       res <- restore (action conn) `onException` P.tryRollback conn
-      -- Commit and update bookmark while masked so an async exception
-      -- cannot drop the committed bookmark.
       mbBookmark <- P.commitTx conn `onException` P.tryRollback conn
       forM_ mbBookmark (updateBookmark _sBookmarks)
-      -- Send best-effort telemetry unmasked after first successful managed
-      -- transaction; never fail or retry an already-committed transaction if
-      -- telemetry errors.
-      alreadySent <- atomicModifyIORef' _sTelemetrySent (True,)
-      unless alreadySent $
-        void $ P.trySync (restore (P.sendTelemetry conn ManagedTransactions))
+      sendSessionTelemetryOnce _sTelemetrySent restore conn
       pure res
-  where
-    beginWithBookmarks conn = do
-      bms <- getBookmarks _sBookmarks
-      P.beginTx conn $ Begin (V.fromList bms) Nothing H.empty mode (database _sConfig) Nothing
-
-    invalidatePool (RoutedPool rp) = Just (invalidateRoutingTable rp)
-    invalidatePool (DirectPool _)  = Nothing
 
 
--- | Acquire a connection and run @BEGIN@ based on pool type and access mode,
--- retrying stale idle connections on @BEGIN@ while never silently re-executing
--- a transaction after @BEGIN@ succeeds.
+-- | Run a single-attempt (non-retrying) explicit-decision transaction on a
+-- 'Session' with full 'TxConfig' options.
+--
+-- On a routed session, retries once after refreshing the routing table if all
+-- cached servers fail or a per-address pool is evicted before @BEGIN@ succeeds
+-- (never re-running the user callback). Updates the session bookmark and sends
+-- @ManagedTransactions@ telemetry only on 'TxCommitted'; leaves session
+-- bookmarks untouched on 'TxRolledBack' or 'TxCommitUnconfirmed'.
+withSessionTxOutcome
+  :: HasCallStack
+  => Session
+  -> TxConfig
+  -> (Connection -> IO (a, TxDecision))
+  -> IO (TxOutcome a)
+withSessionTxOutcome sess@Session{_sPool, _sBookmarks, _sTelemetrySent} txCfg action = do
+  effectiveDb <- resolveSessionDb sess (txDatabase txCfg)
+  let beginWithBookmarks conn = do
+        bms <- mergeSessionBookmarks _sBookmarks (txBookmarks txCfg)
+        P.beginTx conn $ txConfigToBegin txCfg { txDatabase = effectiveDb, txBookmarks = bms }
+      runOnce =
+        withSessionBeginTx _sPool (txMode txCfg) beginWithBookmarks $ \restore conn -> do
+          bodyRes <- P.trySync (restore (action conn)) `onException` P.tryRollback conn
+          case bodyRes of
+            Left err -> do
+              maybeInvalidateSessionPool _sPool err
+              P.tryRollback conn
+              throwIO err
+            Right (val, decision) -> do
+              outcome <- P.finishTxOutcome conn restore (maybeInvalidateSessionPool _sPool) val decision
+              case outcome of
+                TxCommitted _ mbBookmark -> do
+                  forM_ mbBookmark (updateBookmark _sBookmarks)
+                  sendSessionTelemetryOnce _sTelemetrySent restore conn
+                TxRolledBack _          -> pure ()
+                TxCommitUnconfirmed _ _ -> pure ()
+              pure outcome
+  case _sPool of
+    DirectPool _ -> runOnce `catch` \(PreBeginUnavailable orig) -> throwIO orig
+    RoutedPool _ ->
+      runOnce `catch` \(PreBeginUnavailable _) ->
+        runOnce `catch` \(PreBeginUnavailable orig) -> throwIO orig
+
+
 withSessionBeginTx
   :: HasCallStack
   => SessionPool

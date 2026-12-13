@@ -17,8 +17,8 @@ import qualified Data.Vector            as V
 import qualified Validation             as Val
 
 import           Database.Bolty
-import           Database.Bolty.Connection (queryIO)
-import           Database.Bolty.Logging    (QueryErrorLog(..))
+import           Database.Bolty.Internal (queryIO)
+import           Database.Bolty.Logging  (QueryErrorLog(..))
 
 import           Integration.Harness    (mkGetConfig, mkWithConn, neo4j5Config, withCleanLabel,
                                          withClosedPort)

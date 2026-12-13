@@ -5,7 +5,7 @@ cabal-version: 1.18
 -- see: https://github.com/sol/hpack
 
 name:           bolty
-version:        0.4.0.0
+version:        0.5.0.0
 synopsis:       Haskell driver for Neo4j (BOLT protocol 4.4-5.4)
 description:    Native Haskell driver for Neo4j graph database using the BOLT protocol.
                 Supports BOLT versions 4.4 through 5.4 with connection pooling,
@@ -39,6 +39,7 @@ library
       Database.Bolty
       Database.Bolty.Mtl
       Database.Bolty.AccessMode
+      Database.Bolty.Aeson
       Database.Bolty.Decode
       Database.Bolty.Pool
       Database.Bolty.Record
@@ -47,21 +48,22 @@ library
       Database.Bolty.Session
       Database.Bolty.Logging
       Database.Bolty.Notification
-      Database.Bolty.Guarded
       Database.Bolty.Plan
       Database.Bolty.Stats
+      Database.Bolty.Types
       Database.Bolty.Value.Type
+      Database.Bolty.Version
+      Database.Bolty.Internal
+      Database.Bolty.Internal.Wire
+  other-modules:
       Database.Bolty.Connection
+      Database.Bolty.Connection.Config
+      Database.Bolty.Connection.Connection
       Database.Bolty.Connection.Pipe
       Database.Bolty.Connection.Type
       Database.Bolty.Connection.Version
-      Database.Bolty.Message.Request
-      Database.Bolty.Message.Response
-      Database.Bolty.Value.Helpers
-  other-modules:
-      Database.Bolty.Connection.Config
-      Database.Bolty.Connection.Connection
       Database.Bolty.Util
+      Database.Bolty.Value.Helpers
       Paths_bolty
   hs-source-dirs:
       src
@@ -73,6 +75,7 @@ library
       LambdaCase
       OverloadedRecordDot
       OverloadedStrings
+      PatternSynonyms
       RecordWildCards
       RoleAnnotations
       TypeFamilies
@@ -88,12 +91,10 @@ library
     , exceptions ==0.10.*
     , mtl >=2.2 && <2.4
     , network >=3.1.2 && <3.3
-    , packstream-bolt >=0.1.1.0 && <0.2
-    , persist ==1.0.*
+    , packstream-bolt >=0.2.0.0 && <0.3
     , resource-pool ==0.4.*
     , scientific ==0.3.*
     , text >=2.0 && <2.2
-    , text-show >=3.10 && <3.12
     , time >=1.11 && <1.15
     , unordered-containers >=0.2.10 && <0.3
     , uuid-types ==1.0.*
@@ -110,7 +111,7 @@ test-suite bolty-integration
       Integration.CoreSpec
       Integration.DecodePoolSpec
       Integration.Harness
-      Integration.ObservabilityGuardedSpec
+      Integration.ObservabilityTxSpec
       Integration.ProtocolV5Spec
       Integration.RoutingSessionSpec
       Paths_bolty
@@ -124,6 +125,7 @@ test-suite bolty-integration
       LambdaCase
       OverloadedRecordDot
       OverloadedStrings
+      PatternSynonyms
       RecordWildCards
       RoleAnnotations
       TypeFamilies
@@ -135,7 +137,7 @@ test-suite bolty-integration
     , data-default >=0.7 && <0.9
     , effectful-core >=2.3 && <2.8
     , network >=3.1.2 && <3.3
-    , packstream-bolt >=0.1.1.0 && <0.2
+    , packstream-bolt >=0.2.0.0 && <0.3
     , sandwich >=0.2 && <0.4
     , text >=2.0 && <2.2
     , unordered-containers >=0.2.10 && <0.3
@@ -169,6 +171,7 @@ test-suite bolty-test
       LambdaCase
       OverloadedRecordDot
       OverloadedStrings
+      PatternSynonyms
       RecordWildCards
       RoleAnnotations
       TypeFamilies
@@ -184,9 +187,10 @@ test-suite bolty-test
     , exceptions ==0.10.*
     , mtl >=2.2 && <2.4
     , network >=3.1.2 && <3.3
-    , packstream-bolt >=0.1.1.0 && <0.2
+    , packstream-bolt >=0.2.0.0 && <0.3
     , sandwich >=0.2 && <0.4
     , text >=2.0 && <2.2
+    , time >=1.11 && <1.15
     , unordered-containers >=0.2.10 && <0.3
     , uuid-types ==1.0.*
     , validation-selective ==0.2.*

@@ -1,8 +1,8 @@
-module Integration.ObservabilityGuardedSpec
+module Integration.ObservabilityTxSpec
   ( loggingTestSuite
   , notificationTestSuite
   , statsTestSuite
-  , guardedTestSuite
+  , txOutcomeTestSuite
   ) where
 
 import           Test.Sandwich
@@ -11,7 +11,7 @@ import           Control.Exception                 (SomeException, bracket, from
 import           Control.Monad                     (void)
 import           Control.Monad.IO.Class            (liftIO)
 import           Data.Default                      (def)
-import qualified Data.HashMap.Lazy                 as H
+import qualified Data.HashMap.Strict               as H
 import           Data.IORef                        (modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Text                         as T
 import qualified Data.Vector                       as V
@@ -19,17 +19,10 @@ import qualified Validation                        as Val
 
 import           Data.PackStream.Ps                (Ps(..))
 import           Database.Bolty
-import           Database.Bolty.Connection         (queryIO, queryIO', queryPIO)
-import           Database.Bolty.Guarded            (ReadOutcome(..), WriteOutcome(..),
-                                                    describeReadOutcome, describeWriteOutcome,
-                                                    withConfirmedWriteTransaction,
-                                                    withConfirmedWriteTransaction',
-                                                    withReadOnlyTransaction,
-                                                    withReadOnlyTransaction')
+import           Database.Bolty.Internal           (SuccessPull(..), queryIO, queryIO', queryPIO)
 import           Database.Bolty.Logging            (QueryErrorLog(..), QueryLog(..))
-import           Database.Bolty.Message.Response   (SuccessPull(..))
 import           Database.Bolty.Notification       (Notification(..))
-import           Database.Bolty.Stats              (QueryStats(..))
+import           Database.Bolty.Stats              (QueryStats(..), hasAnyUpdates)
 
 import           Integration.Harness               (mkGetConfig, mkWithConn, neo4j5Config,
                                                     withCleanLabel, withClosedPort)
@@ -107,7 +100,7 @@ statsTestSuite = do
       wp = mkWithConn neo4j5Config
 
   describe "Query statistics" $ do
-    it "CREATE reports nodesCreated and propertiesSet; read-only query reports Nothing" $ liftIO $ do
+    it "CREATE reports nodesCreated, propertiesSet, and hasAnyUpdates; read-only query reports Nothing" $ liftIO $ do
       rRead <- wp $ \p -> queryIO' p "RETURN 1 AS n"
       parsedStats (infos rRead) `shouldBe` Nothing
 
@@ -118,22 +111,11 @@ statsTestSuite = do
           Just qs -> do
             nodesCreated qs `shouldBe` 1
             (propertiesSet qs > 0) `shouldBe` True
+            hasAnyUpdates qs `shouldBe` True
 
 
-assertReadDidNotCommit :: Either SomeException ReadOutcome -> IO ()
-assertReadDidNotCommit outcome = case outcome of
-  Right (ReadAbortedByWrite _) -> pure ()
-  Left e
-    | Just (ResponseErrorFailure code _) <- fromException @Error e
-    , T.isInfixOf "AccessMode" code -> pure ()
-    | otherwise -> expectationFailure $
-        "expected ReadAbortedByWrite or AccessMode ResponseErrorFailure, got " <> show e
-  Right other -> expectationFailure $
-    "expected ReadAbortedByWrite or AccessMode ResponseErrorFailure, got " <> T.unpack (describeReadOutcome other)
-
-
-guardedTestSuite :: TopSpec
-guardedTestSuite = do
+txOutcomeTestSuite :: TopSpec
+txOutcomeTestSuite = do
   let wp :: (Connection -> IO a) -> IO a
       wp = mkWithConn neo4j5Config
       countNodes lbl = wp $ \p -> do
@@ -142,68 +124,73 @@ guardedTestSuite = do
           Just n  -> pure n
           Nothing -> error "expected an int"
 
-  describe "Database.Bolty.Guarded (real Neo4j)" $ do
-    it "withReadOnlyTransaction returns ReadOK for read-only Cypher and blocks CREATE/DELETE" $ liftIO $
-      withCleanLabel neo4j5Config "BoltyGuardedReadTest" $ \lbl -> do
-        outcome <- wp $ \conn -> withReadOnlyTransaction conn "RETURN 1 AS x" H.empty
-        case outcome of
-          Right (ReadOK _ _) -> pure ()
-          other -> expectationFailure $ either show (T.unpack . describeReadOutcome) other
+  describe "TxConfig & TxOutcome (real Neo4j)" $ do
+    it "withTxOutcome commits on CommitTx and rolls back cleanly on RollbackTx" $ liftIO $
+      withCleanLabel neo4j5Config "BoltyTxOutcomeTest" $ \lbl -> do
+        -- Commit path with TxConfig metadata and timeout
+        let cfg = defaultTxConfig
+              { txTimeout = Just 5000
+              , txMetadata = H.singleton "app" (PsString "bolty-integration")
+              }
+        outCommit <- wp $ \conn -> withTxOutcome cfg conn $ \txConn -> do
+          (_, meta) <- runBolt txConn $
+            queryResultMeta ("CREATE (:" <> lbl <> " {a: 1}) RETURN 1 AS x") H.empty
+          pure (maybe False hasAnyUpdates (parsedStats meta), CommitTx)
+        case outCommit of
+          TxCommitted True bm -> (bm /= Nothing) `shouldBe` True
+          other -> expectationFailure $ "expected TxCommitted True with bookmark, got " <> show other
+        countNodes lbl >>= (`shouldBe` 1)
 
-        oCreate <- wp $ \conn ->
-          withReadOnlyTransaction conn ("CREATE (:" <> lbl <> " {tag: 'nope'}) RETURN 1") H.empty
-        assertReadDidNotCommit oCreate
+        -- Rollback path (dry-run pattern)
+        outRollback <- wp $ \conn -> withTxOutcome defaultTxConfig conn $ \txConn -> do
+          (_, meta) <- runBolt txConn $
+            queryResultMeta ("CREATE (:" <> lbl <> " {a: 99}) RETURN 1 AS x") H.empty
+          pure (parsedStats meta, RollbackTx)
+        case outRollback of
+          TxRolledBack (Just qs) -> nodesCreated qs `shouldBe` 1
+          other -> expectationFailure $ "expected TxRolledBack (Just qs), got " <> show other
+        countNodes lbl >>= (`shouldBe` 1)
+
+    it "withTxConfig ReadAccess rejects writes on Neo4j 5+" $ liftIO $
+      withCleanLabel neo4j5Config "BoltyTxReadTest" $ \lbl -> do
+        let readCfg = defaultTxConfig { txMode = ReadAccess }
+        r <- try @SomeException $ wp $ \conn -> withTxConfig readCfg conn $ \txConn ->
+          void $ queryIO txConn ("CREATE (:" <> lbl <> " {tag: 'nope'})")
+        case r of
+          Left e
+            | Just (ResponseErrorFailure code _) <- fromException @Error e
+            , T.isInfixOf "AccessMode" code -> pure ()
+            | otherwise -> expectationFailure $ "expected AccessMode failure, got " <> show e
+          Right _ -> expectationFailure "expected write in ReadAccess transaction to fail"
         countNodes lbl >>= (`shouldBe` 0)
 
-        wp $ \p -> void $ queryIO p ("CREATE (:" <> lbl <> " {a: 1})")
-        oDel <- wp $ \conn ->
-          withReadOnlyTransaction conn ("MATCH (n:" <> lbl <> ") DELETE n RETURN count(n)") H.empty
-        assertReadDidNotCommit oDel
-        countNodes lbl >>= (`shouldBe` 1)
-
-    it "withConfirmedWriteTransaction commits on match (including confirm=0) and rolls back on mismatch" $ liftIO $
-      withCleanLabel neo4j5Config "BoltyGuardedWriteTest" $ \lbl -> do
-        -- CREATE (:X {a:1}) reports affected = node + property + label = 3
-        oOk <- wp $ \conn ->
-          withConfirmedWriteTransaction conn ("CREATE (:" <> lbl <> " {a: 1})") H.empty 3
-        case oOk of
-          Right (WriteCommitted _ _) -> pure ()
-          other -> expectationFailure $ either show (T.unpack . describeWriteOutcome) other
-        countNodes lbl >>= (`shouldBe` 1)
-
-        oMis <- wp $ \conn ->
-          withConfirmedWriteTransaction conn ("CREATE (:" <> lbl <> " {a: 99})") H.empty 99
-        case oMis of
-          Right (WriteAbortedMismatch 99 3 _) -> pure ()
-          other -> expectationFailure $ either show (T.unpack . describeWriteOutcome) other
-        countNodes lbl >>= (`shouldBe` 1)
-
-        oZero <- wp $ \conn ->
-          withConfirmedWriteTransaction conn ("MATCH (n:" <> lbl <> "Nonexistent) DETACH DELETE n") H.empty 0
-        case oZero of
-          Right (WriteCommitted _ _) -> pure ()
-          other -> expectationFailure $ either show (T.unpack . describeWriteOutcome) other
-
-    it "pool variants succeed on live pool and capture pool acquire failures in Left" $ liftIO $
-      withCleanLabel neo4j5Config "BoltyGuardedPoolTest" $ \lbl -> do
+    it "withBoltTxOutcome and withPoolTxOutcome work live and propagate pool failures" $ liftIO $
+      withCleanLabel neo4j5Config "BoltyTxPoolOutcomeTest" $ \lbl -> do
         cfg <- mkGetConfig neo4j5Config
         bracket (createPool cfg defaultPoolConfig) destroyPool $ \pool -> do
-          oRead <- withReadOnlyTransaction' pool "RETURN 1 AS x" H.empty
-          case oRead of
-            Right (ReadOK _ _) -> pure ()
-            other -> expectationFailure $ either show (T.unpack . describeReadOutcome) other
-          oWrite <- withConfirmedWriteTransaction' pool ("CREATE (:" <> lbl <> " {a: 1})") H.empty 3
-          case oWrite of
-            Right (WriteCommitted _ _) -> pure ()
-            other -> expectationFailure $ either show (T.unpack . describeWriteOutcome) other
+          o1 <- withPoolTxOutcome defaultTxConfig pool $ \txConn -> do
+            res <- runBolt txConn $ queryOneWith (field "x" int64) ("CREATE (:" <> lbl <> " {a: 1}) RETURN 7 AS x") H.empty
+            pure (res, CommitTx)
+          case o1 of
+            TxCommitted (Right 7) _ -> pure ()
+            other -> expectationFailure $ "expected TxCommitted (Right 7), got " <> show other
+
+          o2 <- withConnection pool $ \conn ->
+            runBolt conn $ withBoltTxOutcome defaultTxConfig $ do
+              execute ("CREATE (:" <> lbl <> " {a: 2})") H.empty
+              pure ("dry-run" :: T.Text, RollbackTx)
+          case o2 of
+            TxRolledBack "dry-run" -> pure ()
+            other -> expectationFailure $ "expected TxRolledBack \"dry-run\", got " <> show other
         countNodes lbl >>= (`shouldBe` 1)
 
-        oDead <- withClosedPort $ \closedPort -> do
+        resDead <- try @SomeException $ withClosedPort $ \closedPort -> do
           let badCfg = def { host = "127.0.0.1", port = closedPort, scheme = None, use_tls = False }
           case validateConfig badCfg of
             Val.Failure e  -> fail (show e)
             Val.Success vc -> bracket (createPool vc defaultPoolConfig) destroyPool $ \pool ->
-              withReadOnlyTransaction' pool "RETURN 1" H.empty
-        case oDead of
+              withPoolTxOutcome (defaultTxConfig { txMode = ReadAccess }) pool $ \_ ->
+                pure ((), CommitTx)
+        case resDead of
           Left _  -> pure ()
-          Right r -> expectationFailure $ "expected Left from broken pool, got " <> T.unpack (describeReadOutcome r)
+          Right _ -> expectationFailure "expected broken pool to throw"
